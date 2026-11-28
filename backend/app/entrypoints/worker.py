@@ -20,6 +20,7 @@ from app.agents.tools import ToolRegistry
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker
 from app.observability.logging import configure_json_logging
+from app.observability.telemetry import init_telemetry, shutdown_telemetry
 from app.redis_bus.events import RedisEventBus
 from app.skills.loader import SkillRegistry
 
@@ -56,6 +57,11 @@ async def run_worker_service(
         "WORKER_ID", f"worker-{socket.gethostname()}-{os.getpid()}"
     )
 
+    otel_provider = init_telemetry(
+        os.environ.get("OTEL_SERVICE_NAME", "aiops-worker"),
+        enabled=cfg.otel_enabled,
+        otlp_endpoint=cfg.otel_exporter_otlp_endpoint,
+    )
     engine, session_factory = create_engine_and_sessionmaker(resolved_db)
     redis_client = aioredis.from_url(resolved_redis, decode_responses=True)
     redis_bus = RedisEventBus(redis_client)
@@ -111,6 +117,7 @@ async def run_worker_service(
         await watchdog.stop()
         await redis_client.aclose()
         await engine.dispose()
+        shutdown_telemetry(otel_provider)
         logger.info("Worker %s stopped cleanly (drained=%s).", resolved_worker_id, drained)
 
     return {"worker_id": resolved_worker_id, "worker_drained": drained}

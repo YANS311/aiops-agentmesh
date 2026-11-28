@@ -11,6 +11,7 @@ import httpx
 from pydantic import ValidationError
 
 from app.a2a.models import A2ATaskRequest, A2ATaskResponse, AgentCard
+from app.observability.telemetry import inject_trace_context
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +56,10 @@ class A2AClient:
         self._card_cache.clear()
 
     def _headers(self) -> dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+        headers: dict[str, str] = {"Content-Type": "application/json"}
         if self.auth_token:
             headers["Authorization"] = f"Bearer {self.auth_token}"
-        return headers
+        return {k: str(v) for k, v in inject_trace_context(headers).items()}
 
     async def discover_agent_card(
         self, base_url: str, *, use_cache: bool = True

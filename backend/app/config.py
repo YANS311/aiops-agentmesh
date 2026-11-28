@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     a2a_peer_urls: str = ""
     a2a_auth_token: str = ""
     a2a_timeout_seconds: float = 5.0
+    otel_enabled: bool = False
+    otel_exporter_otlp_endpoint: str = "http://otel-collector:4318"
+    otel_service_name: str = "aiops-api"
     skills_dir: Path = Path(__file__).resolve().parents[1] / "skills"
 
     def parsed_a2a_peer_urls(self) -> list[str]:

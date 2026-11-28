@@ -6,6 +6,8 @@ import json
 import logging
 from typing import Any
 
+from opentelemetry import trace
+
 _incident_id_ctx: ContextVar[str | None] = ContextVar("incident_id", default=None)
 _task_id_ctx: ContextVar[str | None] = ContextVar("task_id", default=None)
 _actor_id_ctx: ContextVar[str | None] = ContextVar("actor_id", default=None)
@@ -58,6 +60,13 @@ class JsonLogFormatter(logging.Formatter):
             payload["actor_id"] = actor_id
         if actor_role is not None:
             payload["actor_role"] = actor_role
+
+        span = trace.get_current_span()
+        span_ctx = span.get_span_context() if span is not None else None
+        if span_ctx is not None and span_ctx.is_valid:
+            payload["trace_id"] = f"{span_ctx.trace_id:032x}"
+            payload["span_id"] = f"{span_ctx.span_id:016x}"
+
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False, default=str)

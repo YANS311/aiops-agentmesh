@@ -15,6 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import AgentTask, Incident, OutboxEvent
 from app.db.repositories import append_trace_event
+from app.observability.telemetry import (
+    extract_trace_context,
+    get_tracer,
+    inject_trace_context,
+)
 from app.redis_bus.events import RedisEventBus
 
 if TYPE_CHECKING:
@@ -88,26 +93,40 @@ class OutboxRelay:
                     )
                 ).scalars().all()
 
+                tracer = get_tracer("aiops.relay")
                 for row in rows:
-                    try:
-                        await self.redis_bus.publish_trace_event(row.incident_id, row.payload)
-                    except (RedisError, OSError) as exc:
-                        row.retry_count = row.retry_count + 1
-                        row.last_error = f"{type(exc).__name__}: {exc}"[:500]
-                        row.available_at = func.clock_timestamp() + timedelta(
-                            seconds=self._backoff_seconds(row.retry_count)
-                        )
-                        self.failed_attempts_total += 1
-                        logger.warning(
-                            "Outbox publish failed for event %s (retry=%s): %s",
-                            row.id,
-                            row.retry_count,
-                            exc,
-                        )
-                        break
-                    row.status = "PUBLISHED"
-                    row.published_at = func.clock_timestamp()
-                    published += 1
+                    parent_ctx = extract_trace_context(row.payload)
+                    with tracer.start_as_current_span(
+                        "outbox.relay.publish",
+                        context=parent_ctx,
+                        attributes={
+                            "outbox.event_id": int(row.id),
+                            "incident.id": str(row.incident_id),
+                            "event.type": row.event_type,
+                        },
+                    ):
+                        enriched_payload = inject_trace_context(dict(row.payload or {}))
+                        try:
+                            await self.redis_bus.publish_trace_event(
+                                row.incident_id, enriched_payload
+                            )
+                        except (RedisError, OSError) as exc:
+                            row.retry_count = row.retry_count + 1
+                            row.last_error = f"{type(exc).__name__}: {exc}"[:500]
+                            row.available_at = func.clock_timestamp() + timedelta(
+                                seconds=self._backoff_seconds(row.retry_count)
+                            )
+                            self.failed_attempts_total += 1
+                            logger.warning(
+                                "Outbox publish failed for event %s (retry=%s): %s",
+                                row.id,
+                                row.retry_count,
+                                exc,
+                            )
+                            break
+                        row.status = "PUBLISHED"
+                        row.published_at = func.clock_timestamp()
+                        published += 1
 
         self.published_total += published
         return published

@@ -132,7 +132,9 @@ jobs:
           VIEWER_API_TOKEN: ci-viewer-strong-token-991
           SRE_APPROVER_API_TOKEN: ci-approver-strong-token-991
           ALERTMANAGER_WEBHOOK_SECRET: ci-webhook-strong-secret-991
-        run: docker compose -f docker-compose.prod.yml config -q
+        run: |
+          docker compose -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q
 
   security-ci:
     name: Security Scan (Gitleaks Secret Detection)

@@ -19,6 +19,7 @@ from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker, init_db
 from app.observability.logging import configure_json_logging
 from app.observability.metrics import refresh_db_gauges, render_prometheus_metrics
+from app.observability.telemetry import init_telemetry, shutdown_telemetry
 from app.redis_bus.events import RedisEventBus
 from app.skills.loader import SkillRegistry
 
@@ -67,6 +68,12 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        otel_provider = init_telemetry(
+            resolved_settings.otel_service_name or "aiops-api",
+            enabled=resolved_settings.otel_enabled,
+            otlp_endpoint=resolved_settings.otel_exporter_otlp_endpoint,
+            app=app,
+        )
         engine, session_factory = create_engine_and_sessionmaker(resolved_db_url)
         if should_init_db:
             await init_db(engine)
@@ -170,6 +177,7 @@ def create_app(
 
             await redis_client.aclose()
             await engine.dispose()
+            shutdown_telemetry(otel_provider)
 
     app = FastAPI(
         title="AgentMesh AIOps Control Plane",

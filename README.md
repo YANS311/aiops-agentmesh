@@ -6,7 +6,7 @@
 Production-grade multi-agent AIOps troubleshooting control plane built with **Python 3.12 + FastAPI + PostgreSQL 16 + Redis 7 + Alembic + Prometheus** and **Vite + React + TypeScript + Tailwind CSS + Nginx**.
 
 > **Automated CI/CD Pipeline**:
-> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 43-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
+> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 48-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q` and `docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
 > - **CD** ([.github/workflows/cd.yml](.github/workflows/cd.yml)): Triggered on `v*` release tags to build and push multi-service container images (`backend` & `frontend`) to **GitHub Container Registry (GHCR)** and publish the **GitHub Release** with `docker-compose.prod.yml`.
 
 ## Architecture Highlights
@@ -21,10 +21,11 @@ Production-grade multi-agent AIOps troubleshooting control plane built with **Py
 - **RBAC & Fail-Closed Human Approval Gate (`PolicyGuard`)**:
   - Bearer API Token middleware distinguishes `VIEWER` (read-only + fault injection) and `SRE_APPROVER` (`/approve`, `/reject`, `/execute`). Unauthenticated requests return HTTP `401` (`AUTH_REQUIRED`), `VIEWER` attempts return HTTP `403` (`RBAC_FORBIDDEN`), and real `actor_id` / `actor_role` are persisted to `remediation_approvals` and `trace_events`.
   - `READ_ONLY` diagnostic agents (`LOG_DIAGNOSTICS`, `DB_DIAGNOSTICS`) execute automatically; `HIGH_RISK_WRITE` operations always suspend in `PENDING_APPROVAL`, and direct `/execute` without an `APPROVED` record returns HTTP `403` (`APPROVAL_REQUIRED_FAIL_CLOSED`).
-- **Observability & Graceful Shutdown**:
-  - **Prometheus `/metrics`**: exposes `aiops_incidents_total`, `aiops_task_duration_seconds`, `aiops_fail_closed_blocks_total`, `aiops_outbox_pending_events`, and `aiops_dead_letter_tasks_total`.
-  - **JSON Structured Logging**: unified JSON log formatter automatically carrying `incident_id`, `task_id`, `actor_id`, and `actor_role`.
-  - **Graceful Shutdown**: FastAPI `lifespan` stops claiming new tasks, drains in-flight worker tasks and flushes pending `outbox_events` (bounded by `SHUTDOWN_TIMEOUT_SECONDS`) before closing Redis and PG16 connection pools.
+- **Observability & Distributed Tracing (`Phase 7.1` — OpenTelemetry + Loki + Tempo + Grafana)**:
+  - **Low-Memory Overlay Stack** (`docker-compose.observability.yml` + `observability/`): Adds `otel-collector` (`:4317` gRPC / `:4318` HTTP), `loki` (`:3100`), `tempo` (`:3200`), and `grafana` (`:3000`, each capped at `mem_limit: 256m`) without modifying `docker-compose.prod.yml`. Grafana pre-provisions Prometheus, Loki (with `trace_id` Derived Fields -> Tempo), and Tempo (with Trace-to-Logs -> Loki).
+  - **Cross-Process & Cross-Queue W3C `traceparent` Propagation**: Automatically propagates W3C TraceContext across FastAPI (`aiops-api`) -> PG16 `incidents.blackboard` & `agent_tasks` & `outbox_events` -> `OutboxRelay` (`outbox.relay.publish`) -> Redis 7 Streams -> `TrajectoryStreamConsumer` (`trajectory.stream.consume`), `AgentWorker` (`worker.task.execute`, `agent.consensus.arbiter`, `remediation.post_check`), and outbound A2A `httpx` calls.
+  - **Prometheus `/metrics` & JSON Log Correlation**: exposes `aiops_incidents_total`, `aiops_task_duration_seconds`, `aiops_fail_closed_blocks_total`, `aiops_outbox_pending_events`, `aiops_dead_letter_tasks_total`, and `aiops_remediation_outcomes_total`; `JsonLogFormatter` automatically injects 32-hex `trace_id` and 16-hex `span_id` alongside `incident_id`, `task_id`, `actor_id`, and `actor_role`.
+  - **Graceful Shutdown**: FastAPI `lifespan` stops claiming new tasks, drains in-flight worker tasks, flushes pending `outbox_events` and OTel spans (bounded by `SHUTDOWN_TIMEOUT_SECONDS`) before closing Redis and PG16 connection pools.
 - **Security Hardening, Zero-Unauth Routes & Tamper-Proof Approvals (`Phase 6 Part 2`)**:
   - **All-Route Auth & RBAC**: Only `GET /api/v1/health` and `GET /.well-known/agent.json` are public; all business reads, NL parse/confirm, A2A discovery, and SSE streams require at least `VIEWER` Bearer auth (`401 AUTH_REQUIRED`), while approvals/rejections/executions and A2A peer mutations require `SRE_APPROVER` (`403 RBAC_FORBIDDEN`).
   - **Alertmanager HMAC-SHA256**: `POST /api/v1/webhooks/alertmanager` verifies `X-Alertmanager-Signature` against `ALERTMANAGER_WEBHOOK_SECRET` using constant-time `hmac.compare_digest` (`401` missing / `403 WEBHOOK_SIGNATURE_INVALID`).
@@ -155,6 +156,22 @@ curl http://127.0.0.1:8088/metrics
 
 # Tear down stack and volumes
 docker compose -f docker-compose.prod.yml down -v
+```
+
+### Observability Overlay (`docker-compose.observability.yml`)
+
+Launch the production stack together with **OTel Collector + Loki + Tempo + Grafana** (works on macOS, Linux, and Windows):
+
+```bash
+# macOS / Linux
+docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml up -d --build --wait
+# Open Grafana: http://127.0.0.1:3000 (anonymous Admin enabled; Tempo / Loki / Prometheus pre-provisioned)
+```
+
+```powershell
+# Windows (PowerShell)
+docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml up -d --build --wait
+# Open Grafana: http://127.0.0.1:3000
 ```
 
 ### Key Production Features

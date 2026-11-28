@@ -19,6 +19,7 @@ from app.db.repositories import (
     get_trajectory_by_incident,
     list_trace_events,
 )
+from app.observability.telemetry import extract_trace_context, get_tracer
 from app.redis_bus.events import (
     GLOBAL_EVENTS_STREAM,
     TRAJECTORY_CONSUMER_GROUP,
@@ -81,6 +82,20 @@ class TrajectoryStreamConsumer:
             await self.redis_bus.ack(self.stream_key, self.group_name, entry_id)
             return
 
+        parent_ctx = extract_trace_context(event_payload)
+        tracer = get_tracer("aiops.relay")
+        with tracer.start_as_current_span(
+            "trajectory.stream.consume",
+            context=parent_ctx,
+            attributes={
+                "stream.entry_id": entry_id,
+                "incident.id": str(event_payload.get("incident_id", "")),
+                "consumer.name": self.consumer_name,
+            },
+        ):
+            await self._handle_entry_traced(entry_id, event_payload)
+
+    async def _handle_entry_traced(self, entry_id: str, event_payload: dict[str, Any]) -> None:
         incident_id = UUID(str(event_payload["incident_id"]))
         pending_events: list[TraceEvent] = []
         blackboard_copy: dict[str, Any] | None = None

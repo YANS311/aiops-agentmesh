@@ -14,6 +14,7 @@ from app.db.models import (
     RemediationApproval,
     TraceEvent,
 )
+from app.observability.telemetry import inject_trace_context
 
 DEFAULT_LEASE_SECONDS = 30.0
 
@@ -112,13 +113,15 @@ async def append_trace_event(
     )
     session.add(event)
     await session.flush()
-    # Transactional Outbox: the stream message commits atomically with the trace row.
+    # Transactional Outbox: the stream message commits atomically with the trace row,
+    # carrying W3C traceparent for cross-process distributed tracing.
+    outbox_payload = inject_trace_context(serialize_trace_event(event))
     session.add(
         OutboxEvent(
             incident_id=incident_id,
             trace_event_id=event.id,
             event_type=event_type,
-            payload=serialize_trace_event(event),
+            payload=outbox_payload,
             status="PENDING",
         )
     )

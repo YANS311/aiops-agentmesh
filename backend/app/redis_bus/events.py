@@ -53,6 +53,8 @@ class RedisEventBus:
             "risk_tier": str(event_payload["risk_tier"]),
             "data": json.dumps(event_payload, default=str),
         }
+        if isinstance(event_payload.get("traceparent"), str) and event_payload["traceparent"]:
+            fields["traceparent"] = event_payload["traceparent"]
         # MULTI/EXEC: both streams receive the event atomically (or neither does).
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.xadd(

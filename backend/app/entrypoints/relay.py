@@ -17,6 +17,7 @@ from app.agents.trajectory_consumer import TrajectoryStreamConsumer
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker
 from app.observability.logging import configure_json_logging
+from app.observability.telemetry import init_telemetry, shutdown_telemetry
 from app.redis_bus.events import RedisEventBus
 
 configure_json_logging()
@@ -52,6 +53,11 @@ async def run_relay_service(
         "RELAY_ID", f"archiver-{socket.gethostname()}-{os.getpid()}"
     )
 
+    otel_provider = init_telemetry(
+        os.environ.get("OTEL_SERVICE_NAME", "aiops-relay"),
+        enabled=cfg.otel_enabled,
+        otlp_endpoint=cfg.otel_exporter_otlp_endpoint,
+    )
     engine, session_factory = create_engine_and_sessionmaker(resolved_db)
     redis_client = aioredis.from_url(resolved_redis, decode_responses=True)
     redis_bus = RedisEventBus(redis_client)
@@ -93,6 +99,7 @@ async def run_relay_service(
         await outbox_relay.stop()
         await redis_client.aclose()
         await engine.dispose()
+        shutdown_telemetry(otel_provider)
         logger.info("Relay %s stopped cleanly (outbox_remaining=%d).", resolved_consumer, remaining)
 
     return {"consumer_name": resolved_consumer, "outbox_pending_remaining": remaining}
