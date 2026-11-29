@@ -9,6 +9,15 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class EvidenceCitation(BaseModel):
+    """Concrete metric or log citation grounding an agent's diagnostic hypothesis."""
+
+    metric: str
+    value: str
+    source_tool: str
+    evidence_source: str = "MOCK"
+
+
 class DiagnosticHypothesis(BaseModel):
     """Structured hypothesis emitted by an individual specialist diagnostic agent."""
 
@@ -17,6 +26,8 @@ class DiagnosticHypothesis(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     weight: float = Field(default=1.0, gt=0.0)
     evidence_summary: str = Field(min_length=1)
+    evidence_source: str = Field(default="MOCK")
+    evidence_citations: list[EvidenceCitation] = Field(default_factory=list)
 
 
 class AgentShapleyAttribution(BaseModel):

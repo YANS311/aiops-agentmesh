@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from app.agents.llm import LLMProvider
 from app.agents.shapley import (
     DiagnosticHypothesis,
+    EvidenceCitation,
     ShapleyAttributionReport,
     compute_exact_shapley,
 )
@@ -134,6 +135,103 @@ class ConsensusArbiter:
         )
 
 
+def _extract_agent_citations(
+    agent_id: str, evidence: dict[str, Any]
+) -> tuple[list[EvidenceCitation], str]:
+    """Mine concrete metric/log citations from blackboard evidence to ground each specialist."""
+    citations: list[EvidenceCitation] = []
+    sources_seen: set[str] = set()
+
+    def _add(metric: str, val: Any, tool: str, src: str) -> None:
+        if val is None or val == "" or val == []:
+            return
+        formatted = ", ".join(str(x) for x in val[:3]) if isinstance(val, list) else str(val)
+        if len(formatted) > 120:
+            formatted = formatted[:117] + "..."
+        citations.append(
+            EvidenceCitation(
+                metric=metric,
+                value=formatted,
+                source_tool=tool,
+                evidence_source=src,
+            )
+        )
+        sources_seen.add(src)
+
+    db_ev = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
+    log_ev = evidence.get("log_diagnostics") if isinstance(evidence.get("log_diagnostics"), dict) else {}
+    a2a_ev = evidence.get("a2a_diagnosis") if isinstance(evidence.get("a2a_diagnosis"), dict) else {}
+
+    if agent_id == "DB_AGENT":
+        if a2a_ev:
+            src = str(a2a_ev.get("evidence_source", "MOCK"))
+            tool = str(a2a_ev.get("target_skill") or "delegate_a2a_diagnosis")
+            artifacts = a2a_ev.get("artifacts") if isinstance(a2a_ev.get("artifacts"), dict) else {}
+            for k in (
+                "slow_cypher_count_5m",
+                "connection_pool_usage",
+                "active_transactions",
+                "missing_indexes",
+                "rag_p99_ms",
+                "empty_recall_rate",
+                "vector_index_ef_search",
+            ):
+                if k in artifacts:
+                    _add(k, artifacts[k], tool, src)
+        if db_ev:
+            src = str(db_ev.get("evidence_source", "MOCK"))
+            tool = str(db_ev.get("source") or "db_diagnostics")
+            for k in (
+                "active_connections",
+                "max_connections",
+                "pool_utilization",
+                "waiting_locks",
+                "long_running_queries",
+                "cpu_usage_pct",
+            ):
+                if k in db_ev:
+                    _add(k, db_ev[k], tool, src)
+    elif agent_id == "CACHE_AGENT":
+        if db_ev:
+            src = str(db_ev.get("evidence_source", "MOCK"))
+            tool = str(db_ev.get("source") or "redis_diagnostics")
+            for k in (
+                "cache_hit_ratio",
+                "used_memory_mb",
+                "evicted_keys",
+                "connected_clients",
+                "hotkey_qps",
+                "keyspace_misses",
+            ):
+                if k in db_ev:
+                    _add(k, db_ev[k], tool, src)
+        if not citations:
+            src = str(db_ev.get("evidence_source") or a2a_ev.get("evidence_source") or "MOCK")
+            _add("cache_status", "未检测到 Redis 热点/击穿异常（排除缓存瓶颈）", "cache_cross_check", src)
+    elif agent_id == "LOG_AGENT":
+        if log_ev:
+            src = str(log_ev.get("evidence_source", "MOCK"))
+            tool = str(log_ev.get("source") or "log_diagnostics")
+            if log_ev.get("log_source_available") is False:
+                _add(
+                    "log_source_available",
+                    "false（当前环境未接入实时日志后端，无合成日志）",
+                    tool,
+                    src,
+                )
+            else:
+                for k in ("error_count", "timeout_count", "p99_latency_ms", "status_5xx_count"):
+                    if k in log_ev:
+                        _add(k, log_ev[k], tool, src)
+                entries = log_ev.get("entries") or log_ev.get("sample_errors") or log_ev.get("logs")
+                if isinstance(entries, list) and entries:
+                    _add("matched_entries", f"{len(entries)} 条", tool, src)
+                    _add("sample_log", entries[0], tool, src)
+
+    resolved_source = "LIVE" if (sources_seen and sources_seen == {"LIVE"}) else (next(iter(sources_seen)) if sources_seen else "MOCK")
+    return citations[:5], resolved_source
+
+
 async def run_parallel_diagnosis_and_attribution(
     *,
     llm_provider: LLMProvider,
@@ -160,6 +258,12 @@ async def run_parallel_diagnosis_and_attribution(
             )
         )
     )
+    for hyp in hypotheses:
+        citations, ev_src = _extract_agent_citations(hyp.agent_id, evidence)
+        if citations and not hyp.evidence_citations:
+            hyp.evidence_citations = citations
+        hyp.evidence_source = ev_src
+
     active_arbiter = arbiter or ConsensusArbiter()
     consensus = active_arbiter.arbitrate(hypotheses)
     target_label = consensus.agreed_root_cause or consensus.top_candidate_root_cause

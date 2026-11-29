@@ -1008,28 +1008,62 @@ export default function App() {
 
                   {/* Independent Specialist Hypotheses */}
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    {consensusReport.hypotheses.map((hyp) => (
-                      <div
-                        key={hyp.agent_id}
-                        data-testid={`hypothesis-card-${hyp.agent_id}`}
-                        className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-mono font-semibold text-indigo-300">
-                            {hyp.agent_id}
-                          </span>
-                          <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300">
-                            {(hyp.confidence * 100).toFixed(0)}%
-                          </span>
+                    {consensusReport.hypotheses.map((hyp) => {
+                      const evSrc = hyp.evidence_source ?? 'MOCK';
+                      return (
+                        <div
+                          key={hyp.agent_id}
+                          data-testid={`hypothesis-card-${hyp.agent_id}`}
+                          className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-mono font-semibold text-indigo-300">
+                              {hyp.agent_id}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                                  evSrc === 'LIVE'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                    : 'bg-slate-800 text-amber-200 border-amber-500/30'
+                                }`}
+                              >
+                                {evSrc === 'LIVE' ? 'LIVE 实测' : 'MOCK 仿真'}
+                              </span>
+                              <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300">
+                                {(hyp.confidence * 100).toFixed(0)}%
+                              </span>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] font-mono text-cyan-300">
+                            <span className="truncate">假设：{hyp.root_cause_label}</span>
+                            <span className="text-slate-500 shrink-0 ml-1">w={hyp.weight.toFixed(1)}</span>
+                          </div>
+                          <p className="text-xs text-slate-300 leading-relaxed">
+                            {hyp.evidence_summary}
+                          </p>
+                          {hyp.evidence_citations && hyp.evidence_citations.length > 0 && (
+                            <div className="pt-1.5 border-t border-slate-800/80 space-y-1">
+                              <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
+                                结构化数据依据（黑板实采）
+                              </div>
+                              {hyp.evidence_citations.map((cit, idx) => (
+                                <div
+                                  key={`${cit.metric}-${idx}`}
+                                  title={`来源工具: ${cit.source_tool} (${cit.evidence_source})`}
+                                  className="flex items-start justify-between gap-2 text-[11px] font-mono bg-slate-900/90 border border-slate-800 rounded px-2 py-1"
+                                >
+                                  <span className="text-slate-400 shrink-0">{cit.metric}</span>
+                                  <span className="text-cyan-200 text-right break-all">
+                                    {cit.value}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                        <div className="text-[11px] font-mono text-cyan-300 truncate">
-                          假设：{hyp.root_cause_label}
-                        </div>
-                        <p className="text-xs text-slate-300 leading-relaxed">
-                          {hyp.evidence_summary}
-                        </p>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   {/* Exact Shapley Attribution Progress Bars */}
@@ -1084,6 +1118,37 @@ export default function App() {
                           );
                         })}
                       </div>
+
+                      {shapleyAttribution.coalition_values &&
+                        Object.keys(shapleyAttribution.coalition_values).length > 0 && (
+                          <details className="pt-2 border-t border-slate-800/80 text-xs">
+                            <summary className="cursor-pointer text-cyan-300 hover:text-cyan-200 select-none font-medium">
+                              查看 2³ = {shapleyAttribution.coalition_count} 联盟特征函数 v(S) 与数学计算依据
+                            </summary>
+                            <div className="mt-2.5 space-y-2">
+                              <div className="text-[11px] text-slate-400 font-mono bg-slate-900/80 border border-slate-800 rounded p-2">
+                                特征函数（Noisy-OR 独立证据增益）：v(S) = 1 - ∏ᵢ∈S (1 - pᵢ) ；加权共识置信度 = ∑(wᵢ·pᵢ) / ∑wᵢ = {(consensusReport.consensus_confidence * 100).toFixed(1)}%
+                              </div>
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                {Object.entries(shapleyAttribution.coalition_values).map(
+                                  ([coalition, val]) => (
+                                    <div
+                                      key={coalition}
+                                      className="rounded border border-slate-800 bg-slate-900/90 px-2 py-1.5 font-mono text-[11px] flex items-center justify-between gap-1"
+                                    >
+                                      <span className="text-slate-400 truncate" title={coalition}>
+                                        {coalition}
+                                      </span>
+                                      <span className="text-indigo-300 font-semibold shrink-0">
+                                        {Number(val).toFixed(4)}
+                                      </span>
+                                    </div>
+                                  )
+                                )}
+                              </div>
+                            </div>
+                          </details>
+                        )}
                     </div>
                   )}
                 </div>

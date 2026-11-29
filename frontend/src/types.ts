@@ -71,12 +71,21 @@ export interface TraceEvent {
   created_at: string;
 }
 
+export interface EvidenceCitation {
+  metric: string;
+  value: string;
+  source_tool: string;
+  evidence_source: string;
+}
+
 export interface DiagnosticHypothesis {
   agent_id: string;
   root_cause_label: string;
   confidence: number;
   weight: number;
   evidence_summary: string;
+  evidence_source?: string;
+  evidence_citations?: EvidenceCitation[];
 }
 
 export interface ConsensusReport {
