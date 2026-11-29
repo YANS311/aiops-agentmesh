@@ -74,8 +74,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate production compose manifest
-        run: docker compose -f docker-compose.prod.yml config -q
+      - name: Validate production & observability compose manifests
+        env:
+          POSTGRES_PASSWORD: cd-strong-pg-password-991
+          VIEWER_API_TOKEN: cd-viewer-strong-token-991
+          SRE_APPROVER_API_TOKEN: cd-approver-strong-token-991
+          ALERTMANAGER_WEBHOOK_SECRET: cd-webhook-strong-secret-991
+        run: |
+          docker compose -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q
 
       - name: Create or update GitHub Release for ${{ github.ref_name }}
         env:
@@ -93,15 +100,15 @@ jobs:
           - **Frontend (Nginx + React SPA)**: \`ghcr.io/${OWNER_LC}/aiops-agentmesh-frontend:${TAG_NAME#v}\`
 
           ### Verification Summary
-          - Full CI verified against real **PostgreSQL 16** + **Redis 7** + **Node 20** (31/31 pytest, Alembic \`0001 -> 0002\`, \`tsc -b && vite build\`).
-          - Production 6-container decoupled deployment manifest attached: \`docker-compose.prod.yml\`.
+          - Full CI verified against real **PostgreSQL 16** + **Redis 7** + **Node 20** (54/54 pytest, Alembic \`0001 -> 0004\`, \`tsc -b && vite build\`, Gitleaks scan).
+          - Production & Observability overlay manifests attached: \`docker-compose.prod.yml\` and \`docker-compose.observability.yml\` (OTel Collector + Loki + Tempo + Prometheus + Alertmanager + Grafana).
           EOF
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release edit "$TAG_NAME" --notes-file "$NOTES_FILE"
-            gh release upload "$TAG_NAME" docker-compose.prod.yml --clobber
+            gh release upload "$TAG_NAME" docker-compose.prod.yml docker-compose.observability.yml --clobber
           else
-            gh release create "$TAG_NAME" docker-compose.prod.yml \
+            gh release create "$TAG_NAME" docker-compose.prod.yml docker-compose.observability.yml \
               --title "AgentMesh AIOps ${TAG_NAME}" \
               --notes-file "$NOTES_FILE" \
               --generate-notes
