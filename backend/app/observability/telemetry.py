@@ -15,6 +15,8 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
 logger = logging.getLogger(__name__)
 
 _active_provider: TracerProvider | None = None
+_active_logger_provider: Any | None = None
+_active_log_handler: logging.Handler | None = None
 _libraries_instrumented: bool = False
 
 
@@ -35,7 +37,7 @@ def init_telemetry(
 
     When `enabled=False`, does zero network setup and leaves the global no-op tracer active.
     """
-    global _active_provider, _libraries_instrumented
+    global _active_provider, _active_logger_provider, _active_log_handler, _libraries_instrumented
 
     if not enabled:
         logger.debug("OpenTelemetry disabled (OTEL_ENABLED=false); skipping exporter setup.")
@@ -57,6 +59,41 @@ def init_telemetry(
     provider.add_span_processor(BatchSpanProcessor(span_exporter))
     trace.set_tracer_provider(provider)
     _active_provider = provider
+
+    if exporter is None:
+        try:
+            from opentelemetry._logs import set_logger_provider
+            from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+            from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+            from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+            from app.observability.logging import JsonLogFormatter
+
+            base = otlp_endpoint.rstrip("/")
+            if base.endswith("/v1/traces"):
+                base = base[: -len("/v1/traces")]
+            log_endpoint = f"{base}/v1/logs"
+
+            log_provider = LoggerProvider(resource=resource)
+            log_provider.add_log_record_processor(
+                BatchLogRecordProcessor(OTLPLogExporter(endpoint=log_endpoint))
+            )
+            set_logger_provider(log_provider)
+
+            json_fmt = JsonLogFormatter()
+
+            class _JsonOTelLoggingHandler(LoggingHandler):
+                def _translate(self, record: logging.LogRecord):  # type: ignore[override]
+                    otel_rec = super()._translate(record)
+                    otel_rec.body = json_fmt.format(record)
+                    return otel_rec
+
+            otel_handler = _JsonOTelLoggingHandler(level=logging.INFO, logger_provider=log_provider)
+            logging.getLogger().addHandler(otel_handler)
+            _active_logger_provider = log_provider
+            _active_log_handler = otel_handler
+        except Exception:
+            logger.warning("OTel OTLP log exporter setup skipped", exc_info=True)
 
     if app is not None:
         try:
@@ -91,8 +128,8 @@ def _auto_instrumentors():
 
 
 def shutdown_telemetry(provider: TracerProvider | None = None) -> None:
-    """Flush pending spans and shut down the active TracerProvider gracefully."""
-    global _active_provider
+    """Flush pending spans and logs and shut down active OTel providers gracefully."""
+    global _active_provider, _active_logger_provider, _active_log_handler
     target = provider or _active_provider
     if target is not None:
         try:
@@ -102,6 +139,19 @@ def shutdown_telemetry(provider: TracerProvider | None = None) -> None:
             logger.warning("Error during OpenTelemetry shutdown", exc_info=True)
         if target is _active_provider:
             _active_provider = None
+    if _active_log_handler is not None:
+        try:
+            logging.getLogger().removeHandler(_active_log_handler)
+        except Exception:
+            pass
+        _active_log_handler = None
+    if _active_logger_provider is not None:
+        try:
+            _active_logger_provider.force_flush(timeout_millis=5000)
+            _active_logger_provider.shutdown()
+        except Exception:
+            logger.warning("Error during OpenTelemetry logger shutdown", exc_info=True)
+        _active_logger_provider = None
 
 
 def inject_trace_context(carrier: dict[str, Any] | None = None) -> dict[str, Any]:
