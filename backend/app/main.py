@@ -102,6 +102,7 @@ def create_app(
             redis_bus=redis_bus,
             batch_size=resolved_settings.outbox_batch_size,
             poll_interval_seconds=resolved_settings.outbox_poll_interval_seconds,
+            max_retries=resolved_settings.outbox_max_retries,
         )
         trajectory_consumer = TrajectoryStreamConsumer(
             session_factory=session_factory,

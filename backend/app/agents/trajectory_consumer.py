@@ -9,6 +9,7 @@ from uuid import UUID
 from redis.exceptions import RedisError
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -179,6 +180,7 @@ class TrajectoryStreamConsumer:
                             "consumer_group": self.group_name,
                             "consumer_name": self.consumer_name,
                             "trigger_entry_id": entry_id,
+                            "trigger_event_id": event_payload.get("id"),
                         },
                         "trace_steps": [
                             {
@@ -192,56 +194,65 @@ class TrajectoryStreamConsumer:
                         ],
                         "archived_at": now.isoformat(),
                     }
-                    trajectory = IncidentTrajectory(
-                        incident_id=incident.id,
-                        skill_id=skill_id,
-                        fault_type=incident.fault_type,
-                        root_cause=incident.root_cause_summary or "",
-                        resolution_command=resolution_cmd,
-                        trajectory_doc=trajectory_doc,
-                    )
-                    session.add(trajectory)
-                    await session.flush()
-
-                    bb = dict(incident.blackboard or {})
-                    bb["stage"] = "RESOLVED"
-                    bb["execution_result"] = exec_result
-                    incident.blackboard = bb
-                    flag_modified(incident, "blackboard")
-                    incident.status = "RESOLVED"
-                    incident.resolved_at = now
-                    incident.version += 1
-
-                    pending_events.append(
-                        await append_trace_event(
-                            session,
+                    insert_stmt = (
+                        pg_insert(IncidentTrajectory)
+                        .values(
                             incident_id=incident.id,
-                            agent_role="ARCHIVER",
-                            event_type="TRAJECTORY_ARCHIVED",
-                            risk_tier="NONE",
-                            summary=(
-                                f"Archived resolution trajectory ({len(prior_traces) + 1} steps) "
-                                f"via Redis Stream `{self.group_name}`"
-                            ),
-                            payload={
-                                "trajectory_id": str(trajectory.id),
-                                "skill_id": skill_id,
-                                "stream_entry_id": entry_id,
-                            },
+                            skill_id=skill_id,
+                            fault_type=incident.fault_type,
+                            root_cause=incident.root_cause_summary or "",
+                            resolution_command=resolution_cmd,
+                            trajectory_doc=trajectory_doc,
                         )
+                        .on_conflict_do_nothing(index_elements=["incident_id"])
+                        .returning(IncidentTrajectory.id)
                     )
-                    pending_events.append(
-                        await append_trace_event(
-                            session,
-                            incident_id=incident.id,
-                            agent_role="SYSTEM",
-                            event_type="INCIDENT_RESOLVED",
-                            risk_tier="NONE",
-                            summary=f"Incident {incident.id} resolved and trajectory archived.",
-                            payload={"status": "RESOLVED", "trajectory_id": str(trajectory.id)},
+                    inserted_trajectory_id = (await session.execute(insert_stmt)).scalar_one_or_none()
+                    if inserted_trajectory_id is None:
+                        if incident.status != "RESOLVED":
+                            incident.status = "RESOLVED"
+                            incident.resolved_at = incident.resolved_at or now
+                    else:
+                        bb = dict(incident.blackboard or {})
+                        bb["stage"] = "RESOLVED"
+                        bb["execution_result"] = exec_result
+                        incident.blackboard = bb
+                        flag_modified(incident, "blackboard")
+                        incident.status = "RESOLVED"
+                        incident.resolved_at = now
+                        incident.version += 1
+
+                        pending_events.append(
+                            await append_trace_event(
+                                session,
+                                incident_id=incident.id,
+                                agent_role="ARCHIVER",
+                                event_type="TRAJECTORY_ARCHIVED",
+                                risk_tier="NONE",
+                                summary=(
+                                    f"Archived resolution trajectory ({len(prior_traces) + 1} steps) "
+                                    f"via Redis Stream `{self.group_name}`"
+                                ),
+                                payload={
+                                    "trajectory_id": str(inserted_trajectory_id),
+                                    "skill_id": skill_id,
+                                    "stream_entry_id": entry_id,
+                                    "trigger_event_id": event_payload.get("id"),
+                                },
+                            )
                         )
-                    )
-                    blackboard_copy = dict(incident.blackboard)
+                        pending_events.append(
+                            await append_trace_event(
+                                session,
+                                incident_id=incident.id,
+                                agent_role="SYSTEM",
+                                event_type="INCIDENT_RESOLVED",
+                                risk_tier="NONE",
+                                summary=f"Incident {incident.id} resolved and trajectory archived.",
+                                payload={"status": "RESOLVED", "trajectory_id": str(inserted_trajectory_id)},
+                            )
+                        )
+                        blackboard_copy = dict(incident.blackboard)
 
         if blackboard_copy is not None:
             try:

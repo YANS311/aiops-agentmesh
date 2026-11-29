@@ -54,6 +54,14 @@ DEAD_LETTER_TASKS_GAUGE = Gauge(
     "Current number of dead-lettered agent tasks that exhausted max_attempts",
 )
 
+DLQ_EVENTS_TOTAL = Counter(
+    "aiops_dlq_events_total",
+    "Total number of poison-pill messages routed to DEAD_LETTER queue by source (outbox|task)",
+    ["source"],
+)
+for _dlq_src in ("outbox", "task"):
+    DLQ_EVENTS_TOTAL.labels(source=_dlq_src)
+
 
 async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -> None:
     """Refresh live PG16 gauges before rendering Prometheus /metrics."""
@@ -80,8 +88,11 @@ async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -
             (
                 await session.execute(
                     select(func.count(AgentTask.id)).where(
-                        AgentTask.status == "FAILED",
-                        AgentTask.attempt_count >= AgentTask.max_attempts,
+                        (AgentTask.status == "DEAD_LETTER")
+                        | (
+                            (AgentTask.status == "FAILED")
+                            & (AgentTask.attempt_count >= AgentTask.max_attempts)
+                        )
                     )
                 )
             ).scalar_one()

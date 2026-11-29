@@ -272,3 +272,33 @@ class IncidentObservabilityOut(BaseModel):
     services: list[str] = Field(default_factory=list)
     spans: list[ObservabilitySpanOut] = Field(default_factory=list)
     logs: list[ObservabilityLogEntryOut] = Field(default_factory=list)
+
+
+class DLQItemOut(BaseModel):
+    item_type: str
+    item_id: str
+    incident_id: UUID
+    status: str
+    event_or_role: str
+    action_type: str | None = None
+    retry_count: int
+    last_error: str | None = None
+    dead_letter_reason: str | None = None
+    dead_lettered_at: datetime | None = None
+    created_at: datetime
+
+
+class DLQListResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[DLQItemOut] = Field(default_factory=list)
+
+
+class DLQReplayResponse(BaseModel):
+    status: str = "replayed"
+    item_type: str
+    item_id: str
+    incident_id: UUID
+    replayed_by: str
+    new_status: str

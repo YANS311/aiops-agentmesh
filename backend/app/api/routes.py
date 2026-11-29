@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import asyncio
 import hashlib
 import hmac
@@ -34,6 +35,9 @@ from app.api.schemas import (
     AlertmanagerWebhookPayload,
     AlertmanagerWebhookResponse,
     ApprovalDecisionRequest,
+    DLQItemOut,
+    DLQListResponse,
+    DLQReplayResponse,
     HealthResponse,
     IncidentDetailOut,
     IncidentObservabilityOut,
@@ -49,7 +53,8 @@ from app.api.schemas import (
     TrajectoryOut,
 )
 from app.auth.rbac import Actor, require_authenticated, require_sre_approver
-from app.db.models import A2APeer, Incident
+from app.db.models import A2APeer, AgentTask, Incident, OutboxEvent, RemediationApproval
+from app.db.repositories import append_trace_event
 from app.observability.clients import (
     LokiClient,
     TempoClient,
@@ -880,4 +885,311 @@ async def get_incident_observability(
         services=services,
         spans=[ObservabilitySpanOut.model_validate(sp.model_dump()) for sp in visible_spans],
         logs=[ObservabilityLogEntryOut.model_validate(e.model_dump()) for e in loki_res.entries],
+    )
+
+
+_SIDE_EFFECT_OUTCOMES = {"VERIFIED", "SIMULATED", "EXECUTED"}
+
+
+@router.get("/reliability/dlq", response_model=DLQListResponse)
+async def list_dlq_items(
+    request: Request,
+    item_type: str = Query(default="all", pattern="^(all|outbox|task)$"),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    actor: Actor = Depends(require_sre_approver),
+) -> DLQListResponse:
+    """List DEAD_LETTER outbox events and failed/dead-lettered agent tasks (SRE_APPROVER only)."""
+    items: list[DLQItemOut] = []
+    async with request.app.state.session_factory() as session:
+        if item_type in {"all", "outbox"}:
+            outbox_rows = (
+                await session.execute(
+                    select(OutboxEvent)
+                    .where(OutboxEvent.status == "DEAD_LETTER")
+                    .order_by(OutboxEvent.dead_lettered_at.desc().nullslast(), OutboxEvent.id.desc())
+                )
+            ).scalars().all()
+            for row in outbox_rows:
+                items.append(
+                    DLQItemOut(
+                        item_type="outbox",
+                        item_id=str(row.id),
+                        incident_id=row.incident_id,
+                        status=row.status,
+                        event_or_role=row.event_type,
+                        action_type="OUTBOX_RELAY",
+                        retry_count=row.retry_count,
+                        last_error=row.last_error,
+                        dead_letter_reason=row.dead_letter_reason,
+                        dead_lettered_at=row.dead_lettered_at,
+                        created_at=row.created_at,
+                    )
+                )
+
+        if item_type in {"all", "task"}:
+            task_rows = (
+                await session.execute(
+                    select(AgentTask)
+                    .where(
+                        (AgentTask.status == "DEAD_LETTER")
+                        | (AgentTask.dead_lettered_at.is_not(None))
+                    )
+                    .order_by(AgentTask.dead_lettered_at.desc().nullslast(), AgentTask.created_at.desc())
+                )
+            ).scalars().all()
+            for t in task_rows:
+                items.append(
+                    DLQItemOut(
+                        item_type="task",
+                        item_id=str(t.id),
+                        incident_id=t.incident_id,
+                        status=t.status,
+                        event_or_role=t.agent_role,
+                        action_type=t.action_type,
+                        retry_count=t.attempt_count,
+                        last_error=t.error_message,
+                        dead_letter_reason=t.dead_letter_reason,
+                        dead_lettered_at=t.dead_lettered_at,
+                        created_at=t.created_at,
+                    )
+                )
+
+    items.sort(
+        key=lambda x: x.dead_lettered_at or x.created_at,
+        reverse=True,
+    )
+    total = len(items)
+    sliced = items[offset : offset + limit]
+    return DLQListResponse(total=total, limit=limit, offset=offset, items=sliced)
+
+
+@router.post("/reliability/dlq/{item_type}/{item_id}/replay", response_model=DLQReplayResponse)
+async def replay_dlq_item(
+    item_type: str,
+    item_id: str,
+    request: Request,
+    actor: Actor = Depends(require_sre_approver),
+) -> DLQReplayResponse:
+    """Safely replay a DEAD_LETTER outbox event or task (Fail-Closed if side effects exist)."""
+    if item_type not in {"outbox", "task"}:
+        raise HTTPException(status_code=400, detail="item_type must be 'outbox' or 'task'")
+
+    orch = _get_orchestrator(request)
+    now = datetime.now(timezone.utc)
+    blocked_reason: str | None = None
+    replayed_incident_id: UUID | None = None
+    new_status = "PENDING"
+
+    async with request.app.state.session_factory() as session:
+        async with session.begin():
+            if item_type == "outbox":
+                try:
+                    outbox_pk = int(item_id)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail="Invalid outbox item_id") from exc
+
+                outbox_row = (
+                    await session.execute(
+                        select(OutboxEvent).where(OutboxEvent.id == outbox_pk).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if outbox_row is None:
+                    raise HTTPException(status_code=404, detail=f"Outbox DLQ item {item_id} not found")
+                if outbox_row.status != "DEAD_LETTER":
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Outbox item {item_id} is in status={outbox_row.status}, not DEAD_LETTER",
+                    )
+                incident_id = outbox_row.incident_id
+                replayed_incident_id = incident_id
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one()
+                approval = (
+                    await session.execute(
+                        select(RemediationApproval).where(
+                            RemediationApproval.incident_id == incident_id
+                        )
+                    )
+                ).scalar_one_or_none()
+
+                bb_outcome = str((incident.blackboard or {}).get("execution_outcome") or "").upper()
+                exec_outcome = (
+                    str((approval.execution_result or {}).get("execution_outcome") or "").upper()
+                    if approval
+                    else ""
+                )
+                has_side_effect = (
+                    (approval is not None and approval.status == "EXECUTED")
+                    or bb_outcome in _SIDE_EFFECT_OUTCOMES
+                    or exec_outcome in _SIDE_EFFECT_OUTCOMES
+                )
+                if has_side_effect:
+                    blocked_reason = (
+                        f"Fail-Closed: outbox DLQ replay blocked for incident {incident_id}; "
+                        f"remediation side effect already exists (approval_status="
+                        f"{approval.status if approval else 'NONE'}, outcome={exec_outcome or bb_outcome})."
+                    )
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="REPLAY_BLOCKED_SIDE_EFFECT_EXISTS").inc()
+                    logger.warning("Security audit: %s actor=%s", blocked_reason, actor.actor_id)
+                    await append_trace_event(
+                        session,
+                        incident_id=incident_id,
+                        agent_role="POLICY_GATE",
+                        event_type="REPLAY_BLOCKED_SIDE_EFFECT_EXISTS",
+                        risk_tier="HIGH_RISK_WRITE",
+                        summary=blocked_reason,
+                        payload={
+                            "item_type": "outbox",
+                            "item_id": item_id,
+                            "actor_id": actor.actor_id,
+                            "actor_role": actor.role.value,
+                        },
+                    )
+                else:
+                    outbox_row.status = "PENDING"
+                    outbox_row.retry_count = 0
+                    outbox_row.last_error = None
+                    outbox_row.dead_letter_reason = None
+                    outbox_row.dead_lettered_at = None
+                    outbox_row.available_at = now
+                    new_status = "PENDING"
+                    await append_trace_event(
+                        session,
+                        incident_id=incident_id,
+                        agent_role="HUMAN_OPERATOR",
+                        event_type="DLQ_REPLAY_TRIGGERED",
+                        risk_tier="NONE",
+                        summary=f"SRE {actor.actor_id} replayed dead-lettered outbox event #{item_id}.",
+                        payload={
+                            "item_type": "outbox",
+                            "item_id": item_id,
+                            "actor_id": actor.actor_id,
+                            "actor_role": actor.role.value,
+                        },
+                    )
+            else:
+                try:
+                    task_pk = UUID(item_id)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail="Invalid task UUID item_id") from exc
+
+                task_row = (
+                    await session.execute(
+                        select(AgentTask).where(AgentTask.id == task_pk).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if task_row is None:
+                    raise HTTPException(status_code=404, detail=f"Task DLQ item {item_id} not found")
+                if task_row.status != "DEAD_LETTER" and task_row.dead_lettered_at is None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Task {item_id} is in status={task_row.status}, not dead-lettered",
+                    )
+
+                incident_id = task_row.incident_id
+                replayed_incident_id = incident_id
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one()
+                approval = (
+                    await session.execute(
+                        select(RemediationApproval).where(
+                            RemediationApproval.incident_id == incident_id
+                        )
+                    )
+                ).scalar_one_or_none()
+
+                bb_outcome = str((incident.blackboard or {}).get("execution_outcome") or "").upper()
+                exec_outcome = (
+                    str((approval.execution_result or {}).get("execution_outcome") or "").upper()
+                    if approval
+                    else ""
+                )
+                has_side_effect = (
+                    (approval is not None and approval.status == "EXECUTED")
+                    or bb_outcome in _SIDE_EFFECT_OUTCOMES
+                    or exec_outcome in _SIDE_EFFECT_OUTCOMES
+                )
+                if has_side_effect:
+                    blocked_reason = (
+                        f"Fail-Closed: task DLQ replay blocked for task {item_id} "
+                        f"(role={task_row.agent_role}); remediation side effect already exists "
+                        f"(approval_status={approval.status if approval else 'NONE'}, "
+                        f"outcome={exec_outcome or bb_outcome})."
+                    )
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="REPLAY_BLOCKED_SIDE_EFFECT_EXISTS").inc()
+                    logger.warning("Security audit: %s actor=%s", blocked_reason, actor.actor_id)
+                    await append_trace_event(
+                        session,
+                        incident_id=incident_id,
+                        agent_role="POLICY_GATE",
+                        event_type="REPLAY_BLOCKED_SIDE_EFFECT_EXISTS",
+                        risk_tier="HIGH_RISK_WRITE",
+                        summary=blocked_reason,
+                        payload={
+                            "item_type": "task",
+                            "item_id": item_id,
+                            "agent_role": task_row.agent_role,
+                            "actor_id": actor.actor_id,
+                            "actor_role": actor.role.value,
+                        },
+                    )
+                else:
+                    task_row.status = "QUEUED"
+                    task_row.attempt_count = 0
+                    task_row.error_message = None
+                    task_row.dead_letter_reason = None
+                    task_row.dead_lettered_at = None
+                    task_row.lease_owner = None
+                    task_row.lease_expires_at = None
+                    task_row.locked_at = None
+                    task_row.completed_at = None
+                    if incident.status == "FAILED":
+                        incident.status = "DIAGNOSING"
+                        incident.version += 1
+                    new_status = "QUEUED"
+                    await append_trace_event(
+                        session,
+                        incident_id=incident_id,
+                        agent_role="HUMAN_OPERATOR",
+                        event_type="DLQ_REPLAY_TRIGGERED",
+                        risk_tier="NONE",
+                        summary=f"SRE {actor.actor_id} replayed dead-lettered {task_row.agent_role} task {item_id}.",
+                        payload={
+                            "item_type": "task",
+                            "item_id": item_id,
+                            "agent_role": task_row.agent_role,
+                            "actor_id": actor.actor_id,
+                            "actor_role": actor.role.value,
+                        },
+                    )
+
+    if blocked_reason is not None:
+        orch.outbox_relay.notify()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "REPLAY_BLOCKED_SIDE_EFFECT_EXISTS",
+                "message": blocked_reason,
+            },
+        )
+
+    orch.outbox_relay.notify()
+    if item_type == "task":
+        orch.notify_worker()
+
+    assert replayed_incident_id is not None
+    return DLQReplayResponse(
+        status="replayed",
+        item_type=item_type,
+        item_id=item_id,
+        incident_id=replayed_incident_id,
+        replayed_by=actor.actor_id,
+        new_status=new_status,
     )

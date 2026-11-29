@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import AgentTask, Incident, OutboxEvent
 from app.db.repositories import append_trace_event
+from app.observability.metrics import DLQ_EVENTS_TOTAL
 from app.observability.telemetry import (
     extract_trace_context,
     get_tracer,
@@ -44,6 +45,7 @@ class OutboxRelay:
         poll_interval_seconds: float = 0.2,
         base_backoff_seconds: float = 0.2,
         max_backoff_seconds: float = 5.0,
+        max_retries: int = 5,
     ) -> None:
         self.session_factory = session_factory
         self.redis_bus = redis_bus
@@ -51,8 +53,10 @@ class OutboxRelay:
         self.poll_interval_seconds = poll_interval_seconds
         self.base_backoff_seconds = base_backoff_seconds
         self.max_backoff_seconds = max_backoff_seconds
+        self.max_retries = max(1, int(max_retries))
         self.published_total = 0
         self.failed_attempts_total = 0
+        self.dead_lettered_total = 0
         self._wakeup = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -112,20 +116,40 @@ class OutboxRelay:
                             await self.redis_bus.publish_trace_event(
                                 row.incident_id, enriched_payload
                             )
-                        except (RedisError, OSError) as exc:
+                        except (RedisError, OSError, ValueError, TypeError, RuntimeError) as exc:
                             row.retry_count = row.retry_count + 1
-                            row.last_error = f"{type(exc).__name__}: {exc}"[:500]
+                            err_text = f"{type(exc).__name__}: {exc}"[:500]
+                            row.last_error = err_text
+                            self.failed_attempts_total += 1
+                            if row.retry_count >= self.max_retries:
+                                row.status = "DEAD_LETTER"
+                                row.dead_letter_reason = (
+                                    f"Exhausted {row.retry_count}/{self.max_retries} retries: {err_text}"
+                                )
+                                row.dead_lettered_at = datetime.now(timezone.utc)
+                                self.dead_lettered_total += 1
+                                DLQ_EVENTS_TOTAL.labels(source="outbox").inc()
+                                logger.error(
+                                    "Outbox poison-pill event %s routed to DEAD_LETTER after %s retries: %s",
+                                    row.id,
+                                    row.retry_count,
+                                    err_text,
+                                )
+                                continue
+
                             row.available_at = func.clock_timestamp() + timedelta(
                                 seconds=self._backoff_seconds(row.retry_count)
                             )
-                            self.failed_attempts_total += 1
                             logger.warning(
-                                "Outbox publish failed for event %s (retry=%s): %s",
+                                "Outbox publish failed for event %s (retry=%s/%s): %s",
                                 row.id,
                                 row.retry_count,
+                                self.max_retries,
                                 exc,
                             )
-                            break
+                            if isinstance(exc, (RedisError, OSError)):
+                                break
+                            continue
                         row.status = "PUBLISHED"
                         row.published_at = func.clock_timestamp()
                         published += 1
@@ -263,14 +287,18 @@ class LeaseWatchdog:
                     expired_owner = task.lease_owner
 
                     if task.attempt_count >= task.max_attempts:
-                        task.status = "FAILED"
-                        task.error_message = (
+                        reason_text = (
                             f"Dead-lettered: lease of {expired_owner} expired; "
                             f"{task.attempt_count}/{task.max_attempts} attempts exhausted."
                         )
+                        task.status = "FAILED"
+                        task.error_message = reason_text
+                        task.dead_letter_reason = reason_text
+                        task.dead_lettered_at = now
                         task.completed_at = now
                         task.lease_owner = None
                         task.lease_expires_at = None
+                        DLQ_EVENTS_TOTAL.labels(source="task").inc()
                         await append_trace_event(
                             session,
                             incident_id=incident.id,

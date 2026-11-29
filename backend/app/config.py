@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     watchdog_interval_seconds: float = 5.0
     outbox_batch_size: int = 100
     outbox_poll_interval_seconds: float = 0.2
+    outbox_max_retries: int = 5
     shutdown_timeout_seconds: float = 10.0
     rbac_viewer_token: str = Field(
         default="viewer-demo-token",

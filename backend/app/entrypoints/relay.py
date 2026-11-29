@@ -67,6 +67,7 @@ async def run_relay_service(
         redis_bus=redis_bus,
         batch_size=cfg.outbox_batch_size,
         poll_interval_seconds=cfg.outbox_poll_interval_seconds,
+        max_retries=cfg.outbox_max_retries,
     )
     trajectory_consumer = TrajectoryStreamConsumer(
         session_factory=session_factory,
