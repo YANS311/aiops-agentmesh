@@ -88,6 +88,8 @@ class TrajectoryStreamConsumer:
             "trajectory.stream.consume",
             context=parent_ctx,
             attributes={
+                "aiops.stage": True,
+                "aiops.stage_name": "Trajectory 轨迹消费与归档",
                 "stream.entry_id": entry_id,
                 "incident.id": str(event_payload.get("incident_id", "")),
                 "consumer.name": self.consumer_name,

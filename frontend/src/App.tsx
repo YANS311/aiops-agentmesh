@@ -36,6 +36,7 @@ import {
   rejectIncident,
   subscribeIncidentEvents,
 } from './api';
+import { ObservabilityPanel } from './components/ObservabilityPanel';
 import type {
   A2APeerDiscoverResponse,
   A2APeerOut,
@@ -130,6 +131,7 @@ export default function App() {
   const [a2aNotice, setA2aNotice] = useState<string | null>(null);
   const [nlQuery, setNlQuery] = useState<string>('');
   const [nlDraft, setNlDraft] = useState<NLParseResponse | null>(null);
+  const [detailTab, setDetailTab] = useState<'overview' | 'observability'>('overview');
 
   const refreshListAndDetail = useCallback(
     async (targetId: string | null) => {
@@ -839,7 +841,45 @@ export default function App() {
                     </div>
                   ))}
                 </div>
+
+                {/* Workspace Sub-Tab Switcher: Overview vs Full-Trace Observability */}
+                <div className="mt-4 pt-3 border-t border-slate-800 flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="tab-incident-overview"
+                    onClick={() => setDetailTab('overview')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      detailTab === 'overview'
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    排障详情、共识与审批
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="tab-incident-observability"
+                    onClick={() => setDetailTab('observability')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                      detailTab === 'observability'
+                        ? 'bg-cyan-600 text-white'
+                        : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Activity className="h-3.5 w-3.5" />
+                    全链路追踪 &amp; 日志
+                  </button>
+                </div>
               </div>
+
+              {detailTab === 'observability' ? (
+                <ObservabilityPanel
+                  incidentId={detail.id}
+                  token={ROLE_TOKENS[activeRole]}
+                  incidentStatus={detail.status}
+                />
+              ) : (
+                <>
 
               {/* Human-in-the-Loop Fail-Closed Approval Gate */}
               {detail.status === 'PENDING_APPROVAL' && detail.approval?.status === 'PENDING' && (
@@ -1188,6 +1228,8 @@ export default function App() {
                   </div>
                 )}
               </div>
+                </>
+              )}
             </>
           )}
         </section>

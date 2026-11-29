@@ -4,6 +4,7 @@ import type {
   ActorInfo,
   HealthResponse,
   IncidentDetail,
+  IncidentObservability,
   IncidentSummary,
   NLParseResponse,
   SkillOut,
@@ -234,4 +235,16 @@ export async function confirmNLIntent(
     body: JSON.stringify(draft),
   });
   return parseJsonOrThrow<IncidentSummary>(resp);
+}
+
+export async function fetchIncidentObservability(
+  incidentId: string,
+  token: string,
+  includeLowLevel = false
+): Promise<IncidentObservability> {
+  const qs = includeLowLevel ? '?include_low_level=true' : '';
+  const resp = await fetch(`/api/v1/incidents/${incidentId}/observability${qs}`, {
+    headers: authHeaders(token, false),
+  });
+  return parseJsonOrThrow<IncidentObservability>(resp);
 }

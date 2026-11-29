@@ -100,6 +100,8 @@ class OutboxRelay:
                         "outbox.relay.publish",
                         context=parent_ctx,
                         attributes={
+                            "aiops.stage": True,
+                            "aiops.stage_name": f"Outbox 异步投递 ({row.event_type})",
                             "outbox.event_id": int(row.id),
                             "incident.id": str(row.incident_id),
                             "event.type": row.event_type,

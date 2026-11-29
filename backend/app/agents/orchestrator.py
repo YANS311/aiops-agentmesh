@@ -574,6 +574,8 @@ class AIOpsOrchestrator:
                     "worker.task.execute",
                     context=parent_ctx,
                     attributes={
+                        "aiops.stage": True,
+                        "aiops.stage_name": f"Agent 执行 ({agent_role})",
                         "incident.id": str(incident_id),
                         "task.id": str(task_id),
                         "agent.role": agent_role,
@@ -917,7 +919,12 @@ class AIOpsOrchestrator:
         evidence = dict((incident.blackboard or {}).get("evidence") or {})
         with get_tracer("aiops.consensus").start_as_current_span(
             "agent.consensus.arbiter",
-            attributes={"incident.id": str(incident.id), "fault.type": incident.fault_type},
+            attributes={
+                "aiops.stage": True,
+                "aiops.stage_name": "多智能体共识仲裁 & Shapley 归因",
+                "incident.id": str(incident.id),
+                "fault.type": incident.fault_type,
+            },
         ):
             consensus_report, shapley_report = await run_parallel_diagnosis_and_attribution(
                 llm_provider=self.llm,
@@ -1155,7 +1162,12 @@ class AIOpsOrchestrator:
         # Real execution path: run independent read-only Post-Check (never trust write tool return value).
         with get_tracer("aiops.remediation").start_as_current_span(
             "remediation.post_check",
-            attributes={"incident.id": str(incident.id), "tool.name": spec.name},
+            attributes={
+                "aiops.stage": True,
+                "aiops.stage_name": "独立只读后置校验 (Post-Check)",
+                "incident.id": str(incident.id),
+                "tool.name": spec.name,
+            },
         ):
             post_check = await run_remediation_post_check(incident, exec_result, exec_ctx)
         outcome = str(post_check.get("outcome", ExecutionOutcome.UNKNOWN.value))
@@ -1306,7 +1318,12 @@ class AIOpsOrchestrator:
                     with get_tracer("aiops.api").start_as_current_span(
                         "incident.remediation.approve",
                         context=trace_parent_ctx,
-                        attributes={"incident.id": str(incident.id), "actor.id": approved_by},
+                        attributes={
+                            "aiops.stage": True,
+                            "aiops.stage_name": "人工 SRE 审批放行",
+                            "incident.id": str(incident.id),
+                            "actor.id": approved_by,
+                        },
                     ):
                         if approval.expires_at is not None and now > approval.expires_at:
                             approval.status = "EXPIRED"

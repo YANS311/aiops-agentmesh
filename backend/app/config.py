@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     otel_enabled: bool = False
     otel_exporter_otlp_endpoint: str = "http://otel-collector:4318"
     otel_service_name: str = "aiops-api"
+    tempo_base_url: str = "http://tempo:3200"
+    loki_base_url: str = "http://loki:3100"
+    grafana_public_url: str = "http://127.0.0.1:3000"
+    observability_http_timeout_seconds: float = 3.0
     skills_dir: Path = Path(__file__).resolve().parents[1] / "skills"
 
     def parsed_a2a_peer_urls(self) -> list[str]:

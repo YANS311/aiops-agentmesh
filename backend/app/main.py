@@ -17,6 +17,7 @@ from app.agents.trajectory_consumer import TrajectoryStreamConsumer
 from app.api.routes import router as api_router
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker, init_db
+from app.observability.clients import LokiClient, TempoClient
 from app.observability.logging import configure_json_logging
 from app.observability.metrics import refresh_db_gauges, render_prometheus_metrics
 from app.observability.telemetry import init_telemetry, shutdown_telemetry
@@ -138,6 +139,15 @@ def create_app(
         app.state.outbox_relay = outbox_relay
         app.state.watchdog = watchdog
         app.state.worker = worker
+        app.state.tempo_client = TempoClient(
+            base_url=resolved_settings.tempo_base_url,
+            timeout_seconds=resolved_settings.observability_http_timeout_seconds,
+        )
+        app.state.loki_client = LokiClient(
+            base_url=resolved_settings.loki_base_url,
+            timeout_seconds=resolved_settings.observability_http_timeout_seconds,
+        )
+        app.state.grafana_public_url = resolved_settings.grafana_public_url
         app.state.shutdown_report = None
 
         if run_embedded:

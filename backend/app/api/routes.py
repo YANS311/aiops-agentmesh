@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -35,17 +36,26 @@ from app.api.schemas import (
     ApprovalDecisionRequest,
     HealthResponse,
     IncidentDetailOut,
+    IncidentObservabilityOut,
     IncidentSummaryOut,
     InjectIncidentRequest,
     NLConfirmRequest,
     NLParseRequest,
     NLParseResponse,
+    ObservabilityLogEntryOut,
+    ObservabilitySpanOut,
     SkillOut,
     TraceEventOut,
     TrajectoryOut,
 )
 from app.auth.rbac import Actor, require_authenticated, require_sre_approver
 from app.db.models import A2APeer, Incident
+from app.observability.clients import (
+    LokiClient,
+    TempoClient,
+    build_grafana_trace_url,
+    extract_trace_id_from_traceparent,
+)
 from app.observability.metrics import FAIL_CLOSED_BLOCKS_TOTAL
 from app.db.repositories import (
     get_incident_full,
@@ -784,3 +794,66 @@ async def get_trajectory(
     if row is None:
         raise HTTPException(status_code=404, detail="Trajectory not found")
     return TrajectoryOut.model_validate(row)
+
+
+@router.get("/incidents/{incident_id}/observability", response_model=IncidentObservabilityOut)
+async def get_incident_observability(
+    incident_id: UUID,
+    request: Request,
+    include_low_level: bool = Query(default=False),
+    actor: Actor = Depends(require_authenticated),
+) -> IncidentObservabilityOut:
+    """Aggregate Tempo trace spans (business-stage filtered by default) and Loki logs for an incident."""
+    async with request.app.state.session_factory() as session:
+        incident = (
+            await session.execute(select(Incident).where(Incident.id == incident_id))
+        ).scalar_one_or_none()
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+
+    trace_ctx = (incident.blackboard or {}).get("_trace_context")
+    traceparent = trace_ctx.get("traceparent") if isinstance(trace_ctx, dict) else None
+    trace_id = extract_trace_id_from_traceparent(traceparent)
+
+    grafana_public_url = str(getattr(request.app.state, "grafana_public_url", "http://127.0.0.1:3000"))
+    if not trace_id:
+        return IncidentObservabilityOut(
+            incident_id=incident.id,
+            trace_id=None,
+            grafana_trace_url=None,
+            tempo_available=False,
+            tempo_error="No W3C trace_id recorded for this incident (OTEL_ENABLED may have been false).",
+            loki_available=False,
+            loki_error="No W3C trace_id recorded for this incident.",
+            include_low_level=include_low_level,
+        )
+
+    tempo_client: TempoClient = request.app.state.tempo_client
+    loki_client: LokiClient = request.app.state.loki_client
+    tempo_res, loki_res = await asyncio.gather(
+        tempo_client.get_trace(trace_id),
+        loki_client.query_by_trace_id(trace_id),
+    )
+
+    all_spans = tempo_res.spans
+    business_spans = [sp for sp in all_spans if sp.is_business_stage]
+    visible_spans = all_spans if include_low_level else business_spans
+    services = sorted({sp.service_name for sp in all_spans})
+
+    return IncidentObservabilityOut(
+        incident_id=incident.id,
+        trace_id=trace_id,
+        grafana_trace_url=build_grafana_trace_url(grafana_public_url, trace_id),
+        tempo_available=tempo_res.available,
+        tempo_error=tempo_res.error,
+        loki_available=loki_res.available,
+        loki_error=loki_res.error,
+        include_low_level=include_low_level,
+        total_spans=tempo_res.total_spans,
+        business_span_count=len(business_spans),
+        hidden_low_level_spans=max(0, len(all_spans) - len(business_spans)),
+        total_duration_ms=tempo_res.total_duration_ms,
+        services=services,
+        spans=[ObservabilitySpanOut.model_validate(sp.model_dump()) for sp in visible_spans],
+        logs=[ObservabilityLogEntryOut.model_validate(e.model_dump()) for e in loki_res.entries],
+    )

@@ -190,3 +190,48 @@ export interface NLParseResponse {
   severity: string;
   parsed_summary: string;
 }
+
+export interface ObservabilitySpan {
+  span_id: string;
+  parent_span_id: string | null;
+  trace_id: string;
+  service_name: string;
+  name: string;
+  stage_name: string | null;
+  is_business_stage: boolean;
+  start_time_ns: number;
+  duration_ms: number;
+  offset_ms: number;
+  status: string;
+  attributes: Record<string, unknown>;
+}
+
+export interface ObservabilityLogEntry {
+  timestamp_ns: string;
+  timestamp_iso: string;
+  service_name: string;
+  level: string;
+  message: string;
+  trace_id: string | null;
+  span_id: string | null;
+  raw_line: string;
+  fields: Record<string, unknown>;
+}
+
+export interface IncidentObservability {
+  incident_id: string;
+  trace_id: string | null;
+  grafana_trace_url: string | null;
+  tempo_available: boolean;
+  tempo_error: string | null;
+  loki_available: boolean;
+  loki_error: string | null;
+  include_low_level: boolean;
+  total_spans: number;
+  business_span_count: number;
+  hidden_low_level_spans: number;
+  total_duration_ms: number;
+  services: string[];
+  spans: ObservabilitySpan[];
+  logs: ObservabilityLogEntry[];
+}

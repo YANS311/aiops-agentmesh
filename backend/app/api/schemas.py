@@ -227,3 +227,48 @@ class IncidentDetailOut(IncidentSummaryOut):
     tasks: list[AgentTaskOut]
     approval: ApprovalOut | None
     trajectory: TrajectoryOut | None
+
+
+class ObservabilitySpanOut(BaseModel):
+    span_id: str
+    parent_span_id: str | None = None
+    trace_id: str
+    service_name: str
+    name: str
+    stage_name: str | None = None
+    is_business_stage: bool = False
+    start_time_ns: int
+    duration_ms: float
+    offset_ms: float = 0.0
+    status: str = "OK"
+    attributes: dict[str, Any] = Field(default_factory=dict)
+
+
+class ObservabilityLogEntryOut(BaseModel):
+    timestamp_ns: str
+    timestamp_iso: str
+    service_name: str
+    level: str = "INFO"
+    message: str
+    trace_id: str | None = None
+    span_id: str | None = None
+    raw_line: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class IncidentObservabilityOut(BaseModel):
+    incident_id: UUID
+    trace_id: str | None = None
+    grafana_trace_url: str | None = None
+    tempo_available: bool = False
+    tempo_error: str | None = None
+    loki_available: bool = False
+    loki_error: str | None = None
+    include_low_level: bool = False
+    total_spans: int = 0
+    business_span_count: int = 0
+    hidden_low_level_spans: int = 0
+    total_duration_ms: float = 0.0
+    services: list[str] = Field(default_factory=list)
+    spans: list[ObservabilitySpanOut] = Field(default_factory=list)
+    logs: list[ObservabilityLogEntryOut] = Field(default_factory=list)

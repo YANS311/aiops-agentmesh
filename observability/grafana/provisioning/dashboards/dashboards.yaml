@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: AgentMesh AIOps Dashboards
+    orgId: 1
+    folder: AgentMesh AIOps
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana/provisioning/dashboards
