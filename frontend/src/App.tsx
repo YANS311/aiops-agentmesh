@@ -36,6 +36,7 @@ import {
   rejectIncident,
   subscribeIncidentEvents,
 } from './api';
+import { MathFormula } from './components/MathFormula';
 import { ObservabilityPanel } from './components/ObservabilityPanel';
 import type {
   A2APeerDiscoverResponse,
@@ -1125,9 +1126,41 @@ export default function App() {
                             <summary className="cursor-pointer text-cyan-300 hover:text-cyan-200 select-none font-medium">
                               查看 2³ = {shapleyAttribution.coalition_count} 联盟特征函数 v(S) 与数学计算依据
                             </summary>
-                            <div className="mt-2.5 space-y-2">
-                              <div className="text-[11px] text-slate-400 font-mono bg-slate-900/80 border border-slate-800 rounded p-2">
-                                特征函数（Noisy-OR 独立证据增益）：v(S) = 1 - ∏ᵢ∈S (1 - pᵢ) ；加权共识置信度 = ∑(wᵢ·pᵢ) / ∑wᵢ = {(consensusReport.consensus_confidence * 100).toFixed(1)}%
+                            <div className="mt-2.5 space-y-2.5">
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                <div className="rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-2.5 space-y-1">
+                                  <div className="text-[11px] font-medium text-slate-400">
+                                    特征函数（Noisy-OR 独立证据增益）
+                                  </div>
+                                  <div className="text-slate-100 overflow-x-auto">
+                                    <MathFormula
+                                      tex="v(S) = 1 - \prod_{i \in S}(1 - p_i)"
+                                      displayMode
+                                    />
+                                  </div>
+                                </div>
+                                <div className="rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-2.5 space-y-1">
+                                  <div className="text-[11px] font-medium text-slate-400">
+                                    加权共识置信度
+                                  </div>
+                                  <div className="text-cyan-200 overflow-x-auto">
+                                    <MathFormula
+                                      tex={`C = \\frac{\\sum_{i=1}^{n} w_i p_i}{\\sum_{i=1}^{n} w_i} = ${(consensusReport.consensus_confidence * 100).toFixed(1)}\\%`}
+                                      displayMode
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-2.5 space-y-1">
+                                <div className="text-[11px] font-medium text-slate-400">
+                                  精确 Shapley 边际贡献公式
+                                </div>
+                                <div className="text-indigo-200 overflow-x-auto">
+                                  <MathFormula
+                                    tex="\phi_i = \sum_{S \subseteq N \setminus \{i\}} \frac{|S|!\,(|N|-|S|-1)!}{|N|!}\bigl(v(S \cup \{i\}) - v(S)\bigr)"
+                                    displayMode
+                                  />
+                                </div>
                               </div>
                               <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
                                 {Object.entries(shapleyAttribution.coalition_values).map(
