@@ -6,7 +6,7 @@
 Production-grade multi-agent AIOps troubleshooting control plane built with **Python 3.12 + FastAPI + PostgreSQL 16 + Redis 7 + Alembic + Prometheus** and **Vite + React + TypeScript + Tailwind CSS + Nginx**.
 
 > **Automated CI/CD Pipeline**:
-> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 48-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q` and `docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
+> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 54-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q` and `docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
 > - **CD** ([.github/workflows/cd.yml](.github/workflows/cd.yml)): Triggered on `v*` release tags to build and push multi-service container images (`backend` & `frontend`) to **GitHub Container Registry (GHCR)** and publish the **GitHub Release** with `docker-compose.prod.yml`.
 
 ## Architecture Highlights
@@ -160,19 +160,24 @@ docker compose -f docker-compose.prod.yml down -v
 
 ### Observability Overlay (`docker-compose.observability.yml`)
 
-Launch the production stack together with **OTel Collector + Loki + Tempo + Grafana** (works on macOS, Linux, and Windows):
+Launch the production stack together with **OTel Collector + Loki + Tempo + Prometheus + Alertmanager + Grafana** (works on macOS, Linux, and Windows):
 
 ```bash
 # macOS / Linux
 docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml up -d --build --wait
-# Open Grafana: http://127.0.0.1:3000 (anonymous Admin enabled; Tempo / Loki / Prometheus pre-provisioned)
+# Grafana Overview Dashboard (default home): http://127.0.0.1:3000
+# Prometheus UI & Alert Rules:              http://127.0.0.1:9090
+# Alertmanager UI (Bearer Webhook -> API):  http://127.0.0.1:9093
 ```
 
 ```powershell
 # Windows (PowerShell)
 docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml up -d --build --wait
-# Open Grafana: http://127.0.0.1:3000
+# Grafana: http://127.0.0.1:3000 | Prometheus: http://127.0.0.1:9090 | Alertmanager: http://127.0.0.1:9093
 ```
+
+- **LIVE Loki / Tempo Probes (`Phase 7.3`)**: In `TOOL_EXECUTION_MODE=live`, diagnostic agents query real error logs via `LokiClient.query_error_logs` and slow/error trace bottlenecks via `TempoClient.search_slow_or_error_traces` (`query_tempo_bottlenecks`), writing `evidence_source="LIVE"` to `incidents.blackboard` and explicitly degrading (`available=false`, empty entries, zero synthetic fallback) when unreachable.
+- **Alertmanager Auth**: `POST /api/v1/webhooks/alertmanager` supports both `X-Alertmanager-Signature` (HMAC-SHA256) and native Alertmanager `Authorization: Bearer <ALERTMANAGER_WEBHOOK_SECRET>` (constant-time `hmac.compare_digest`).
 
 ### Key Production Features
 

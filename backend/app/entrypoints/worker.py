@@ -19,6 +19,7 @@ from app.agents.reliability import LeaseWatchdog, OutboxRelay
 from app.agents.tools import ToolRegistry
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker
+from app.observability.clients import LokiClient, TempoClient
 from app.observability.logging import configure_json_logging
 from app.observability.telemetry import init_telemetry, shutdown_telemetry
 from app.redis_bus.events import RedisEventBus
@@ -66,7 +67,19 @@ async def run_worker_service(
     redis_client = aioredis.from_url(resolved_redis, decode_responses=True)
     redis_bus = RedisEventBus(redis_client)
     skill_registry = SkillRegistry(cfg.skills_dir)
-    tool_registry = ToolRegistry(execution_mode=cfg.tool_execution_mode)
+    loki_client = LokiClient(
+        base_url=cfg.loki_base_url,
+        timeout_seconds=cfg.observability_http_timeout_seconds,
+    )
+    tempo_client = TempoClient(
+        base_url=cfg.tempo_base_url,
+        timeout_seconds=cfg.observability_http_timeout_seconds,
+    )
+    tool_registry = ToolRegistry(
+        execution_mode=cfg.tool_execution_mode,
+        loki_client=loki_client,
+        tempo_client=tempo_client,
+    )
     llm_provider = build_llm_provider(cfg)
 
     # Non-running OutboxRelay handle: worker only commits outbox_events in PG16;

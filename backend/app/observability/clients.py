@@ -73,6 +73,22 @@ class TempoFetchResult(BaseModel):
     error: str | None = None
 
 
+class TempoBottleneckSpan(BaseModel):
+    trace_id: str
+    service_name: str
+    span_name: str
+    duration_ms: float
+    status: str = "OK"
+
+
+class TempoSearchResult(BaseModel):
+    available: bool
+    service_name: str
+    traces_scanned: int = 0
+    bottleneck_spans: list[TempoBottleneckSpan] = Field(default_factory=list)
+    error: str | None = None
+
+
 class LokiQueryResult(BaseModel):
     available: bool
     query: str
@@ -245,6 +261,78 @@ class TempoClient:
             total_duration_ms=total_duration_ms,
         )
 
+    async def search_slow_or_error_traces(
+        self,
+        service_name: str,
+        *,
+        min_duration_ms: int = 500,
+        limit: int = 5,
+    ) -> TempoSearchResult:
+        """Search Tempo `/api/search` for slow or error traces and extract top bottleneck spans."""
+        url = f"{self.base_url}/api/search"
+        params: dict[str, str] = {
+            "limit": str(limit),
+            "minDuration": f"{max(0, int(min_duration_ms))}ms",
+        }
+        if service_name and service_name.strip():
+            params["tags"] = f"service.name={service_name.strip()}"
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout_seconds, transport=self._transport
+            ) as client:
+                resp = await client.get(url, params=params, headers={"Accept": "application/json"})
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:
+            logger.debug("TempoClient.search_slow_or_error_traces degraded: %s", exc)
+            return TempoSearchResult(
+                available=False,
+                service_name=service_name,
+                error=f"Tempo search unreachable: {exc}",
+            )
+
+        raw_traces = payload.get("traces") or []
+        bottlenecks: list[TempoBottleneckSpan] = []
+
+        for item in raw_traces[:limit]:
+            tid = str(item.get("traceID") or item.get("traceId") or "").strip()
+            if not tid:
+                continue
+            detail = await self.get_trace(tid)
+            if detail.available and detail.spans:
+                top_span = max(
+                    detail.spans,
+                    key=lambda s: (1 if s.status == "ERROR" else 0, s.duration_ms),
+                )
+                bottlenecks.append(
+                    TempoBottleneckSpan(
+                        trace_id=tid,
+                        service_name=top_span.service_name,
+                        span_name=top_span.stage_name or top_span.name,
+                        duration_ms=top_span.duration_ms,
+                        status=top_span.status,
+                    )
+                )
+            else:
+                bottlenecks.append(
+                    TempoBottleneckSpan(
+                        trace_id=tid,
+                        service_name=str(item.get("rootServiceName") or service_name),
+                        span_name=str(item.get("rootTraceName") or "root"),
+                        duration_ms=float(item.get("durationMs") or 0.0),
+                        status="OK",
+                    )
+                )
+
+        bottlenecks.sort(key=lambda b: b.duration_ms, reverse=True)
+        return TempoSearchResult(
+            available=True,
+            service_name=service_name,
+            traces_scanned=len(raw_traces),
+            bottleneck_spans=bottlenecks[:limit],
+        )
+
     @staticmethod
     def _parse_otlp_batches(payload: dict[str, Any], default_trace_id: str) -> list[ObservabilitySpan]:
         batches = payload.get("batches") or payload.get("resourceSpans") or []
@@ -353,6 +441,27 @@ class LokiClient:
         selector = f'service_name="{service_name}"' if service_name else 'service_name=~".+"'
         logql = f'{{{selector}}} |= "{trace_id}"'
         return await self.query_range(logql, limit=limit)
+
+    async def query_error_logs(
+        self,
+        service_name: str,
+        *,
+        window_minutes: int = 15,
+        limit: int = 20,
+    ) -> LokiQueryResult:
+        """Query ERROR / exception logs for a service within the recent time window."""
+        safe_svc = service_name.strip().replace('"', "")
+        selector = f'service_name="{safe_svc}"' if safe_svc else 'service_name=~".+"'
+        logql = f'{{{selector}}} |~ "(?i)(error|exception|timeout|failed|critical)"'
+        now_ns = time.time_ns()
+        start_ns = now_ns - max(1, int(window_minutes)) * 60 * 1_000_000_000
+        return await self.query_range(
+            logql,
+            start_ns=start_ns,
+            end_ns=now_ns,
+            limit=limit,
+            direction="backward",
+        )
 
     @staticmethod
     def _parse_streams(payload: dict[str, Any]) -> list[ObservabilityLogEntry]:

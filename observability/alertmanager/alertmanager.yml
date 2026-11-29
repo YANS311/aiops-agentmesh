@@ -1,0 +1,19 @@
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: aiops-agentmesh-webhook
+  group_by: ["alertname", "service", "fault_type"]
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 10m
+
+receivers:
+  - name: aiops-agentmesh-webhook
+    webhook_configs:
+      - url: http://backend-api:8016/api/v1/webhooks/alertmanager
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/webhook_secret

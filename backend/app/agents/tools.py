@@ -11,6 +11,7 @@ from app.a2a.client import A2AClient, A2AClientError
 from app.a2a.models import A2ATaskRequest
 from app.agents.semantics import EvidenceSource, ExecutionOutcome
 from app.db.models import Incident, RemediationApproval
+from app.observability.clients import LokiClient, TempoClient
 
 
 class ToolPermission(StrEnum):
@@ -252,22 +253,89 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _live_query_service_error_logs(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Live log probe: strictly zero synthetic fabrication when log backend is unconfigured."""
-    service = str(ctx.get("service_name", "payment-core"))
-    pg_live = await _live_inspect_pg_stat_activity(ctx) if ctx.get("db_session") is not None else None
-    result: dict[str, Any] = {
+async def _query_loki_live_entries(
+    ctx: dict[str, Any],
+    *,
+    service: str,
+    window_minutes: int = 15,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Execute real Loki LogQL query in LIVE mode with strict zero-synthetic degradation."""
+    loki_client: LokiClient | None = ctx.get("loki_client")
+    trace_id: str | None = ctx.get("trace_id")
+
+    if loki_client is None:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:unconfigured",
+            "service": service,
+            "log_source_available": False,
+            "entries": [],
+            "degraded_reason": (
+                "No live LokiClient configured; returning empty entries "
+                "without synthetic log fabrication."
+            ),
+        }
+
+    err_res = await loki_client.query_error_logs(
+        service_name=service,
+        window_minutes=window_minutes,
+        limit=limit,
+    )
+    if not err_res.available:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:unreachable",
+            "service": service,
+            "logql": err_res.query,
+            "log_source_available": False,
+            "entries": [],
+            "degraded_reason": err_res.error or "Loki unreachable or timed out.",
+        }
+
+    combined = list(err_res.entries)
+    seen_ts = {(e.timestamp_ns, e.raw_line) for e in combined}
+    if trace_id:
+        trace_res = await loki_client.query_by_trace_id(trace_id, limit=limit)
+        if trace_res.available:
+            for item in trace_res.entries:
+                key = (item.timestamp_ns, item.raw_line)
+                if key not in seen_ts:
+                    seen_ts.add(key)
+                    combined.append(item)
+
+    return {
         "mode": "live",
         "evidence_source": EvidenceSource.LIVE.value,
-        "source": "loki-live:unconfigured",
+        "log_source": "loki",
+        "source": "loki-live:query_range",
         "service": service,
-        "log_source_available": False,
-        "entries": [],
-        "degraded_reason": (
-            "No live log backend (e.g. LOKI_URL) configured; returning empty entries "
-            "without synthetic log fabrication."
-        ),
+        "logql": err_res.query,
+        "log_source_available": True,
+        "error_count": len(combined),
+        "entries": [
+            {
+                "timestamp": e.timestamp_iso,
+                "service": e.service_name,
+                "level": e.level,
+                "message": e.message,
+                "trace_id": e.trace_id,
+                "span_id": e.span_id,
+            }
+            for e in combined[:limit]
+        ],
     }
+
+
+async def _live_query_service_error_logs(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Live log probe: queries Loki via LokiClient; zero synthetic fabrication on outage."""
+    service = str(ctx.get("service_name", "payment-core"))
+    pg_live = await _live_inspect_pg_stat_activity(ctx) if ctx.get("db_session") is not None else None
+    result = await _query_loki_live_entries(ctx, service=service)
     if pg_live is not None:
         result["live_pg_connections"] = pg_live.get("total_connections")
         result["live_pg_max_connections"] = pg_live.get("max_connections")
@@ -275,21 +343,10 @@ async def _live_query_service_error_logs(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _live_query_slow_sql_logs(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Live slow-SQL log probe: strictly zero synthetic fabrication when log backend is unconfigured."""
+    """Live slow-SQL log probe: queries Loki via LokiClient; zero synthetic fabrication on outage."""
     service = str(ctx.get("service_name", "order-ledger"))
     locks_live = await _live_inspect_pg_locks(ctx) if ctx.get("db_session") is not None else None
-    result: dict[str, Any] = {
-        "mode": "live",
-        "evidence_source": EvidenceSource.LIVE.value,
-        "source": "pg-stat-statements-live:unconfigured",
-        "service": service,
-        "log_source_available": False,
-        "entries": [],
-        "degraded_reason": (
-            "No live slow-SQL log collector configured; returning empty entries "
-            "without synthetic SQL log fabrication."
-        ),
-    }
+    result = await _query_loki_live_entries(ctx, service=service)
     if locks_live is not None:
         result["live_waiting_locks"] = locks_live.get("waiting_locks")
         result["live_total_locks"] = locks_live.get("total_locks")
@@ -297,25 +354,86 @@ async def _live_query_slow_sql_logs(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _live_query_gateway_latency_logs(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Live gateway log probe: strictly zero synthetic fabrication when log backend is unconfigured."""
+    """Live gateway log probe: queries Loki via LokiClient; zero synthetic fabrication on outage."""
     service = str(ctx.get("service_name", "catalog-gateway"))
     redis_live = await _live_inspect_redis_hotkeys(ctx) if ctx.get("redis_client") is not None else None
-    result: dict[str, Any] = {
-        "mode": "live",
-        "evidence_source": EvidenceSource.LIVE.value,
-        "source": "envoy-logs-live:unconfigured",
-        "service": service,
-        "log_source_available": False,
-        "entries": [],
-        "degraded_reason": (
-            "No live gateway access-log backend configured; returning empty entries "
-            "without synthetic HTTP 504 fabrication."
-        ),
-    }
+    result = await _query_loki_live_entries(ctx, service=service)
     if redis_live is not None:
         result["live_redis_ops_per_sec"] = redis_live.get("instantaneous_ops_per_sec")
         result["live_redis_used_memory"] = redis_live.get("used_memory_human")
     return result
+
+
+def _query_tempo_bottlenecks(ctx: dict[str, Any]) -> dict[str, Any]:
+    service = str(ctx.get("service_name", "payment-core"))
+    return {
+        "mode": "mock",
+        "evidence_source": EvidenceSource.MOCK.value,
+        "trace_source": "tempo",
+        "source": "tempo-mock:search",
+        "service": service,
+        "trace_source_available": True,
+        "traces_scanned": 3,
+        "bottleneck_spans": [
+            {
+                "trace_id": "mock0000000000000000000000000001",
+                "service_name": service,
+                "span_name": "worker.task.execute",
+                "duration_ms": 1420.5,
+                "status": "ERROR",
+            }
+        ],
+    }
+
+
+async def _live_query_tempo_bottlenecks(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Live Tempo trace bottleneck probe; strictly zero synthetic fabrication when unreachable."""
+    service = str(ctx.get("service_name", "payment-core"))
+    tempo_client: TempoClient | None = ctx.get("tempo_client")
+    if tempo_client is None:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "trace_source": "tempo",
+            "source": "tempo-live:unconfigured",
+            "service": service,
+            "trace_source_available": False,
+            "traces_scanned": 0,
+            "bottleneck_spans": [],
+            "degraded_reason": (
+                "No live TempoClient configured; returning empty bottleneck_spans "
+                "without synthetic trace fabrication."
+            ),
+        }
+
+    search_res = await tempo_client.search_slow_or_error_traces(
+        service_name=service,
+        min_duration_ms=500,
+        limit=5,
+    )
+    if not search_res.available:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "trace_source": "tempo",
+            "source": "tempo-live:unreachable",
+            "service": service,
+            "trace_source_available": False,
+            "traces_scanned": 0,
+            "bottleneck_spans": [],
+            "degraded_reason": search_res.error or "Tempo unreachable or timed out.",
+        }
+
+    return {
+        "mode": "live",
+        "evidence_source": EvidenceSource.LIVE.value,
+        "trace_source": "tempo",
+        "source": "tempo-live:search",
+        "service": service,
+        "trace_source_available": True,
+        "traces_scanned": search_res.traces_scanned,
+        "bottleneck_spans": [b.model_dump() for b in search_res.bottleneck_spans],
+    }
 
 
 def _simulated_write_payload(base: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -565,11 +683,19 @@ async def _delegate_a2a_diagnosis_async(ctx: dict[str, Any]) -> dict[str, Any]:
 class ToolRegistry:
     """Registry of read-only diagnostic and high-risk write remediation tools."""
 
-    def __init__(self, execution_mode: str = "mock") -> None:
+    def __init__(
+        self,
+        execution_mode: str = "mock",
+        *,
+        loki_client: LokiClient | None = None,
+        tempo_client: TempoClient | None = None,
+    ) -> None:
         mode = execution_mode.strip().lower()
         if mode not in {"mock", "live"}:
             raise ValueError(f"Unsupported TOOL_EXECUTION_MODE={execution_mode!r}; expected 'mock' or 'live'.")
         self.execution_mode = mode
+        self.loki_client = loki_client
+        self.tempo_client = tempo_client
         self._tools: dict[str, ToolSpec] = {}
         for spec in [
             ToolSpec(
@@ -578,6 +704,13 @@ class ToolRegistry:
                 description="Query application error logs for pool exhaustion or timeouts.",
                 handler=_query_service_error_logs,
                 live_handler=_live_query_service_error_logs,
+            ),
+            ToolSpec(
+                name="query_tempo_bottlenecks",
+                permission=ToolPermission.READ_ONLY,
+                description="Search Grafana Tempo for slow or error traces and extract bottleneck spans.",
+                handler=_query_tempo_bottlenecks,
+                live_handler=_live_query_tempo_bottlenecks,
             ),
             ToolSpec(
                 name="inspect_pg_stat_activity",

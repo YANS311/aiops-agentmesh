@@ -16,6 +16,8 @@ services:
       OTEL_ENABLED: "true"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_SERVICE_NAME: aiops-worker
+      TEMPO_BASE_URL: http://tempo:3200
+      LOKI_BASE_URL: http://loki:3100
     depends_on:
       otel-collector:
         condition: service_started
@@ -63,6 +65,41 @@ services:
     ports:
       - "127.0.0.1:3200:3200"
 
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    mem_limit: 192m
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=24h"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - otel-collector
+      - alertmanager
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    mem_limit: 128m
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        printf '%s' "$$ALERTMANAGER_WEBHOOK_SECRET" > /tmp/webhook_secret
+        sed 's|/etc/alertmanager/webhook_secret|/tmp/webhook_secret|g' /etc/alertmanager/alertmanager.yml > /tmp/alertmanager.yml
+        exec /bin/alertmanager --config.file=/tmp/alertmanager.yml --storage.path=/alertmanager
+    environment:
+      ALERTMANAGER_WEBHOOK_SECRET: ${ALERTMANAGER_WEBHOOK_SECRET:?ALERTMANAGER_WEBHOOK_SECRET is required}
+    volumes:
+      - ./observability/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+
   grafana:
     image: grafana/grafana:11.3.1
     mem_limit: 256m
@@ -81,8 +118,11 @@ services:
       - otel-collector
       - loki
       - tempo
+      - prometheus
 
 volumes:
   loki_data:
   tempo_data:
   grafana_data:
+  prometheus_data:
+  alertmanager_data:

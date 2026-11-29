@@ -82,7 +82,19 @@ def create_app(
         redis_client = aioredis.from_url(resolved_redis_url, decode_responses=True)
         redis_bus = RedisEventBus(redis_client)
         skill_registry = SkillRegistry(resolved_skills_dir)
-        tool_registry = ToolRegistry(execution_mode=resolved_tool_mode)
+        tempo_client = TempoClient(
+            base_url=resolved_settings.tempo_base_url,
+            timeout_seconds=resolved_settings.observability_http_timeout_seconds,
+        )
+        loki_client = LokiClient(
+            base_url=resolved_settings.loki_base_url,
+            timeout_seconds=resolved_settings.observability_http_timeout_seconds,
+        )
+        tool_registry = ToolRegistry(
+            execution_mode=resolved_tool_mode,
+            loki_client=loki_client,
+            tempo_client=tempo_client,
+        )
         resolved_llm = llm_provider or build_llm_provider(resolved_settings)
 
         outbox_relay = OutboxRelay(
@@ -139,14 +151,8 @@ def create_app(
         app.state.outbox_relay = outbox_relay
         app.state.watchdog = watchdog
         app.state.worker = worker
-        app.state.tempo_client = TempoClient(
-            base_url=resolved_settings.tempo_base_url,
-            timeout_seconds=resolved_settings.observability_http_timeout_seconds,
-        )
-        app.state.loki_client = LokiClient(
-            base_url=resolved_settings.loki_base_url,
-            timeout_seconds=resolved_settings.observability_http_timeout_seconds,
-        )
+        app.state.tempo_client = tempo_client
+        app.state.loki_client = loki_client
         app.state.grafana_public_url = resolved_settings.grafana_public_url
         app.state.shutdown_report = None
 

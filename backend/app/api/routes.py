@@ -412,39 +412,63 @@ def _normalize_severity(raw: str | None) -> str | None:
     return mapping.get(upper, "P1")
 
 
-def _verify_alertmanager_hmac(raw_body: bytes, signature_header: str, secret: str) -> None:
-    sig = signature_header.strip()
-    if not sig:
-        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_SIGNATURE_MISSING").inc()
-        logger.warning("Alertmanager webhook rejected: missing X-Alertmanager-Signature header")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={
-                "code": "WEBHOOK_SIGNATURE_MISSING",
-                "message": "Missing X-Alertmanager-Signature HMAC-SHA256 header.",
-            },
-        )
-    provided = sig[7:].strip() if sig.lower().startswith("sha256=") else sig
-    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(provided.lower(), expected.lower()):
-        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_SIGNATURE_INVALID").inc()
-        logger.warning("Security audit: Alertmanager webhook HMAC-SHA256 verification failed")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "code": "WEBHOOK_SIGNATURE_INVALID",
-                "message": "Invalid X-Alertmanager-Signature HMAC-SHA256 digest.",
-            },
-        )
+def _verify_alertmanager_auth(
+    raw_body: bytes,
+    signature_header: str,
+    authorization_header: str,
+    secret: str,
+) -> None:
+    sig = (signature_header or "").strip()
+    auth = (authorization_header or "").strip()
+
+    if sig:
+        provided = sig[7:].strip() if sig.lower().startswith("sha256=") else sig
+        expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(provided.lower(), expected.lower()):
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_SIGNATURE_INVALID").inc()
+            logger.warning("Security audit: Alertmanager webhook HMAC-SHA256 verification failed")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "WEBHOOK_SIGNATURE_INVALID",
+                    "message": "Invalid X-Alertmanager-Signature HMAC-SHA256 digest.",
+                },
+            )
+        return
+
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if not token or not hmac.compare_digest(token, secret):
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_SIGNATURE_INVALID").inc()
+            logger.warning("Security audit: Alertmanager webhook Bearer token verification failed")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "WEBHOOK_SIGNATURE_INVALID",
+                    "message": "Invalid Alertmanager Authorization Bearer token.",
+                },
+            )
+        return
+
+    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_SIGNATURE_MISSING").inc()
+    logger.warning("Alertmanager webhook rejected: missing signature or bearer credentials")
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={
+            "code": "WEBHOOK_SIGNATURE_MISSING",
+            "message": "Missing X-Alertmanager-Signature or Authorization Bearer credential.",
+        },
+    )
 
 
 @router.post("/webhooks/alertmanager", response_model=AlertmanagerWebhookResponse)
 async def alertmanager_webhook(request: Request) -> AlertmanagerWebhookResponse:
     raw_body = await request.body()
     secret = request.app.state.settings.alertmanager_webhook_secret
-    _verify_alertmanager_hmac(
+    _verify_alertmanager_auth(
         raw_body,
         request.headers.get("x-alertmanager-signature", ""),
+        request.headers.get("authorization", ""),
         secret,
     )
     try:

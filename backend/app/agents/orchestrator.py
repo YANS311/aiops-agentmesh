@@ -42,6 +42,7 @@ from app.db.repositories import (
     renew_task_lease,
     serialize_trace_event,
 )
+from app.observability.clients import extract_trace_id_from_traceparent
 from app.observability.logging import bind_log_context
 from app.observability.metrics import (
     FAIL_CLOSED_BLOCKS_TOTAL,
@@ -781,20 +782,30 @@ class AIOpsOrchestrator:
                 if norm and norm not in merged_a2a_peers:
                     merged_a2a_peers.append(norm)
 
+        trace_ctx = (incident.blackboard or {}).get("_trace_context")
+        incident_trace_id = (
+            extract_trace_id_from_traceparent(trace_ctx.get("traceparent"))
+            if isinstance(trace_ctx, dict)
+            else None
+        )
+        diag_context = {
+            "incident_id": str(incident.id),
+            "fault_type": incident.fault_type,
+            "service_name": incident.service_name,
+            "alert_payload": incident.alert_payload,
+            "db_session": session,
+            "redis_client": self.redis_bus.redis,
+            "a2a_client": self.a2a_client,
+            "a2a_peer_urls": merged_a2a_peers,
+            "loki_client": self.tool_registry.loki_client,
+            "tempo_client": self.tool_registry.tempo_client,
+            "trace_id": incident_trace_id,
+        }
         spec, tool_output = await self.policy_guard.execute_authorized_async(
             agent_role=task.agent_role,
             tool_name=plan.tool_name,
             incident=incident,
-            context={
-                "incident_id": str(incident.id),
-                "fault_type": incident.fault_type,
-                "service_name": incident.service_name,
-                "alert_payload": incident.alert_payload,
-                "db_session": session,
-                "redis_client": self.redis_bus.redis,
-                "a2a_client": self.a2a_client,
-                "a2a_peer_urls": merged_a2a_peers,
-            },
+            context=diag_context,
             approval=None,
         )
 
@@ -847,6 +858,21 @@ class AIOpsOrchestrator:
         else:
             evidence_key = "log_diagnostics" if task.agent_role == "LOG_DIAGNOSTICS" else "db_diagnostics"
             evidence[evidence_key] = tool_output
+
+        if (
+            task.agent_role == "LOG_DIAGNOSTICS"
+            and self.tool_registry.execution_mode == "live"
+            and self.tool_registry.tempo_client is not None
+        ):
+            _, tempo_output = await self.policy_guard.execute_authorized_async(
+                agent_role=task.agent_role,
+                tool_name="query_tempo_bottlenecks",
+                incident=incident,
+                context=diag_context,
+                approval=None,
+            )
+            evidence["tempo_bottlenecks"] = tempo_output
+
         bb["evidence"] = evidence
         incident.blackboard = bb
         flag_modified(incident, "blackboard")
