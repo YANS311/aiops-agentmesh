@@ -135,19 +135,43 @@ class ConsensusArbiter:
         )
 
 
+_IGNORED_EVIDENCE_KEYS = {
+    "mode",
+    "evidence_source",
+    "source",
+    "service",
+    "peer_url",
+    "target_skill",
+    "a2a_status",
+    "task_id",
+    "artifacts",
+    "note",
+    "log_source_available",
+}
+
+
 def _extract_agent_citations(
     agent_id: str, evidence: dict[str, Any]
 ) -> tuple[list[EvidenceCitation], str]:
     """Mine concrete metric/log citations from blackboard evidence to ground each specialist."""
     citations: list[EvidenceCitation] = []
     sources_seen: set[str] = set()
+    seen_metrics: set[str] = set()
 
     def _add(metric: str, val: Any, tool: str, src: str) -> None:
-        if val is None or val == "" or val == []:
+        if metric in seen_metrics or val is None or val == "" or val == []:
             return
-        formatted = ", ".join(str(x) for x in val[:3]) if isinstance(val, list) else str(val)
+        if isinstance(val, dict):
+            formatted = ", ".join(f"{k}={v}" for k, v in list(val.items())[:3])
+        elif isinstance(val, list):
+            formatted = ", ".join(str(x) for x in val[:2])
+        else:
+            formatted = str(val)
+        if not formatted:
+            return
         if len(formatted) > 120:
             formatted = formatted[:117] + "..."
+        seen_metrics.add(metric)
         citations.append(
             EvidenceCitation(
                 metric=metric,
@@ -158,6 +182,16 @@ def _extract_agent_citations(
         )
         sources_seen.add(src)
 
+    def _mine_dict(d: dict[str, Any], tool: str, src: str, preferred: tuple[str, ...]) -> None:
+        for k in preferred:
+            if k in d and k not in _IGNORED_EVIDENCE_KEYS:
+                _add(k, d[k], tool, src)
+        for k, v in d.items():
+            if len(citations) >= 4:
+                break
+            if k not in _IGNORED_EVIDENCE_KEYS and not k.startswith("_"):
+                _add(k, v, tool, src)
+
     db_ev = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
     log_ev = evidence.get("log_diagnostics") if isinstance(evidence.get("log_diagnostics"), dict) else {}
     a2a_ev = evidence.get("a2a_diagnosis") if isinstance(evidence.get("a2a_diagnosis"), dict) else {}
@@ -167,44 +201,67 @@ def _extract_agent_citations(
             src = str(a2a_ev.get("evidence_source", "MOCK"))
             tool = str(a2a_ev.get("target_skill") or "delegate_a2a_diagnosis")
             artifacts = a2a_ev.get("artifacts") if isinstance(a2a_ev.get("artifacts"), dict) else {}
-            for k in (
-                "slow_cypher_count_5m",
-                "connection_pool_usage",
-                "active_transactions",
-                "missing_indexes",
-                "rag_p99_ms",
-                "empty_recall_rate",
-                "vector_index_ef_search",
-            ):
-                if k in artifacts:
-                    _add(k, artifacts[k], tool, src)
+            _mine_dict(
+                artifacts,
+                tool,
+                src,
+                (
+                    "slow_cypher_count_5m",
+                    "connection_pool_usage",
+                    "active_transactions",
+                    "missing_indexes",
+                    "rag_p99_ms",
+                    "empty_recall_rate",
+                    "vector_index_ef_search",
+                ),
+            )
         if db_ev:
             src = str(db_ev.get("evidence_source", "MOCK"))
             tool = str(db_ev.get("source") or "db_diagnostics")
-            for k in (
-                "active_connections",
-                "max_connections",
-                "pool_utilization",
-                "waiting_locks",
-                "long_running_queries",
-                "cpu_usage_pct",
-            ):
-                if k in db_ev:
-                    _add(k, db_ev[k], tool, src)
+            _mine_dict(
+                db_ev,
+                tool,
+                src,
+                (
+                    "active_connections",
+                    "total_connections",
+                    "max_connections",
+                    "idle_in_transaction_count",
+                    "waiting_locks",
+                    "total_locks",
+                    "oldest_idle_tx_seconds",
+                ),
+            )
     elif agent_id == "CACHE_AGENT":
-        if db_ev:
-            src = str(db_ev.get("evidence_source", "MOCK"))
-            tool = str(db_ev.get("source") or "redis_diagnostics")
+        if db_ev and any(
+            k in db_ev
             for k in (
                 "cache_hit_ratio",
+                "used_memory_human",
                 "used_memory_mb",
                 "evicted_keys",
-                "connected_clients",
-                "hotkey_qps",
                 "keyspace_misses",
-            ):
-                if k in db_ev:
-                    _add(k, db_ev[k], tool, src)
+                "miss_rate",
+                "hotkey_qps",
+                "top_hotkeys",
+            )
+        ):
+            src = str(db_ev.get("evidence_source", "MOCK"))
+            tool = str(db_ev.get("source") or "redis_diagnostics")
+            _mine_dict(
+                db_ev,
+                tool,
+                src,
+                (
+                    "miss_rate",
+                    "cache_hit_ratio",
+                    "used_memory_human",
+                    "evicted_keys",
+                    "keyspace_misses",
+                    "instantaneous_ops_per_sec",
+                    "top_hotkeys",
+                ),
+            )
         if not citations:
             src = str(db_ev.get("evidence_source") or a2a_ev.get("evidence_source") or "MOCK")
             _add("cache_status", "未检测到 Redis 热点/击穿异常（排除缓存瓶颈）", "cache_cross_check", src)
@@ -220,16 +277,27 @@ def _extract_agent_citations(
                     src,
                 )
             else:
-                for k in ("error_count", "timeout_count", "p99_latency_ms", "status_5xx_count"):
-                    if k in log_ev:
-                        _add(k, log_ev[k], tool, src)
-                entries = log_ev.get("entries") or log_ev.get("sample_errors") or log_ev.get("logs")
-                if isinstance(entries, list) and entries:
-                    _add("matched_entries", f"{len(entries)} 条", tool, src)
-                    _add("sample_log", entries[0], tool, src)
+                _mine_dict(
+                    log_ev,
+                    tool,
+                    src,
+                    (
+                        "error_count_5m",
+                        "error_count",
+                        "slow_query_count_5m",
+                        "p99_latency_ms",
+                        "top_signature",
+                        "sample_lines",
+                        "entries",
+                    ),
+                )
 
-    resolved_source = "LIVE" if (sources_seen and sources_seen == {"LIVE"}) else (next(iter(sources_seen)) if sources_seen else "MOCK")
-    return citations[:5], resolved_source
+    resolved_source = (
+        "LIVE"
+        if (sources_seen and sources_seen == {"LIVE"})
+        else (next(iter(sources_seen)) if sources_seen else "MOCK")
+    )
+    return citations[:4], resolved_source
 
 
 async def run_parallel_diagnosis_and_attribution(
