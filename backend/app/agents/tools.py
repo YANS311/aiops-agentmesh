@@ -932,8 +932,12 @@ async def _delegate_a2a_diagnosis_async(ctx: dict[str, Any]) -> dict[str, Any]:
             "artifacts": resp.artifacts,
         }
 
+    explicit_ev_src = str(resp.artifacts.get("evidence_source") or "").upper()
     adapter_mode = str(resp.artifacts.get("adapter_mode", "mock")).lower()
-    ev_src = EvidenceSource.LIVE.value if adapter_mode == "live" else EvidenceSource.MOCK.value
+    if explicit_ev_src in {EvidenceSource.LIVE.value, EvidenceSource.MOCK.value}:
+        ev_src = explicit_ev_src
+    else:
+        ev_src = EvidenceSource.LIVE.value if adapter_mode == "live" else EvidenceSource.MOCK.value
     return {
         "a2a_status": "COMPLETED",
         "evidence_source": ev_src,

@@ -118,6 +118,9 @@ services:
     environment:
       ADAPTER_MODE: ${ADAPTER_MODE:-mock}
       GUIDANCE_NEO4J_URI: ${GUIDANCE_NEO4J_URI:-}
+      GUIDANCE_NEO4J_USER: ${GUIDANCE_NEO4J_USER:-neo4j}
+      GUIDANCE_NEO4J_PASSWORD: ${GUIDANCE_NEO4J_PASSWORD:-}
+      GUIDANCE_RAG_HEALTH_URL: ${GUIDANCE_RAG_HEALTH_URL:-}
       GUIDANCE_RAG_METRICS_URL: ${GUIDANCE_RAG_METRICS_URL:-}
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8020/health')\""]
