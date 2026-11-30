@@ -79,6 +79,8 @@ async def run_worker_service(
         execution_mode=cfg.tool_execution_mode,
         loki_client=loki_client,
         tempo_client=tempo_client,
+        enable_live_remediation=cfg.enable_live_remediation,
+        live_remediation_allowed_app_name=cfg.live_remediation_allowed_app_name,
     )
     llm_provider = build_llm_provider(cfg)
 

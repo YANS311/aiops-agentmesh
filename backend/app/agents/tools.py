@@ -1,7 +1,10 @@
+import asyncio
 from collections.abc import Awaitable
 from dataclasses import dataclass
 from enum import StrEnum
 import inspect
+import logging
+import time
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -12,6 +15,10 @@ from app.a2a.models import A2ATaskRequest
 from app.agents.semantics import EvidenceSource, ExecutionOutcome
 from app.db.models import Incident, RemediationApproval
 from app.observability.clients import LokiClient, TempoClient
+from app.observability.metrics import FAIL_CLOSED_BLOCKS_TOTAL
+
+logger = logging.getLogger(__name__)
+DEFAULT_LIVE_REMEDIATION_APP_NAME = "target_order_svc"
 
 
 class ToolPermission(StrEnum):
@@ -492,6 +499,183 @@ def _enable_singleflight_and_prewarm_hotkey(ctx: dict[str, Any]) -> dict[str, An
     )
 
 
+async def _live_pg_terminate_whitelisted_backends(
+    ctx: dict[str, Any],
+    *,
+    tool_name: str,
+    fallback_sync_fn: Callable[[dict[str, Any]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Controlled real PG16 `pg_terminate_backend(pid)` with strict Fail-Closed whitelist guard.
+
+    Requires ENABLE_LIVE_REMEDIATION=true. Before terminating ANY PID, queries `pg_stat_activity`
+    + `pg_roles` and enforces ALL 4 invariants:
+      1. `application_name == allowed_app_name` (default `'target_order_svc'`)
+      2. `pid != pg_backend_pid()` (never terminate own control-plane session)
+      3. `rolsuper IS FALSE` (never terminate superuser / admin connections)
+      4. `state == 'idle in transaction'` OR session is actively blocking another query
+    """
+    if not bool(ctx.get("enable_live_remediation", False)):
+        return fallback_sync_fn(ctx)
+
+    session = ctx.get("db_session")
+    if session is None:
+        raise PolicyViolationError(
+            f"Fail-Closed: `{tool_name}` in live remediation mode requires an active PG16 session."
+        )
+
+    allowed_app = str(
+        ctx.get("live_remediation_allowed_app_name") or DEFAULT_LIVE_REMEDIATION_APP_NAME
+    ).strip()
+
+    # 1. Gather candidate PIDs (explicit target_pids > blackboard evidence > live auto-discovery)
+    explicit_pids = ctx.get("target_pids") or (ctx.get("alert_payload") or {}).get("target_pids")
+    candidate_pids: list[int] = []
+    if isinstance(explicit_pids, list) and explicit_pids:
+        candidate_pids = [int(p) for p in explicit_pids]
+    else:
+        bb = ctx.get("blackboard") if isinstance(ctx.get("blackboard"), dict) else {}
+        db_ev = (bb.get("evidence") or {}).get("db_diagnostics") if isinstance(bb.get("evidence"), dict) else {}
+        if isinstance(db_ev, dict):
+            raw_pids = db_ev.get("blocking_pids") or db_ev.get("suspect_pids") or []
+            candidate_pids = [int(p) for p in raw_pids if isinstance(p, int)]
+
+        if not candidate_pids:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT DISTINCT a.pid
+                        FROM pg_stat_activity a
+                        LEFT JOIN pg_roles r ON r.rolname = a.usename
+                        WHERE a.application_name = :app_name
+                          AND a.pid <> pg_backend_pid()
+                          AND COALESCE(r.rolsuper, true) = false
+                          AND (
+                              a.state = 'idle in transaction'
+                              OR EXISTS (
+                                  SELECT 1 FROM pg_stat_activity w
+                                  WHERE a.pid = ANY(pg_blocking_pids(w.pid))
+                              )
+                          )
+                        """
+                    ),
+                    {"app_name": allowed_app},
+                )
+            ).scalars().all()
+            candidate_pids = [int(p) for p in rows]
+
+    if not candidate_pids:
+        return {
+            "executed_tool": tool_name,
+            "simulated": False,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "allowed_application_name": allowed_app,
+            "terminated_pids": [],
+            "status": "NO_MATCHING_TARGET",
+            "note": f"No active blocking/idle-in-tx sessions matched whitelist application_name={allowed_app!r}.",
+        }
+
+    # 2. Strict Fail-Closed 4-part whitelist audit on EVERY candidate PID
+    verified_pids: list[int] = []
+    for pid in candidate_pids:
+        info = (
+            await session.execute(
+                text(
+                    """
+                    SELECT
+                        a.pid,
+                        COALESCE(a.application_name, '') AS application_name,
+                        COALESCE(a.usename, '') AS usename,
+                        COALESCE(r.rolsuper, true) AS is_superuser,
+                        COALESCE(a.state, '') AS state,
+                        (a.pid = pg_backend_pid()) AS is_self,
+                        EXISTS (
+                            SELECT 1 FROM pg_stat_activity w
+                            WHERE a.pid = ANY(pg_blocking_pids(w.pid))
+                        ) AS is_blocking
+                    FROM pg_stat_activity a
+                    LEFT JOIN pg_roles r ON r.rolname = a.usename
+                    WHERE a.pid = :pid
+                    """
+                ),
+                {"pid": pid},
+            )
+        ).one_or_none()
+
+        rejection_reason: str | None = None
+        if info is None:
+            rejection_reason = f"PID {pid} not found in pg_stat_activity."
+        elif bool(info.is_self):
+            rejection_reason = f"PID {pid} is the current control-plane session (pg_backend_pid())."
+        elif str(info.application_name) != allowed_app:
+            rejection_reason = (
+                f"PID {pid} application_name={info.application_name!r} does not match "
+                f"whitelist {allowed_app!r}."
+            )
+        elif bool(info.is_superuser):
+            rejection_reason = f"PID {pid} belongs to PostgreSQL superuser role {info.usename!r}."
+        elif str(info.state) != "idle in transaction" and not bool(info.is_blocking):
+            rejection_reason = (
+                f"PID {pid} is neither 'idle in transaction' nor actively blocking "
+                f"(state={info.state!r}, is_blocking={info.is_blocking})."
+            )
+
+        if rejection_reason is not None:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_WHITELIST_REJECTED").inc()
+            logger.warning(
+                "Security audit: Fail-Closed pg_terminate_backend rejected pid=%s tool=%s reason=%s",
+                pid,
+                tool_name,
+                rejection_reason,
+            )
+            raise PolicyViolationError(
+                f"Fail-Closed whitelist guard blocked pg_terminate_backend({pid}): {rejection_reason}"
+            )
+        verified_pids.append(pid)
+
+    # 3. Execute real pg_terminate_backend on verified non-superuser target PIDs
+    terminated: list[int] = []
+    for pid in verified_pids:
+        ok = (
+            await session.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        ).scalar_one()
+        if ok:
+            terminated.append(pid)
+
+    logger.info(
+        "Live remediation `%s` terminated whitelisted PG16 PIDs=%s (app=%s)",
+        tool_name,
+        terminated,
+        allowed_app,
+    )
+    return {
+        "executed_tool": tool_name,
+        "simulated": False,
+        "evidence_source": EvidenceSource.LIVE.value,
+        "allowed_application_name": allowed_app,
+        "terminated_pids": terminated,
+        "terminated_total": len(terminated),
+        "execution_outcome": "PENDING_POST_CHECK",
+        "status": "EXECUTED",
+    }
+
+
+async def _live_terminate_idle_in_tx_and_recycle_pool(ctx: dict[str, Any]) -> dict[str, Any]:
+    return await _live_pg_terminate_whitelisted_backends(
+        ctx,
+        tool_name="terminate_idle_in_tx_and_recycle_pool",
+        fallback_sync_fn=_terminate_idle_in_tx_and_recycle_pool,
+    )
+
+
+async def _live_cancel_blocking_backend_pid(ctx: dict[str, Any]) -> dict[str, Any]:
+    return await _live_pg_terminate_whitelisted_backends(
+        ctx,
+        tool_name="cancel_blocking_backend_pid",
+        fallback_sync_fn=_cancel_blocking_backend_pid,
+    )
+
+
 def _create_neo4j_index_and_throttle_cypher(ctx: dict[str, Any]) -> dict[str, Any]:
     service = ctx.get("service_name", "guidance-knowledge-graph")
     return _simulated_write_payload(
@@ -555,6 +739,89 @@ async def run_remediation_post_check(
             "summary": "Independent Post-Check confirmed target metrics recovered within normal SLO bounds.",
             "probe_data": {"verified_via": "independent_read_only_probe"},
         }
+
+    # Real PG16 Post-Check for terminated whitelisted backend PIDs:
+    # Independently poll pg_stat_activity & pg_locks until target PIDs vanish and waiting locks == 0.
+    terminated_pids = execution_result.get("terminated_pids")
+    session = context.get("db_session")
+    if (
+        isinstance(terminated_pids, list)
+        and terminated_pids
+        and session is not None
+        and not execution_result.get("simulated", True)
+    ):
+        allowed_app = str(
+            execution_result.get("allowed_application_name")
+            or context.get("live_remediation_allowed_app_name")
+            or DEFAULT_LIVE_REMEDIATION_APP_NAME
+        )
+        timeout_s = float(context.get("post_check_timeout_seconds", 3.0))
+        deadline = time.monotonic() + max(0.2, timeout_s)
+        remaining_pids: list[int] = list(terminated_pids)
+        waiting_locks = -1
+
+        while True:
+            # Clear PostgreSQL per-transaction stats cache so pg_stat_activity reflects live state!
+            await session.execute(text("SELECT pg_stat_clear_snapshot()"))
+            remaining_pids = [
+                int(p)
+                for p in (
+                    await session.execute(
+                        text("SELECT pid FROM pg_stat_activity WHERE pid = ANY(:pids)"),
+                        {"pids": [int(p) for p in terminated_pids]},
+                    )
+                )
+                .scalars()
+                .all()
+            ]
+            waiting_locks = int(
+                (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT count(*)::int
+                            FROM pg_locks l
+                            JOIN pg_stat_activity a ON a.pid = l.pid
+                            WHERE NOT l.granted
+                              AND a.application_name = :app_name
+                            """
+                        ),
+                        {"app_name": allowed_app},
+                    )
+                ).scalar_one()
+            )
+            if not remaining_pids and waiting_locks == 0:
+                return {
+                    "outcome": ExecutionOutcome.VERIFIED.value,
+                    "evidence_source": EvidenceSource.LIVE.value,
+                    "summary": (
+                        f"Independent PG16 Post-Check verified: terminated PIDs {terminated_pids} "
+                        f"are gone and waiting_locks=0 for application_name={allowed_app!r}."
+                    ),
+                    "probe_data": {
+                        "verified_via": "pg16-live:pg_stat_activity+pg_locks",
+                        "terminated_pids": terminated_pids,
+                        "remaining_target_pids": remaining_pids,
+                        "waiting_locks": waiting_locks,
+                        "allowed_application_name": allowed_app,
+                    },
+                }
+            if time.monotonic() >= deadline:
+                return {
+                    "outcome": ExecutionOutcome.UNKNOWN.value,
+                    "evidence_source": EvidenceSource.LIVE.value,
+                    "summary": (
+                        f"Independent PG16 Post-Check timed out after {timeout_s:.1f}s: "
+                        f"remaining_pids={remaining_pids}, waiting_locks={waiting_locks}; "
+                        "human reconciliation required."
+                    ),
+                    "probe_data": {
+                        "verified_via": "pg16-live:pg_stat_activity+pg_locks",
+                        "remaining_target_pids": remaining_pids,
+                        "waiting_locks": waiting_locks,
+                    },
+                }
+            await asyncio.sleep(0.1)
 
     # Default real read-only probe verification against PG16 / Redis 7
     try:
@@ -689,6 +956,8 @@ class ToolRegistry:
         *,
         loki_client: LokiClient | None = None,
         tempo_client: TempoClient | None = None,
+        enable_live_remediation: bool = False,
+        live_remediation_allowed_app_name: str = DEFAULT_LIVE_REMEDIATION_APP_NAME,
     ) -> None:
         mode = execution_mode.strip().lower()
         if mode not in {"mock", "live"}:
@@ -696,6 +965,8 @@ class ToolRegistry:
         self.execution_mode = mode
         self.loki_client = loki_client
         self.tempo_client = tempo_client
+        self.enable_live_remediation = enable_live_remediation
+        self.live_remediation_allowed_app_name = live_remediation_allowed_app_name
         self._tools: dict[str, ToolSpec] = {}
         for spec in [
             ToolSpec(
@@ -759,12 +1030,14 @@ class ToolRegistry:
                 permission=ToolPermission.HIGH_RISK_WRITE,
                 description="Terminate idle-in-transaction PG16 backends and recycle pool.",
                 handler=_terminate_idle_in_tx_and_recycle_pool,
+                live_handler=_live_terminate_idle_in_tx_and_recycle_pool,
             ),
             ToolSpec(
                 name="cancel_blocking_backend_pid",
                 permission=ToolPermission.HIGH_RISK_WRITE,
-                description="Cancel blocking PostgreSQL backend queries via pg_cancel_backend.",
+                description="Cancel blocking PostgreSQL backend queries via pg_terminate_backend (whitelisted).",
                 handler=_cancel_blocking_backend_pid,
+                live_handler=_live_cancel_blocking_backend_pid,
             ),
             ToolSpec(
                 name="enable_singleflight_and_prewarm_hotkey",
@@ -869,11 +1142,19 @@ class PolicyGuard:
             incident=incident,
             approval=approval,
         )
-        if (
+        use_live_read = (
             (self.registry.execution_mode == "live" or spec.name == "delegate_a2a_diagnosis")
             and spec.permission == ToolPermission.READ_ONLY
             and spec.live_handler is not None
-        ):
+        )
+        use_live_write = (
+            self.registry.execution_mode == "live"
+            and self.registry.enable_live_remediation
+            and spec.permission == ToolPermission.HIGH_RISK_WRITE
+            and spec.live_handler is not None
+        )
+        if use_live_read or use_live_write:
+            assert spec.live_handler is not None
             res = spec.live_handler(context)
             if inspect.isawaitable(res):
                 return spec, await res

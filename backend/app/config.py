@@ -48,6 +48,8 @@ class Settings(BaseSettings):
     auto_init_db: bool = False
     embedded_workers: bool = False
     tool_execution_mode: str = "mock"
+    enable_live_remediation: bool = False
+    live_remediation_allowed_app_name: str = "target_order_svc"
     a2a_peer_urls: str = ""
     a2a_auth_token: str = ""
     a2a_timeout_seconds: float = 5.0

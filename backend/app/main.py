@@ -94,6 +94,8 @@ def create_app(
             execution_mode=resolved_tool_mode,
             loki_client=loki_client,
             tempo_client=tempo_client,
+            enable_live_remediation=resolved_settings.enable_live_remediation,
+            live_remediation_allowed_app_name=resolved_settings.live_remediation_allowed_app_name,
         )
         resolved_llm = llm_provider or build_llm_provider(resolved_settings)
 

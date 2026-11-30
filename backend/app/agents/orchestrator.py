@@ -1128,10 +1128,13 @@ class AIOpsOrchestrator:
         exec_ctx = {
             "service_name": incident.service_name,
             "alert_payload": incident.alert_payload,
+            "blackboard": incident.blackboard,
             "db_session": session,
             "redis_client": self.redis_bus.redis,
+            "enable_live_remediation": self.tool_registry.enable_live_remediation,
+            "live_remediation_allowed_app_name": self.tool_registry.live_remediation_allowed_app_name,
         }
-        spec, exec_result = self.policy_guard.execute_authorized(
+        spec, exec_result = await self.policy_guard.execute_authorized_async(
             agent_role="EXECUTOR",
             tool_name=tool_name,
             incident=incident,
