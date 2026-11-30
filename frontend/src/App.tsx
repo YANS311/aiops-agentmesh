@@ -648,7 +648,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Panel 1.5: Academy Guidance LIVE Connectivity Card (Phase 8.2 Scheme A: zero credentials in browser) */}
+        {/* Panel 1.5: Target Agent / System LIVE Connectivity Card (Phase 8.2 Scheme A: zero credentials in browser) */}
         <div
           data-testid="guidance-live-card"
           className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 flex flex-col justify-between"
@@ -657,7 +657,7 @@ export default function App() {
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-white flex items-center gap-2">
                 <Database className="h-4 w-4 text-emerald-400" />
-                导学 LIVE 连接
+                目标 Agent / 系统连通性
               </h2>
               <span
                 data-testid="guidance-adapter-mode-badge"
@@ -676,11 +676,16 @@ export default function App() {
             </div>
 
             <p className="text-[11px] text-slate-400 leading-relaxed">
-              凭据严格保留在服务端 <code className="font-mono text-slate-300">.env</code>，不经浏览器传输；由后端代为执行只读连通性探测。
+              目标系统凭据严格保留在服务端 <code className="font-mono text-slate-300">.env</code>，不经浏览器传输；由后端代为执行只读连通性探测。
             </p>
 
             {guidanceConn ? (
               <div className="space-y-2 text-xs">
+                {guidanceConn.peer_name && (
+                  <div className="text-[11px] font-mono text-cyan-300 truncate">
+                    目标节点：{guidanceConn.peer_name}
+                  </div>
+                )}
                 {guidanceConn.error && (
                   <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200">
                     {guidanceConn.error}
@@ -695,7 +700,7 @@ export default function App() {
                   <div className="space-y-1.5">
                     <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 space-y-1">
                       <div className="flex items-center justify-between">
-                        <span className="font-mono text-slate-200">eie-neo4j</span>
+                        <span className="font-mono text-slate-200">图数据库依赖 (Neo4j)</span>
                         <span
                           className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
                             guidanceConn.neo4j.available === true
@@ -727,7 +732,7 @@ export default function App() {
 
                     <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 space-y-1">
                       <div className="flex items-center justify-between">
-                        <span className="font-mono text-slate-200">eie-advisor</span>
+                        <span className="font-mono text-slate-200">目标业务服务 (HTTP / Metrics)</span>
                         <span
                           className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
                             guidanceConn.advisor.available === true
@@ -761,8 +766,7 @@ export default function App() {
               </div>
             ) : (
               <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/40 px-3 py-4 text-center text-[11px] text-slate-500">
-                点击下方按钮测试 <code className="font-mono">eie-neo4j</code> 与{' '}
-                <code className="font-mono">eie-advisor</code> 实时连通状态
+                点击下方按钮探测已接入目标 Agent 及下游依赖的实时连通状态
               </div>
             )}
           </div>
