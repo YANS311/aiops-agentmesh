@@ -134,6 +134,28 @@ class A2AClient:
                 f"Invalid A2ATaskResponse from {url}: {exc}",
             ) from exc
 
+    async def get_connectivity(self, base_url: str) -> dict[str, Any]:
+        """Call a peer's read-only `GET /connectivity` probe (guidance-a2a-adapter)."""
+        url = f"{base_url.rstrip('/')}/connectivity"
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout_seconds, transport=self.transport
+            ) as client:
+                resp = await client.get(url, headers=self._headers())
+        except httpx.TimeoutException as exc:
+            raise A2AClientError("A2A_TIMEOUT", f"Timed out probing {url}") from exc
+        except httpx.HTTPError as exc:
+            raise A2AClientError("A2A_UNREACHABLE", f"Failed to reach {url}") from exc
+        if resp.status_code != 200:
+            raise A2AClientError("A2A_HTTP_ERROR", f"Connectivity endpoint returned HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise A2AClientError("A2A_INVALID_RESPONSE", "Connectivity endpoint returned invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise A2AClientError("A2A_INVALID_RESPONSE", "Connectivity endpoint returned non-object JSON")
+        return data
+
     async def discover_peers(
         self, peer_urls: list[str], *, use_cache: bool = True
     ) -> list[A2ADiscoveryResult]:

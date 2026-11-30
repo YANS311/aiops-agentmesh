@@ -374,6 +374,79 @@ async def _live_diagnose_rag_pipeline(
     return result
 
 
+async def _probe_connectivity(
+    *,
+    adapter_mode: str,
+    neo4j_uri: str,
+    neo4j_user: str,
+    neo4j_password: str,
+    rag_health_url: str,
+    rag_metrics_url: str,
+    neo4j_driver_factory: Callable[[str, str, str, float], Any] | None,
+    rag_transport: httpx.AsyncBaseTransport | None,
+    timeout_seconds: float = 3.0,
+) -> dict[str, Any]:
+    """Read-only connectivity probe. NEVER returns URIs, usernames-with-secrets or passwords."""
+    result: dict[str, Any] = {
+        "adapter_mode": adapter_mode,
+        "neo4j_configured": bool(neo4j_uri),
+        "neo4j_password_configured": bool(neo4j_password),
+        "rag_health_configured": bool(rag_health_url),
+        "rag_metrics_configured": bool(rag_metrics_url),
+        "neo4j": {"probed": False, "available": None, "rtt_ms": None, "error": None},
+        "advisor": {"probed": False, "available": None, "rtt_ms": None, "error": None},
+    }
+    if adapter_mode != "live":
+        result["note"] = "ADAPTER_MODE=mock: no live dependency probed."
+        return result
+
+    # eie-neo4j: strict READ session, single `RETURN 1` round trip.
+    neo4j_state = result["neo4j"]
+    if not neo4j_uri:
+        neo4j_state.update(probed=True, available=False, error="GUIDANCE_NEO4J_URI is not configured.")
+    else:
+        factory = neo4j_driver_factory or _default_neo4j_driver_factory
+        driver: Any = None
+        try:
+            driver = factory(neo4j_uri, neo4j_user, neo4j_password, timeout_seconds)
+            t0 = time.perf_counter()
+            async with driver.session(default_access_mode="READ") as session:
+                await _run_read_query(session, "RETURN 1 AS ok")
+            neo4j_state.update(
+                probed=True,
+                available=True,
+                rtt_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            )
+        except Exception as exc:
+            neo4j_state.update(
+                probed=True,
+                available=False,
+                error=sanitize_error_message(exc, [neo4j_password, neo4j_user]),
+            )
+        finally:
+            if driver is not None and hasattr(driver, "close"):
+                try:
+                    await driver.close()
+                except Exception:
+                    pass
+
+    # eie-advisor: reuse the read-only HTTP probe.
+    rag = await _live_diagnose_rag_pipeline(
+        service="eie-advisor",
+        health_url=rag_health_url,
+        metrics_url=rag_metrics_url,
+        timeout_seconds=timeout_seconds,
+        transport=rag_transport,
+    )
+    result["advisor"] = {
+        "probed": True,
+        "available": bool(rag.get("available")),
+        "rtt_ms": rag.get("health_rtt_ms") if rag.get("health_rtt_ms") is not None else rag.get("metrics_rtt_ms"),
+        "error": rag.get("error"),
+    }
+    return result
+
+
 def _mock_diagnose_neo4j_cypher(service: str) -> dict[str, Any]:
     return {
         "adapter_mode": "mock",
@@ -444,6 +517,19 @@ def create_adapter_app(
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "adapter_mode": resolved_mode}
+
+    @app.get("/connectivity")
+    async def connectivity() -> dict[str, Any]:
+        return await _probe_connectivity(
+            adapter_mode=resolved_mode,
+            neo4j_uri=resolved_neo4j_uri,
+            neo4j_user=resolved_neo4j_user,
+            neo4j_password=resolved_neo4j_password,
+            rag_health_url=resolved_rag_health,
+            rag_metrics_url=resolved_rag_metrics,
+            neo4j_driver_factory=neo4j_driver_factory,
+            rag_transport=rag_transport,
+        )
 
     @app.get("/.well-known/agent.json", response_model=AgentCard)
     async def agent_card(request: Request) -> AgentCard:

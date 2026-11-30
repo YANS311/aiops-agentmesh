@@ -189,6 +189,27 @@ export interface A2APeerOut {
   created_at?: string | null;
 }
 
+export interface GuidanceDependencyStatus {
+  configured: boolean;
+  probed: boolean;
+  available: boolean | null;
+  rtt_ms: number | null;
+  error: string | null;
+}
+
+export interface GuidanceConnectionOut {
+  peer_found: boolean;
+  peer_name: string | null;
+  adapter_mode: string | null;
+  neo4j: GuidanceDependencyStatus;
+  advisor: GuidanceDependencyStatus;
+  rag_health_configured: boolean;
+  rag_metrics_configured: boolean;
+  neo4j_password_configured: boolean;
+  note: string | null;
+  error: string | null;
+}
+
 export interface NLParseResponse {
   query: string;
   fault_type: string;

@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from typing import Any
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
@@ -38,6 +39,8 @@ from app.api.schemas import (
     DLQItemOut,
     DLQListResponse,
     DLQReplayResponse,
+    GuidanceConnectionOut,
+    GuidanceDependencyStatus,
     HealthResponse,
     IncidentDetailOut,
     IncidentObservabilityOut,
@@ -107,6 +110,14 @@ def _validate_peer_base_url(raw_url: str) -> str:
     return cleaned
 
 
+_URL_CRED_RE = re.compile(r"(://[^:/@\s]+:)([^@\s]+)(@)")
+
+
+def _redact_probe_error(message: str) -> str:
+    """Defense-in-depth: strip URL userinfo passwords and cap length of adapter error text."""
+    return _URL_CRED_RE.sub(r"\1***\3", message)[:300]
+
+
 @router.post("/a2a/peers/discover", response_model=A2APeerDiscoverResponse)
 async def discover_a2a_peer(
     body: A2APeerDiscoverRequest,
@@ -123,6 +134,68 @@ async def discover_a2a_peer(
             detail={"code": exc.code, "message": exc.message},
         ) from exc
     return A2APeerDiscoverResponse(base_url=base_url, card=card.model_dump(mode="json"))
+
+
+@router.post("/a2a/guidance/test-connection", response_model=GuidanceConnectionOut)
+async def test_guidance_connection(
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> GuidanceConnectionOut:
+    """Backend-proxied read-only connectivity probe of the guidance-a2a-adapter.
+
+    Credentials stay in the adapter's local environment; this endpoint only surfaces
+    configured-flags, availability, RTT and a redacted error summary.
+    """
+    a2a_client = request.app.state.a2a_client
+    candidate_urls: list[str] = list(request.app.state.a2a_peer_urls or [])
+    async with request.app.state.session_factory() as session:
+        db_urls = (
+            await session.execute(select(A2APeer.base_url).where(A2APeer.enabled.is_(True)))
+        ).scalars().all()
+    for u in db_urls:
+        norm = u.strip().rstrip("/")
+        if norm and norm not in candidate_urls:
+            candidate_urls.append(norm)
+
+    found = await a2a_client.find_peer_for_skill(candidate_urls, "diagnose_neo4j_cypher")
+    if found is None:
+        return GuidanceConnectionOut(
+            peer_found=False,
+            error="No reachable A2A peer advertises `diagnose_neo4j_cypher` (guidance adapter not registered/online).",
+        )
+    peer_url, card = found
+
+    try:
+        data = await a2a_client.get_connectivity(peer_url)
+    except A2AClientError as exc:
+        return GuidanceConnectionOut(
+            peer_found=True, peer_name=card.name, error=f"{exc.code}: {exc.message}"
+        )
+
+    def _dep(raw: Any, configured: bool) -> GuidanceDependencyStatus:
+        raw = raw if isinstance(raw, dict) else {}
+        rtt = raw.get("rtt_ms")
+        err = raw.get("error")
+        return GuidanceDependencyStatus(
+            configured=configured,
+            probed=bool(raw.get("probed", False)),
+            available=raw.get("available") if isinstance(raw.get("available"), bool) else None,
+            rtt_ms=float(rtt) if isinstance(rtt, (int, float)) else None,
+            error=_redact_probe_error(str(err)) if err else None,
+        )
+
+    adv_configured = bool(data.get("rag_health_configured") or data.get("rag_metrics_configured"))
+    return GuidanceConnectionOut(
+        peer_found=True,
+        peer_name=card.name,
+        adapter_mode=str(data.get("adapter_mode") or "") or None,
+        neo4j=_dep(data.get("neo4j"), bool(data.get("neo4j_configured"))),
+        advisor=_dep(data.get("advisor"), adv_configured),
+        rag_health_configured=bool(data.get("rag_health_configured")),
+        rag_metrics_configured=bool(data.get("rag_metrics_configured")),
+        neo4j_password_configured=bool(data.get("neo4j_password_configured")),
+        note=str(data["note"]) if data.get("note") else None,
+    )
 
 
 @router.post("/a2a/peers", response_model=A2APeerOut, status_code=status.HTTP_201_CREATED)

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
+from asgi_lifespan import LifespanManager
 import httpx
 import pytest
 
@@ -14,7 +15,9 @@ from app.a2a.client import A2AClient
 from app.a2a.models import A2ATaskRequest
 from app.agents.semantics import EvidenceSource
 from app.agents.tools import PolicyGuard, ToolRegistry
+from app.config import Settings
 from app.db.models import Incident
+from app.main import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ADAPTER_APP_PATH = REPO_ROOT / "adapters" / "guidance_a2a_adapter" / "app.py"
@@ -292,3 +295,73 @@ async def test_undeclared_or_write_skill_rejected_fail_closed_and_a2a_blackboard
     assert out["evidence_source"] == EvidenceSource.LIVE.value
     assert out["artifacts"]["source"] == "neo4j"
     assert out["artifacts"]["available"] is True
+
+
+@pytest.mark.asyncio
+async def test_guidance_test_connection_endpoint_auth_and_zero_credential_leakage(
+    pg_engine_and_factory,
+    redis_client,
+) -> None:
+    """⑤ POST /api/v1/a2a/guidance/test-connection enforces VIEWER+ auth and NEVER leaks Neo4j credentials."""
+    adapter_mod = _load_adapter_module()
+    secret_pwd = "UltraSecretNeo4jPass_82B!"
+    secret_uri = f"bolt://neo4j:{secret_pwd}@127.0.0.1:7687"
+
+    def failing_neo4j(uri: str, user: str, pwd: str, timeout: float):
+        raise RuntimeError(f"Unauthorized for {secret_uri} with password={secret_pwd}")
+
+    def healthy_advisor(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/health":
+            return httpx.Response(200, json={"status": "healthy"})
+        return httpx.Response(200, json={"rag": {"bm25_docs": 227}})
+
+    adapter_app = adapter_mod.create_adapter_app(
+        adapter_mode="live",
+        neo4j_uri=secret_uri,
+        neo4j_user="neo4j",
+        neo4j_password=secret_pwd,
+        rag_health_url="http://127.0.0.1:8008/api/health",
+        rag_metrics_url="http://127.0.0.1:8008/api/metrics",
+        neo4j_driver_factory=failing_neo4j,
+        rag_transport=httpx.MockTransport(healthy_advisor),
+    )
+    a2a_client = A2AClient(transport=httpx.ASGITransport(app=adapter_app))
+
+    settings = Settings(auto_init_db=False, embedded_workers=False)
+    app = create_app(
+        settings=settings,
+        database_url=settings.test_database_url,
+        redis_url=settings.test_redis_url,
+        a2a_client=a2a_client,
+        a2a_peer_urls=["http://guidance-live.local"],
+    )
+
+    viewer_headers = {"Authorization": f"Bearer {settings.rbac_viewer_token}"}
+    async with LifespanManager(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            # 1. Anonymous -> 401 AUTH_REQUIRED
+            r_unauth = await client.post("/api/v1/a2a/guidance/test-connection")
+            assert r_unauth.status_code == 401
+
+            # 2. VIEWER -> 200 OK with live probe status and ZERO password/URI leakage
+            r_ok = await client.post(
+                "/api/v1/a2a/guidance/test-connection",
+                headers=viewer_headers,
+            )
+            assert r_ok.status_code == 200
+            raw_text = r_ok.text
+            assert secret_pwd not in raw_text
+            assert secret_uri not in raw_text
+
+            body = r_ok.json()
+            assert body["peer_found"] is True
+            assert body["adapter_mode"] == "live"
+            assert body["neo4j"]["configured"] is True
+            assert body["neo4j_password_configured"] is True
+            assert body["neo4j"]["available"] is False
+            assert "***" in (body["neo4j"]["error"] or "")
+            assert body["advisor"]["configured"] is True
+            assert body["advisor"]["available"] is True
+            assert body["advisor"]["rtt_ms"] is not None

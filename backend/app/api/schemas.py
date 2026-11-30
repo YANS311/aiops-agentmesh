@@ -274,6 +274,27 @@ class IncidentObservabilityOut(BaseModel):
     logs: list[ObservabilityLogEntryOut] = Field(default_factory=list)
 
 
+class GuidanceDependencyStatus(BaseModel):
+    configured: bool = False
+    probed: bool = False
+    available: bool | None = None
+    rtt_ms: float | None = None
+    error: str | None = None
+
+
+class GuidanceConnectionOut(BaseModel):
+    peer_found: bool
+    peer_name: str | None = None
+    adapter_mode: str | None = None
+    neo4j: GuidanceDependencyStatus = Field(default_factory=GuidanceDependencyStatus)
+    advisor: GuidanceDependencyStatus = Field(default_factory=GuidanceDependencyStatus)
+    rag_health_configured: bool = False
+    rag_metrics_configured: bool = False
+    neo4j_password_configured: bool = False
+    note: str | None = None
+    error: str | None = None
+
+
 class DLQItemOut(BaseModel):
     item_type: str
     item_id: str

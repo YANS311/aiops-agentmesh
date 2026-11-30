@@ -35,6 +35,7 @@ import {
   registerA2APeer,
   rejectIncident,
   subscribeIncidentEvents,
+  testGuidanceConnection,
 } from './api';
 import { MathFormula } from './components/MathFormula';
 import { ObservabilityPanel } from './components/ObservabilityPanel';
@@ -43,6 +44,7 @@ import type {
   A2APeerOut,
   ActorInfo,
   ConsensusReport,
+  GuidanceConnectionOut,
   HealthResponse,
   IncidentDetail,
   IncidentSummary,
@@ -133,6 +135,8 @@ export default function App() {
   const [nlQuery, setNlQuery] = useState<string>('');
   const [nlDraft, setNlDraft] = useState<NLParseResponse | null>(null);
   const [detailTab, setDetailTab] = useState<'overview' | 'observability'>('overview');
+  const [guidanceConn, setGuidanceConn] = useState<GuidanceConnectionOut | null>(null);
+  const [guidanceTesting, setGuidanceTesting] = useState<boolean>(false);
 
   const refreshListAndDetail = useCallback(
     async (targetId: string | null) => {
@@ -394,6 +398,19 @@ export default function App() {
     }
   };
 
+  const handleTestGuidanceConnection = async () => {
+    setGuidanceTesting(true);
+    setUiError(null);
+    try {
+      const res = await testGuidanceConnection(ROLE_TOKENS[activeRole]);
+      setGuidanceConn(res);
+    } catch (err) {
+      setUiError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGuidanceTesting(false);
+    }
+  };
+
   const evidence = (detail?.blackboard?.evidence ?? {}) as Record<string, unknown>;
   const matchedSkill = (detail?.blackboard?.matched_skill ?? null) as Record<string, string> | null;
   const consensusReport = ((detail?.trajectory?.trajectory_doc?.consensus_report ??
@@ -510,8 +527,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Phase 6.1 Top Action Strip: A2A Peer Registration + Natural Language Troubleshooting */}
-      <section className="max-w-7xl w-full mx-auto px-6 pt-5 grid grid-cols-1 lg:grid-cols-2 gap-5">
+      {/* Phase 6.1 + 8.2 Top Action Strip: A2A Peer Registration + Guidance LIVE Connectivity + Natural Language Troubleshooting */}
+      <section className="max-w-7xl w-full mx-auto px-6 pt-5 grid grid-cols-1 lg:grid-cols-3 gap-5">
         {/* Panel 1: A2A External Agent Onboarding */}
         <div
           data-testid="a2a-onboarding-panel"
@@ -629,6 +646,137 @@ export default function App() {
               ))
             )}
           </div>
+        </div>
+
+        {/* Panel 1.5: Academy Guidance LIVE Connectivity Card (Phase 8.2 Scheme A: zero credentials in browser) */}
+        <div
+          data-testid="guidance-live-card"
+          className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 flex flex-col justify-between"
+        >
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white flex items-center gap-2">
+                <Database className="h-4 w-4 text-emerald-400" />
+                导学 LIVE 连接
+              </h2>
+              <span
+                data-testid="guidance-adapter-mode-badge"
+                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border ${
+                  guidanceConn?.adapter_mode === 'live'
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                    : guidanceConn?.adapter_mode === 'mock'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }`}
+              >
+                {guidanceConn?.adapter_mode
+                  ? guidanceConn.adapter_mode.toUpperCase()
+                  : '未探测'}
+              </span>
+            </div>
+
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              凭据严格保留在服务端 <code className="font-mono text-slate-300">.env</code>，不经浏览器传输；由后端代为执行只读连通性探测。
+            </p>
+
+            {guidanceConn ? (
+              <div className="space-y-2 text-xs">
+                {guidanceConn.error && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200">
+                    {guidanceConn.error}
+                  </div>
+                )}
+                {guidanceConn.note && (
+                  <div className="rounded-lg border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-300">
+                    {guidanceConn.note}
+                  </div>
+                )}
+                {guidanceConn.peer_found && !guidanceConn.error && (
+                  <div className="space-y-1.5">
+                    <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono text-slate-200">eie-neo4j</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                            guidanceConn.neo4j.available === true
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : guidanceConn.neo4j.available === false
+                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                          }`}
+                        >
+                          {guidanceConn.neo4j.available === true
+                            ? `ONLINE${guidanceConn.neo4j.rtt_ms != null ? ` · ${guidanceConn.neo4j.rtt_ms}ms` : ''}`
+                            : guidanceConn.neo4j.available === false
+                            ? 'OFFLINE'
+                            : guidanceConn.neo4j.configured
+                            ? '已配置'
+                            : '未配置'}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        URI：{guidanceConn.neo4j.configured ? '已配置' : '未配置'} | 密码：
+                        {guidanceConn.neo4j_password_configured ? '已配置' : '未配置'}
+                      </div>
+                      {guidanceConn.neo4j.error && (
+                        <div className="text-[10px] font-mono text-rose-300 break-all">
+                          {guidanceConn.neo4j.error}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono text-slate-200">eie-advisor</span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
+                            guidanceConn.advisor.available === true
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : guidanceConn.advisor.available === false
+                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                          }`}
+                        >
+                          {guidanceConn.advisor.available === true
+                            ? `ONLINE${guidanceConn.advisor.rtt_ms != null ? ` · ${guidanceConn.advisor.rtt_ms}ms` : ''}`
+                            : guidanceConn.advisor.available === false
+                            ? 'OFFLINE'
+                            : guidanceConn.advisor.configured
+                            ? '已配置'
+                            : '未配置'}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        Health：{guidanceConn.rag_health_configured ? '已配置' : '未配置'} | Metrics：
+                        {guidanceConn.rag_metrics_configured ? '已配置' : '未配置'}
+                      </div>
+                      {guidanceConn.advisor.error && (
+                        <div className="text-[10px] font-mono text-rose-300 break-all">
+                          {guidanceConn.advisor.error}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/40 px-3 py-4 text-center text-[11px] text-slate-500">
+                点击下方按钮测试 <code className="font-mono">eie-neo4j</code> 与{' '}
+                <code className="font-mono">eie-advisor</code> 实时连通状态
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="guidance-test-connection-btn"
+            onClick={handleTestGuidanceConnection}
+            disabled={guidanceTesting}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white transition cursor-pointer"
+          >
+            <Activity className={`h-3.5 w-3.5 ${guidanceTesting ? 'animate-spin' : ''}`} />
+            {guidanceTesting ? '正在探测连通性...' : '一键测试连通性'}
+          </button>
         </div>
 
         {/* Panel 2: Natural Language Troubleshooting */}

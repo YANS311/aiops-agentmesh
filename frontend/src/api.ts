@@ -2,6 +2,7 @@ import type {
   A2APeerDiscoverResponse,
   A2APeerOut,
   ActorInfo,
+  GuidanceConnectionOut,
   HealthResponse,
   IncidentDetail,
   IncidentObservability,
@@ -247,4 +248,12 @@ export async function fetchIncidentObservability(
     headers: authHeaders(token, false),
   });
   return parseJsonOrThrow<IncidentObservability>(resp);
+}
+
+export async function testGuidanceConnection(token: string): Promise<GuidanceConnectionOut> {
+  const resp = await fetch('/api/v1/a2a/guidance/test-connection', {
+    method: 'POST',
+    headers: authHeaders(token, false),
+  });
+  return parseJsonOrThrow<GuidanceConnectionOut>(resp);
 }
