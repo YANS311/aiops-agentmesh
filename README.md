@@ -6,7 +6,7 @@
 Production-grade multi-agent AIOps troubleshooting control plane built with **Python 3.12 + FastAPI + PostgreSQL 16 + Redis 7 + Alembic + Prometheus** and **Vite + React + TypeScript + Tailwind CSS + Nginx**.
 
 > **Automated CI/CD Pipeline**:
-> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 66-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q` and `docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
+> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 70-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q` and `docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
 > - **CD** ([.github/workflows/cd.yml](.github/workflows/cd.yml)): Triggered on `v*` release tags to build and push multi-service container images (`backend` & `frontend`) to **GitHub Container Registry (GHCR)** and publish the **GitHub Release** with `docker-compose.prod.yml`.
 
 ## Architecture Highlights
@@ -135,6 +135,16 @@ python benchmarks/run_load_benchmark.py --tiers 10 30 50 --workers 4 --archivers
 
 # 12-Case Real DeepSeek Adversarial & Fault-Injection Eval (uses local .env)
 python benchmarks/run_llm_eval.py
+```
+
+#### 5. k6 Alert Storm Load Test & SIGKILL Chaos Drill (`Phase 8.3`)
+
+```bash
+# k6 duplicate-fingerprint + ramping unique alert storm (Thresholds: failed < 1%, P95 < 500ms)
+BASE_URL=http://127.0.0.1:8088 ALERTMANAGER_WEBHOOK_SECRET=<your-secret> k6 run loadtest/k6_alert_storm.js
+
+# One-command SIGKILL Chaos Drill against docker-compose.prod.yml (built-in async load generator)
+python scripts/chaos_kill_drill.py --base-url http://127.0.0.1:8088 --report docs/CHAOS_DRILL_REPORT.md
 ```
 
 ## Production Deployment (`docker-compose.prod.yml`)
