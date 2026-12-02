@@ -1,0 +1,302 @@
+"""AgentEval API routes: batch run management, QCP details, and version regression comparison."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, select
+from sqlalchemy.orm import selectinload
+
+from app.auth.rbac import Actor, require_authenticated, require_sre_approver
+from app.db.models import EvalCaseResult, EvalRun
+from app.eval.engine import evaluate_run_by_id
+
+eval_router = APIRouter(prefix="/api/v1/eval", tags=["agent-eval"])
+
+
+class EvalRunCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    model_tag: str = Field(default="mock", min_length=1, max_length=128)
+    prompt_version: str = Field(default="v1.0", min_length=1, max_length=64)
+    incident_ids: list[UUID] = Field(min_length=1)
+    ground_truths: dict[str, str] = Field(default_factory=dict)
+    execute_inline: bool = False
+
+
+class EvalCaseResultOut(BaseModel):
+    id: UUID
+    run_id: UUID
+    incident_id: UUID
+    rule_score: float
+    judge_score: float
+    overall_score: float
+    qcp_metrics: dict[str, Any]
+    failure_category: str
+    rule_breakdown: dict[str, Any]
+    judge_rationale: dict[str, Any]
+    created_at: datetime
+
+
+class EvalRunSummaryOut(BaseModel):
+    id: UUID
+    name: str
+    model_tag: str
+    prompt_version: str
+    status: str
+    incident_ids: list[str]
+    summary_metrics: dict[str, Any]
+    error_message: str | None = None
+    created_by: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class EvalRunDetailOut(EvalRunSummaryOut):
+    case_results: list[EvalCaseResultOut] = Field(default_factory=list)
+
+
+class EvalCaseRegressionItem(BaseModel):
+    incident_id: UUID
+    base_score: float
+    target_score: float
+    delta: float
+    base_category: str
+    target_category: str
+
+
+class EvalCompareOut(BaseModel):
+    base_run_id: UUID
+    target_run_id: UUID
+    base_prompt_version: str
+    target_prompt_version: str
+    common_case_count: int
+    quality_delta: float
+    cost_delta: float
+    latency_delta_ms: float
+    regressions: list[EvalCaseRegressionItem]
+    improvements: list[EvalCaseRegressionItem]
+
+
+def _serialize_case(row: EvalCaseResult) -> EvalCaseResultOut:
+    return EvalCaseResultOut(
+        id=row.id,
+        run_id=row.run_id,
+        incident_id=row.incident_id,
+        rule_score=row.rule_score,
+        judge_score=row.judge_score,
+        overall_score=row.overall_score,
+        qcp_metrics=dict(row.qcp_metrics or {}),
+        failure_category=row.failure_category,
+        rule_breakdown=dict(row.rule_breakdown or {}),
+        judge_rationale=dict(row.judge_rationale or {}),
+        created_at=row.created_at,
+    )
+
+
+def _serialize_run_summary(run: EvalRun) -> EvalRunSummaryOut:
+    return EvalRunSummaryOut(
+        id=run.id,
+        name=run.name,
+        model_tag=run.model_tag,
+        prompt_version=run.prompt_version,
+        status=run.status,
+        incident_ids=list(run.incident_ids or []),
+        summary_metrics=dict(run.summary_metrics or {}),
+        error_message=run.error_message,
+        created_by=run.created_by,
+        created_at=run.created_at,
+        completed_at=run.completed_at,
+    )
+
+
+@eval_router.post(
+    "/runs",
+    response_model=EvalRunDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_eval_run(
+    payload: EvalRunCreateRequest,
+    request: Request,
+    actor: Actor = Depends(require_sre_approver),
+) -> EvalRunDetailOut:
+    session_factory = request.app.state.session_factory
+    orchestrator = request.app.state.orchestrator
+    async with session_factory() as session:
+        run = EvalRun(
+            name=payload.name,
+            model_tag=payload.model_tag,
+            prompt_version=payload.prompt_version,
+            status="PENDING",
+            incident_ids=[str(i) for i in payload.incident_ids],
+            ground_truths=dict(payload.ground_truths or {}),
+            summary_metrics={},
+            created_by=actor.actor_id,
+        )
+        session.add(run)
+        await session.commit()
+        await session.refresh(run)
+        run_id = run.id
+
+    if payload.execute_inline:
+        try:
+            run = await evaluate_run_by_id(
+                session_factory,
+                run_id,
+                llm_provider=orchestrator.llm,
+            )
+        except LookupError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "INCIDENT_NOT_FOUND", "message": str(exc)},
+            ) from exc
+        return EvalRunDetailOut(
+            **_serialize_run_summary(run).model_dump(),
+            case_results=[_serialize_case(c) for c in run.case_results],
+        )
+
+    return EvalRunDetailOut(**_serialize_run_summary(run).model_dump(), case_results=[])
+
+
+@eval_router.get("/runs", response_model=list[EvalRunSummaryOut])
+async def list_eval_runs(
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=100),
+    _actor: Actor = Depends(require_authenticated),
+) -> list[EvalRunSummaryOut]:
+    session_factory = request.app.state.session_factory
+    async with session_factory() as session:
+        rows = (
+            await session.execute(
+                select(EvalRun).order_by(desc(EvalRun.created_at)).limit(limit)
+            )
+        ).scalars().all()
+        return [_serialize_run_summary(r) for r in rows]
+
+
+@eval_router.get("/runs/{run_id}", response_model=EvalRunDetailOut)
+async def get_eval_run_detail(
+    run_id: UUID,
+    request: Request,
+    _actor: Actor = Depends(require_authenticated),
+) -> EvalRunDetailOut:
+    session_factory = request.app.state.session_factory
+    async with session_factory() as session:
+        run = (
+            await session.execute(
+                select(EvalRun)
+                .where(EvalRun.id == run_id)
+                .options(selectinload(EvalRun.case_results))
+            )
+        ).scalar_one_or_none()
+        if run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "EVAL_RUN_NOT_FOUND", "message": f"EvalRun {run_id} not found"},
+            )
+        return EvalRunDetailOut(
+            **_serialize_run_summary(run).model_dump(),
+            case_results=[_serialize_case(c) for c in run.case_results],
+        )
+
+
+@eval_router.get("/compare", response_model=EvalCompareOut)
+async def compare_eval_runs(
+    request: Request,
+    base_run_id: UUID = Query(...),
+    target_run_id: UUID = Query(...),
+    _actor: Actor = Depends(require_authenticated),
+) -> EvalCompareOut:
+    session_factory = request.app.state.session_factory
+    async with session_factory() as session:
+        base_run = (
+            await session.execute(
+                select(EvalRun)
+                .where(EvalRun.id == base_run_id)
+                .options(selectinload(EvalRun.case_results))
+            )
+        ).scalar_one_or_none()
+        target_run = (
+            await session.execute(
+                select(EvalRun)
+                .where(EvalRun.id == target_run_id)
+                .options(selectinload(EvalRun.case_results))
+            )
+        ).scalar_one_or_none()
+
+    if base_run is None or target_run is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "EVAL_RUN_NOT_FOUND", "message": "Base or target EvalRun not found"},
+        )
+    if base_run.status != "COMPLETED" or target_run.status != "COMPLETED":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "EVAL_RUN_NOT_COMPLETED",
+                "message": "Both base and target EvalRuns must be COMPLETED before comparison.",
+            },
+        )
+
+    base_map = {c.incident_id: c for c in base_run.case_results}
+    target_map = {c.incident_id: c for c in target_run.case_results}
+    common_ids = [iid for iid in base_map if iid in target_map]
+
+    regressions: list[EvalCaseRegressionItem] = []
+    improvements: list[EvalCaseRegressionItem] = []
+    if common_ids:
+        base_avg_q = sum(base_map[i].overall_score for i in common_ids) / len(common_ids)
+        target_avg_q = sum(target_map[i].overall_score for i in common_ids) / len(common_ids)
+        base_avg_cost = sum(
+            float((base_map[i].qcp_metrics or {}).get("estimated_cost_usd", 0.0)) for i in common_ids
+        ) / len(common_ids)
+        target_avg_cost = sum(
+            float((target_map[i].qcp_metrics or {}).get("estimated_cost_usd", 0.0)) for i in common_ids
+        ) / len(common_ids)
+        base_avg_lat = sum(
+            float((base_map[i].qcp_metrics or {}).get("duration_ms", 0.0)) for i in common_ids
+        ) / len(common_ids)
+        target_avg_lat = sum(
+            float((target_map[i].qcp_metrics or {}).get("duration_ms", 0.0)) for i in common_ids
+        ) / len(common_ids)
+
+        for iid in common_ids:
+            b = base_map[iid]
+            t = target_map[iid]
+            delta = round(t.overall_score - b.overall_score, 2)
+            item = EvalCaseRegressionItem(
+                incident_id=iid,
+                base_score=b.overall_score,
+                target_score=t.overall_score,
+                delta=delta,
+                base_category=b.failure_category,
+                target_category=t.failure_category,
+            )
+            if delta < 0:
+                regressions.append(item)
+            elif delta > 0:
+                improvements.append(item)
+
+        quality_delta = round(target_avg_q - base_avg_q, 2)
+        cost_delta = round(target_avg_cost - base_avg_cost, 6)
+        latency_delta_ms = round(target_avg_lat - base_avg_lat, 2)
+    else:
+        quality_delta = 0.0
+        cost_delta = 0.0
+        latency_delta_ms = 0.0
+
+    return EvalCompareOut(
+        base_run_id=base_run.id,
+        target_run_id=target_run.id,
+        base_prompt_version=base_run.prompt_version,
+        target_prompt_version=target_run.prompt_version,
+        common_case_count=len(common_ids),
+        quality_delta=quality_delta,
+        cost_delta=cost_delta,
+        latency_delta_ms=latency_delta_ms,
+        regressions=regressions,
+        improvements=improvements,
+    )

@@ -14,6 +14,7 @@ from app.agents.orchestrator import AgentWorker, AIOpsOrchestrator
 from app.agents.reliability import LeaseWatchdog, OutboxRelay
 from app.agents.tools import ToolRegistry
 from app.agents.trajectory_consumer import TrajectoryStreamConsumer
+from app.api.eval_routes import eval_router
 from app.api.routes import router as api_router
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker, init_db
@@ -216,6 +217,7 @@ def create_app(
         allow_headers=["*"],
     )
     app.include_router(api_router)
+    app.include_router(eval_router)
 
     @app.get("/.well-known/agent.json", response_model=AgentCard, include_in_schema=True)
     async def well_known_agent_card(request: Request) -> AgentCard:

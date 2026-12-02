@@ -6,6 +6,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Identity,
     Index,
@@ -267,3 +268,62 @@ class A2APeer(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
     )
+
+
+class EvalRun(Base):
+    """Batch evaluation run metadata and aggregated QCP + failure-attribution summary."""
+
+    __tablename__ = "eval_runs"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    model_tag: Mapped[str] = mapped_column(String(128), nullable=False, default="mock")
+    prompt_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v1.0")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING", index=True)
+    incident_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    ground_truths: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False, default=dict)
+    summary_metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    case_results: Mapped[list["EvalCaseResult"]] = relationship(
+        back_populates="eval_run", cascade="all, delete-orphan", order_by="EvalCaseResult.created_at"
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_eval_runs_pending_partial",
+            "created_at",
+            postgresql_where=text("status = 'PENDING'"),
+        ),
+    )
+
+
+class EvalCaseResult(Base):
+    """Per-incident hybrid evaluation score, QCP metrics, and failure attribution."""
+
+    __tablename__ = "eval_case_results"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("eval_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    incident_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    rule_score: Mapped[float] = mapped_column(Float, nullable=False)
+    judge_score: Mapped[float] = mapped_column(Float, nullable=False)
+    overall_score: Mapped[float] = mapped_column(Float, nullable=False)
+    qcp_metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    failure_category: Mapped[str] = mapped_column(String(64), nullable=False, default="PASS")
+    rule_breakdown: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    judge_rationale: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    eval_run: Mapped[EvalRun] = relationship(back_populates="case_results")

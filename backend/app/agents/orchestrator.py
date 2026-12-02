@@ -1746,6 +1746,14 @@ class AgentWorker:
                     did_work = await self.orchestrator.process_one_task(self.worker_id)
                     if did_work:
                         continue
+                    from app.eval.engine import process_one_eval_run
+
+                    did_eval = await process_one_eval_run(
+                        self.orchestrator.session_factory,
+                        llm_provider=self.orchestrator.llm,
+                    )
+                    if did_eval is not None:
+                        continue
                 except Exception:
                     logger.exception("Unhandled error in AgentWorker loop")
 

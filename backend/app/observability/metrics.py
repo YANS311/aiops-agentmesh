@@ -62,6 +62,19 @@ DLQ_EVENTS_TOTAL = Counter(
 for _dlq_src in ("outbox", "task"):
     DLQ_EVENTS_TOTAL.labels(source=_dlq_src)
 
+EVAL_RUNS_TOTAL = Counter(
+    "aiops_eval_runs_total",
+    "Total number of AgentEval batch runs grouped by completion status (completed|failed)",
+    ["status"],
+)
+for _eval_status in ("completed", "failed"):
+    EVAL_RUNS_TOTAL.labels(status=_eval_status)
+
+EVAL_OVERALL_SCORE = Gauge(
+    "aiops_eval_overall_score",
+    "Latest average overall score (0-100) of completed AgentEval runs",
+)
+
 
 async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -> None:
     """Refresh live PG16 gauges before rendering Prometheus /metrics."""
