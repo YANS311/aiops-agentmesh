@@ -142,8 +142,8 @@ jobs:
       - name: Lint and render Helm Chart (default + full HA/Ingress matrix)
         run: |
           helm lint charts/aiops-agentmesh --strict
-          helm template aiops charts/aiops-agentmesh --strict > /dev/null
-          helm template aiops charts/aiops-agentmesh --strict \
+          helm template aiops charts/aiops-agentmesh > /dev/null
+          helm template aiops charts/aiops-agentmesh \
             --set secrets.existingSecret=aiops-prod-secrets \
             --set backendApi.hpa.enabled=true \
             --set backendWorker.hpa.enabled=true \

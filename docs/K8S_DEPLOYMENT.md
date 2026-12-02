@@ -93,8 +93,8 @@ kubectl -n aiops-prod rollout status deployment/aiops-aiops-agentmesh-frontend
 ## 6. Local Chart Lint & Template Verification
 ```bash
 helm lint charts/aiops-agentmesh --strict
-helm template aiops charts/aiops-agentmesh --strict
-helm template aiops charts/aiops-agentmesh --strict \
+helm template aiops charts/aiops-agentmesh
+helm template aiops charts/aiops-agentmesh \
   --set secrets.existingSecret=aiops-prod-secrets \
   --set backendApi.hpa.enabled=true \
   --set backendWorker.hpa.enabled=true \

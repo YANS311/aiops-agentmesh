@@ -119,8 +119,8 @@ def test_helm_migration_hook_ha_templates_ci_and_docs_compliance() -> None:
     assert "minAvailable:" in pdb_tpl
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "helm lint charts/aiops-agentmesh" in ci_yml
-    assert "helm template aiops charts/aiops-agentmesh --strict" in ci_yml
+    assert "helm lint charts/aiops-agentmesh --strict" in ci_yml
+    assert "helm template aiops charts/aiops-agentmesh" in ci_yml
 
     k8s_doc = (REPO_ROOT / "docs" / "K8S_DEPLOYMENT.md").read_text(encoding="utf-8")
     for token in ("helm install", "helm upgrade", "--atomic", "helm rollback", "kubectl", "rollout status"):
