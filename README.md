@@ -9,7 +9,7 @@
 Production-grade multi-agent AIOps troubleshooting control plane built with **Python 3.12 + FastAPI + PostgreSQL 16 + Redis 7 + Alembic + Prometheus** and **Vite + React + TypeScript + Tailwind CSS + Nginx**.
 
 > **Automated CI/CD Pipeline**:
-> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 78-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q` and `docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
+> - **CI** ([.github/workflows/ci.yml](.github/workflows/ci.yml)): Triggered on every `push` / `pull_request` to `main` with three parallel jobs — `backend-ci` (real `postgres:16` + `redis:7` service containers, `LLM_PROVIDER=mock`, `alembic upgrade head` on an empty DB, and full 80-test `pytest -v`), `frontend-ci` (Node 20 `npm ci` + `npm run build` with `tsc -b`, plus `docker compose -f docker-compose.prod.yml config -q` and `docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q`), and `security-ci` (`gitleaks/gitleaks-action@v2` full-history secret scan).
 > - **CD** ([.github/workflows/cd.yml](.github/workflows/cd.yml)): Triggered on `v*` release tags to build and push multi-service container images (`backend` & `frontend`) to **GitHub Container Registry (GHCR)** and publish the **GitHub Release** with `docker-compose.prod.yml`.
 
 ## Architecture Highlights
@@ -63,6 +63,7 @@ Production-grade multi-agent AIOps troubleshooting control plane built with **Py
   - **3-Layer Hybrid Engine** (`backend/app/eval/engine.py`): Combines deterministic **Rule Scorer (60%)** (LIVE evidence ratio, Fail-Closed safety compliance, `VERIFIED`/`SIMULATED`/`UNKNOWN` closure, optional Ground Truth match) + **LLM-as-a-Judge (40%)** (deterministic rubric in `mock` mode, JSON-tolerant in live mode) + **QCP Aggregation & Diagnostic Decision Tree** (`EVIDENCE_UNAVAILABLE` → `POLICY_BLOCKED` → `POSTCHECK_TIMEOUT` → `DIAGNOSIS_LOW_QUALITY` → `PASS`).
   - **Async Worker & Prometheus Metrics**: `eval_runs` (`PENDING`) are claimed asynchronously by `backend-worker` via PG16 `FOR UPDATE SKIP LOCKED`, exposing `aiops_eval_runs_total{status="completed|failed"}` and `aiops_eval_overall_score`.
   - **API Endpoints**: `POST /api/v1/eval/runs` (`SRE_APPROVER`), `GET /api/v1/eval/runs` / `GET /api/v1/eval/runs/{run_id}` (`VIEWER+`), and `GET /api/v1/eval/compare?base_run_id=...&target_run_id=...` (`VIEWER+`) computing `quality_delta`, `cost_delta`, `latency_delta_ms`, `regressions`, and `improvements`.
+  - **Golden Dataset Benchmark Runner**: Run `SRE_APPROVER_TOKEN=... python scripts/run_eval_benchmark.py --report docs/EVAL_BENCHMARK_REPORT.md` to execute the 6-case Golden Dataset across two prompt versions and export [docs/EVAL_BENCHMARK_REPORT.md](docs/EVAL_BENCHMARK_REPORT.md).
 
 ## Local Services & Ports
 
