@@ -1,0 +1,15 @@
+apiVersion: v2
+name: aiops-agentmesh
+description: Production-grade AIOps Multi-Agent Troubleshooting Control Plane (PG16 + Redis 7 + OTel + A2A)
+type: application
+version: 0.1.0
+appVersion: "1.2.0"
+keywords:
+  - aiops
+  - multi-agent
+  - kubernetes
+  - sre
+  - observability
+home: https://github.com/YANS311/aiops-agentmesh
+sources:
+  - https://github.com/YANS311/aiops-agentmesh

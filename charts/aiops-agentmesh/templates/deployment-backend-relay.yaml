@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aiops-agentmesh.fullname" . }}-backend-relay
+  labels:
+    {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-relay
+spec:
+  replicas: {{ .Values.backendRelay.replicaCount }}
+  strategy:
+    {{- toYaml .Values.backendRelay.strategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-relay") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-relay") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.backendRelay.terminationGracePeriodSeconds }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: backend-relay
+          image: {{ include "aiops-agentmesh.backendImage" . }}
+          imagePullPolicy: {{ .Values.image.backend.pullPolicy }}
+          command: ["python", "-m", "app.entrypoints.relay"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "aiops-agentmesh.configMapName" . }}
+            - secretRef:
+                name: {{ include "aiops-agentmesh.secretName" . }}
+          readinessProbe:
+            exec:
+              command: ["python", "-m", "app.entrypoints.relay", "--healthcheck"]
+            initialDelaySeconds: {{ .Values.backendRelay.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.backendRelay.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.backendRelay.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.backendRelay.probes.readiness.failureThreshold }}
+          livenessProbe:
+            exec:
+              command: ["python", "-m", "app.entrypoints.relay", "--healthcheck"]
+            initialDelaySeconds: {{ .Values.backendRelay.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.backendRelay.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.backendRelay.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.backendRelay.probes.liveness.failureThreshold }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.backendRelay.resources | nindent 12 }}

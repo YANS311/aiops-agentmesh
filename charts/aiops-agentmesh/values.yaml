@@ -1,0 +1,224 @@
+# Default values for aiops-agentmesh.
+# Production deployments MUST supply real secrets via `secrets.existingSecret`
+# (recommended: ExternalSecrets Operator / SealedSecrets) or `--set` at deploy time.
+
+nameOverride: ""
+fullnameOverride: ""
+
+global:
+  imagePullSecrets: []
+
+image:
+  backend:
+    repository: ghcr.io/yans311/aiops-agentmesh-backend
+    tag: "" # Defaults to Chart.appVersion ("1.2.0")
+    pullPolicy: IfNotPresent
+  frontend:
+    repository: ghcr.io/yans311/aiops-agentmesh-frontend
+    tag: "" # Defaults to Chart.appVersion ("1.2.0")
+    pullPolicy: IfNotPresent
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+
+securityContext:
+  allowPrivilegeEscalation: false
+  runAsNonRoot: true
+  capabilities:
+    drop:
+      - ALL
+
+# Non-sensitive runtime configuration injected via ConfigMap
+config:
+  APP_ENV: "production"
+  AUTO_INIT_DB: "false"
+  EMBEDDED_WORKERS: "false"
+  ENABLE_FAULT_INJECTION: "false"
+  TOOL_EXECUTION_MODE: "live"
+  LLM_PROVIDER: "mock"
+  LLM_BASE_URL: "https://api.deepseek.com/v1"
+  LLM_MODEL: "deepseek-chat"
+  ENABLE_LIVE_REMEDIATION: "false"
+  LIVE_REMEDIATION_ALLOWED_APP_NAME: "target_order_svc"
+  APPROVAL_TTL_SECONDS: "900"
+  SHUTDOWN_TIMEOUT_SECONDS: "20"
+  TEMPO_BASE_URL: ""
+  LOKI_BASE_URL: ""
+  OTEL_ENABLED: "false"
+  OTEL_EXPORTER_OTLP_ENDPOINT: ""
+  A2A_PEER_URLS: ""
+  A2A_TIMEOUT_SECONDS: "5.0"
+
+# Sensitive configuration — NEVER hardcode production credentials in values.yaml.
+# Recommended: set `secrets.existingSecret` to a pre-provisioned Kubernetes Secret
+# containing keys: DATABASE_URL, REDIS_URL, RBAC_VIEWER_TOKEN, RBAC_APPROVER_TOKEN,
+# ALERTMANAGER_WEBHOOK_SECRET, LLM_API_KEY, A2A_AUTH_TOKEN.
+secrets:
+  existingSecret: ""
+  databaseUrl: ""
+  redisUrl: ""
+  rbacViewerToken: ""
+  rbacApproverToken: ""
+  alertmanagerWebhookSecret: ""
+  llmApiKey: ""
+  a2aAuthToken: ""
+
+# Helm pre-install / pre-upgrade Job Hook executing `alembic upgrade head`
+migrationJob:
+  enabled: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+backendApi:
+  replicaCount: 2
+  terminationGracePeriodSeconds: 30
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  service:
+    type: ClusterIP
+    port: 8016
+  probes:
+    path: /api/v1/health
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 3
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  pdb:
+    enabled: false
+    minAvailable: 1
+
+backendWorker:
+  replicaCount: 2
+  terminationGracePeriodSeconds: 30
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  probes:
+    readiness:
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 20
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  hpa:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+  pdb:
+    enabled: false
+    minAvailable: 1
+
+backendRelay:
+  replicaCount: 1
+  terminationGracePeriodSeconds: 30
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  probes:
+    readiness:
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 20
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 100m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+frontend:
+  replicaCount: 2
+  terminationGracePeriodSeconds: 30
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  service:
+    type: ClusterIP
+    port: 80
+  probes:
+    path: /
+    readiness:
+      initialDelaySeconds: 3
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    liveness:
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      timeoutSeconds: 3
+      failureThreshold: 3
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  hosts:
+    - host: aiops.example.internal
+  tls: []

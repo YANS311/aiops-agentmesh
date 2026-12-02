@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aiops-agentmesh.fullname" . }}-backend-worker
+  labels:
+    {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-worker
+spec:
+  {{- if not .Values.backendWorker.hpa.enabled }}
+  replicas: {{ .Values.backendWorker.replicaCount }}
+  {{- end }}
+  strategy:
+    {{- toYaml .Values.backendWorker.strategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-worker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-worker") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.backendWorker.terminationGracePeriodSeconds }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: backend-worker
+          image: {{ include "aiops-agentmesh.backendImage" . }}
+          imagePullPolicy: {{ .Values.image.backend.pullPolicy }}
+          command: ["python", "-m", "app.entrypoints.worker"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "aiops-agentmesh.configMapName" . }}
+            - secretRef:
+                name: {{ include "aiops-agentmesh.secretName" . }}
+          readinessProbe:
+            exec:
+              command: ["python", "-m", "app.entrypoints.worker", "--healthcheck"]
+            initialDelaySeconds: {{ .Values.backendWorker.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.backendWorker.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.backendWorker.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.backendWorker.probes.readiness.failureThreshold }}
+          livenessProbe:
+            exec:
+              command: ["python", "-m", "app.entrypoints.worker", "--healthcheck"]
+            initialDelaySeconds: {{ .Values.backendWorker.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.backendWorker.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.backendWorker.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.backendWorker.probes.liveness.failureThreshold }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.backendWorker.resources | nindent 12 }}

@@ -136,6 +136,21 @@ jobs:
           docker compose -f docker-compose.prod.yml config -q
           docker compose -f docker-compose.prod.yml -f docker-compose.observability.yml config -q
 
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint and render Helm Chart (default + full HA/Ingress matrix)
+        run: |
+          helm lint charts/aiops-agentmesh --strict
+          helm template aiops charts/aiops-agentmesh --strict > /dev/null
+          helm template aiops charts/aiops-agentmesh --strict \
+            --set secrets.existingSecret=aiops-prod-secrets \
+            --set backendApi.hpa.enabled=true \
+            --set backendWorker.hpa.enabled=true \
+            --set backendApi.pdb.enabled=true \
+            --set backendWorker.pdb.enabled=true \
+            --set ingress.enabled=true > /dev/null
+
   security-ci:
     name: Security Scan (Gitleaks Secret Detection)
     runs-on: ubuntu-latest

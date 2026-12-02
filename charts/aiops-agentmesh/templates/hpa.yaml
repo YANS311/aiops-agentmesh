@@ -1,0 +1,67 @@
+{{- if .Values.backendApi.hpa.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "aiops-agentmesh.fullname" . }}-backend-api
+  labels:
+    {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "aiops-agentmesh.fullname" . }}-backend-api
+  minReplicas: {{ .Values.backendApi.hpa.minReplicas }}
+  maxReplicas: {{ .Values.backendApi.hpa.maxReplicas }}
+  metrics:
+    {{- if .Values.backendApi.hpa.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.backendApi.hpa.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.backendApi.hpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.backendApi.hpa.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}
+{{- if .Values.backendWorker.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "aiops-agentmesh.fullname" . }}-backend-worker
+  labels:
+    {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-worker
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "aiops-agentmesh.fullname" . }}-backend-worker
+  minReplicas: {{ .Values.backendWorker.hpa.minReplicas }}
+  maxReplicas: {{ .Values.backendWorker.hpa.maxReplicas }}
+  metrics:
+    {{- if .Values.backendWorker.hpa.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.backendWorker.hpa.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.backendWorker.hpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.backendWorker.hpa.targetMemoryUtilizationPercentage }}
+    {{- end }}
+{{- end }}

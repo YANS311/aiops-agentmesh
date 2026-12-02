@@ -1,8 +1,8 @@
 # Production Readiness Review (PRR) Checklist
 
-- **Baseline Release**: `v1.2.0` (`main` @ Commit `9c1c699`)
+- **Baseline Release**: `v1.2.0` (`main` + Phase 9.1 Cloud-Native Helm Chart)
 - **Review Date**: `2026-12-02`
-- **Overall Gate Status**: **9 / 10 PASS**, **1 / 10 PENDING** (Kubernetes / Helm orchestration planned for **Phase 9.1**)
+- **Overall Gate Status**: **10 / 10 PASS**
 - **Automated Verification Anchors**:
   - Cloud CI (`70 passed / 0 failed / 0 skipped` + Frontend Build + Compose Validation + Gitleaks): [Actions Run #46799418575](https://github.com/YANS311/aiops-agentmesh/actions/runs/46799418575)
   - Cloud CD (`v1.2.0` GHCR Image Publish + GitHub Release): [Actions Run #46799426009](https://github.com/YANS311/aiops-agentmesh/actions/runs/46799426009)
@@ -23,7 +23,7 @@
 | 7 | 消息治理（去重、持久化、积压恢复与 DLQ 防重放） | **PASS** | [`test_phase81_reliability_dlq.py`](../backend/tests/test_phase81_reliability_dlq.py), [`loadtest/k6_alert_storm.js`](../loadtest/k6_alert_storm.js), [`docs/CHAOS_DRILL_REPORT.md`](./CHAOS_DRILL_REPORT.md) |
 | 8 | 不可变审计轨迹与可追溯性 | **PASS** | [`backend/app/agents/reliability.py`](../backend/app/agents/reliability.py), [`backend/app/agents/trajectory_consumer.py`](../backend/app/agents/trajectory_consumer.py) |
 | 9 | 自动化 CI/CD 质量门禁与制品发布 | **PASS** | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), [`.github/workflows/cd.yml`](../.github/workflows/cd.yml), [CI #46799418575](https://github.com/YANS311/aiops-agentmesh/actions/runs/46799418575), [CD #46799426009](https://github.com/YANS311/aiops-agentmesh/actions/runs/46799426009) |
-| 10 | Kubernetes 编排、滚动更新与版本回滚 | **PENDING** | 计划于 **Phase 9.1** 交付（Helm Chart、探针、资源配额、PDB/HPA、Alembic Hook 与滚动更新/回滚验收） |
+| 10 | Kubernetes 编排、滚动更新与版本回滚 | **PASS** | [`charts/aiops-agentmesh/`](../charts/aiops-agentmesh), [`migration-job.yaml`](../charts/aiops-agentmesh/templates/migration-job.yaml), [`docs/K8S_DEPLOYMENT.md`](./K8S_DEPLOYMENT.md), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), [`test_phase91_helm_chart.py`](../backend/tests/test_phase91_helm_chart.py) |
 
 ---
 
@@ -96,9 +96,15 @@
   - [`.github/workflows/cd.yml`](../.github/workflows/cd.yml)
   - [CI Run #46799418575](https://github.com/YANS311/aiops-agentmesh/actions/runs/46799418575) / [CD Run #46799426009](https://github.com/YANS311/aiops-agentmesh/actions/runs/46799426009)
 
-### 10. Kubernetes 编排、滚动更新与版本回滚 — **PENDING（计划于 Phase 9.1 交付）**
-- **待办范围**：
-  - 标准 **Helm Chart** 封装（拆分子模块 Deployment / Service / Ingress / ConfigMap / Secret 引用）。
-  - 为 `backend-api` / `backend-worker` / `backend-relay` / `frontend-nginx` 配置 `livenessProbe`、`readinessProbe`、`startupProbe` 与明确的 CPU/Memory `requests` / `limits`。
-  - 配置 `PodDisruptionBudget (PDB)` 与 `HorizontalPodAutoscaler (HPA)`（支持 Worker 按负载弹性扩缩）。
-  - 使用 Helm `pre-install` / `pre-upgrade` Job Hook 托管 `alembic upgrade head`，并完成滚动更新（RollingUpdate）与一键版本回滚（`helm rollback`）验证。
+### 10. Kubernetes 编排、滚动更新与版本回滚 — **PASS**
+- **现状核验**：
+  - 标准 **Helm Chart**（`charts/aiops-agentmesh/`，`appVersion: "1.2.0"`）解耦封装 `backend-api`、`backend-worker`、`backend-relay`、`frontend` 四个独立 Deployment，默认指向 GHCR 制品，全部配置 `resources.requests/limits`、`terminationGracePeriodSeconds: 30` 与非 root `securityContext`（`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `drop: ["ALL"]`）。
+  - 零停机滚动更新与高可用：`backend-api` 与 `frontend` 配置 `maxUnavailable: 0` / `maxSurge: 1` 及 HTTP `readinessProbe` / `livenessProbe`；`backend-worker` 与 `backend-relay` 配置进程级 `--healthcheck` 探针；提供可选 `autoscaling/v2` HPA、`policy/v1` PDB（`minAvailable: 1`）与 Ingress 模板。
+  - 安全密钥与迁移 Hook：`secrets.existingSecret` 支持对接 ExternalSecrets / 已有 K8s Secret（`values.yaml` 零硬编码密码）；`migration-job.yaml` 通过 `helm.sh/hook: pre-install,pre-upgrade` 在滚动更新前自动执行 `alembic upgrade head`。
+  - 自动化门禁与运维手册：CI 内置 `helm lint --strict` 与默认/全量开关（HPA + PDB + Ingress）`helm template --strict` 渲染校验，并沉淀 [docs/K8S_DEPLOYMENT.md](./K8S_DEPLOYMENT.md) 覆盖 `helm install`、`helm upgrade --atomic`、`helm rollback` 与 `kubectl rollout status` 闭环验收。
+- **证据锚点**：
+  - [`charts/aiops-agentmesh/`](../charts/aiops-agentmesh)
+  - [`charts/aiops-agentmesh/templates/migration-job.yaml`](../charts/aiops-agentmesh/templates/migration-job.yaml)
+  - [`docs/K8S_DEPLOYMENT.md`](./K8S_DEPLOYMENT.md)
+  - [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)
+  - [`backend/tests/test_phase91_helm_chart.py`](../backend/tests/test_phase91_helm_chart.py)

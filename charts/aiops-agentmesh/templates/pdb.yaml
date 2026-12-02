@@ -1,0 +1,29 @@
+{{- if .Values.backendApi.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "aiops-agentmesh.fullname" . }}-backend-api
+  labels:
+    {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-api
+spec:
+  minAvailable: {{ .Values.backendApi.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-api") | nindent 6 }}
+{{- end }}
+{{- if .Values.backendWorker.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "aiops-agentmesh.fullname" . }}-backend-worker
+  labels:
+    {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-worker
+spec:
+  minAvailable: {{ .Values.backendWorker.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-worker") | nindent 6 }}
+{{- end }}

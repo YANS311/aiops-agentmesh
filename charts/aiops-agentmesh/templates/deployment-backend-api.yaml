@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "aiops-agentmesh.fullname" . }}-backend-api
+  labels:
+    {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend-api
+spec:
+  {{- if not .Values.backendApi.hpa.enabled }}
+  replicas: {{ .Values.backendApi.replicaCount }}
+  {{- end }}
+  strategy:
+    {{- toYaml .Values.backendApi.strategy | nindent 4 }}
+  selector:
+    matchLabels:
+      {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-api") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "backend-api") | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.backendApi.terminationGracePeriodSeconds }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: backend-api
+          image: {{ include "aiops-agentmesh.backendImage" . }}
+          imagePullPolicy: {{ .Values.image.backend.pullPolicy }}
+          command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8016"]
+          ports:
+            - name: http
+              containerPort: 8016
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "aiops-agentmesh.configMapName" . }}
+            - secretRef:
+                name: {{ include "aiops-agentmesh.secretName" . }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.backendApi.probes.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.backendApi.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.backendApi.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.backendApi.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.backendApi.probes.readiness.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.backendApi.probes.path }}
+              port: http
+            initialDelaySeconds: {{ .Values.backendApi.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.backendApi.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.backendApi.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.backendApi.probes.liveness.failureThreshold }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.backendApi.resources | nindent 12 }}
