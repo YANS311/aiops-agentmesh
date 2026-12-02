@@ -2,6 +2,9 @@
 
 [![CI](https://github.com/YANS311/aiops-agentmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/YANS311/aiops-agentmesh/actions/workflows/ci.yml)
 [![CD](https://github.com/YANS311/aiops-agentmesh/actions/workflows/cd.yml/badge.svg)](https://github.com/YANS311/aiops-agentmesh/actions/workflows/cd.yml)
+[![PRR Checklist](https://img.shields.io/badge/PRR_Checklist-9%2F10_PASS_(v1.2.0)-2ea44f)](docs/PRR_CHECKLIST.md)
+
+> **Production Readiness Review (PRR)**: See [docs/PRR_CHECKLIST.md](docs/PRR_CHECKLIST.md) for the 10-point `v1.2.0` (`9c1c699`) readiness checklist and evidence anchors (plus [docs/CHAOS_DRILL_REPORT.md](docs/CHAOS_DRILL_REPORT.md)).
 
 Production-grade multi-agent AIOps troubleshooting control plane built with **Python 3.12 + FastAPI + PostgreSQL 16 + Redis 7 + Alembic + Prometheus** and **Vite + React + TypeScript + Tailwind CSS + Nginx**.
 
