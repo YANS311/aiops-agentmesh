@@ -6,6 +6,7 @@ import {
   BarChart3,
   CheckCircle2,
   Database,
+  FlaskConical,
   Globe,
   Play,
   Plus,
@@ -37,6 +38,7 @@ import {
   subscribeIncidentEvents,
   testGuidanceConnection,
 } from './api';
+import { AgentEvalPanel } from './components/AgentEvalPanel';
 import { MathFormula } from './components/MathFormula';
 import { ObservabilityPanel } from './components/ObservabilityPanel';
 import type {
@@ -135,6 +137,7 @@ export default function App() {
   const [nlQuery, setNlQuery] = useState<string>('');
   const [nlDraft, setNlDraft] = useState<NLParseResponse | null>(null);
   const [detailTab, setDetailTab] = useState<'overview' | 'observability'>('overview');
+  const [workspaceView, setWorkspaceView] = useState<'console' | 'eval'>('console');
   const [guidanceConn, setGuidanceConn] = useState<GuidanceConnectionOut | null>(null);
   const [guidanceTesting, setGuidanceTesting] = useState<boolean>(false);
 
@@ -518,6 +521,47 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      {/* Top-Level Workspace View Switcher: Troubleshooting Console vs AgentEval */}
+      <div className="border-b border-slate-800/80 bg-slate-900/40">
+        <div className="max-w-7xl mx-auto px-6 py-2 flex items-center gap-2">
+          <button
+            type="button"
+            data-testid="workspace-tab-console"
+            onClick={() => setWorkspaceView('console')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              workspaceView === 'console'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            故障排障控制台
+          </button>
+          <button
+            type="button"
+            data-testid="workspace-tab-eval"
+            onClick={() => setWorkspaceView('eval')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+              workspaceView === 'eval'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
+            }`}
+          >
+            <FlaskConical className="h-3.5 w-3.5" />
+            AgentEval 评测与回归
+          </button>
+        </div>
+      </div>
+
+      {workspaceView === 'eval' ? (
+        <AgentEvalPanel
+          token={ROLE_TOKENS[activeRole]}
+          activeRole={activeRole}
+          incidents={incidents}
+        />
+      ) : (
+        <>
 
       {uiError && (
         <div className="max-w-7xl w-full mx-auto px-6 pt-4">
@@ -1484,6 +1528,8 @@ export default function App() {
           )}
         </section>
       </main>
+        </>
+      )}
     </div>
   );
 }

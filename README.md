@@ -64,6 +64,7 @@ Production-grade multi-agent AIOps troubleshooting control plane built with **Py
   - **Async Worker & Prometheus Metrics**: `eval_runs` (`PENDING`) are claimed asynchronously by `backend-worker` via PG16 `FOR UPDATE SKIP LOCKED`, exposing `aiops_eval_runs_total{status="completed|failed"}` and `aiops_eval_overall_score`.
   - **API Endpoints**: `POST /api/v1/eval/runs` (`SRE_APPROVER`), `GET /api/v1/eval/runs` / `GET /api/v1/eval/runs/{run_id}` (`VIEWER+`), and `GET /api/v1/eval/compare?base_run_id=...&target_run_id=...` (`VIEWER+`) computing `quality_delta`, `cost_delta`, `latency_delta_ms`, `regressions`, and `improvements`.
   - **Golden Dataset Benchmark Runner**: Run `SRE_APPROVER_TOKEN=... python scripts/run_eval_benchmark.py --report docs/EVAL_BENCHMARK_REPORT.md` to execute the 6-case Golden Dataset across two prompt versions and export [docs/EVAL_BENCHMARK_REPORT.md](docs/EVAL_BENCHMARK_REPORT.md).
+  - **Console AgentEval Panel (`Phase 10.2`)**: Built into the React Console (`AgentEval 评测与回归` tab, [`AgentEvalPanel.tsx`](frontend/src/components/AgentEvalPanel.tsx) & [`eval.ts`](frontend/src/api/eval.ts)) with RBAC-gated batch creation (`SRE_APPROVER`), QCP metric cards, 5-category failure-attribution breakdown + expandable `judge_rationale`, and dual-version regression diffing (`IMPROVED` / `REGRESSION`).
 
 ## Local Services & Ports
 
