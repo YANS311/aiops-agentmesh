@@ -679,13 +679,9 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
           className="rounded-xl border border-dashed border-slate-700 bg-slate-900/40 p-10 text-center space-y-3"
         >
           <FlaskConical className="h-8 w-8 text-slate-500 mx-auto" />
-          <div className="text-sm font-medium text-slate-200">暂无历史 AgentEval 评测批次</div>
+          <div className="text-sm font-medium text-slate-200">暂无历史评测记录</div>
           <p className="text-xs text-slate-400 max-w-xl mx-auto">
-            你可以在顶栏切换为 <strong>SRE_APPROVER</strong> 后点击右上角「发起新评测」，或在本地终端运行{' '}
-            <code className="text-indigo-300 bg-slate-950 px-1.5 py-0.5 rounded">
-              python scripts/run_eval_benchmark.py --report docs/EVAL_BENCHMARK_REPORT.md
-            </code>{' '}
-            一键生成双版本基准数据。
+            如需发起评测，请在顶栏切换至 <strong>SRE_APPROVER</strong> 角色并点击右上角「发起新评测」。
           </p>
         </div>
       ) : (
@@ -900,7 +896,7 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <GitCompare className="h-4 w-4 text-cyan-400" />
-            <h3 className="text-sm font-semibold text-white">双版本回归对比（`/api/v1/eval/compare`）</h3>
+            <h3 className="text-sm font-semibold text-white">双版本回归对比</h3>
           </div>
           <button
             type="button"

@@ -119,10 +119,10 @@ async function parseEvalResponse<T>(resp: Response): Promise<T> {
       if (text) message = `${message}: ${text}`;
     }
     if (resp.status === 401) {
-      throw new Error(`未认证 (401)：请确认控制台已携带有效 Bearer Token。(${message})`);
+      throw new Error('当前未登录或 Token 无效（401），请在页面顶栏点击「认证配置」输入有效访问令牌后刷新。');
     }
     if (resp.status === 403) {
-      throw new Error(`权限不足 (403)：发起评测需要切换至 SRE_APPROVER 角色。(${message})`);
+      throw new Error('权限不足（403）：发起评测需要切换至 SRE_APPROVER 角色并配置对应访问令牌。');
     }
     throw new Error(message);
   }

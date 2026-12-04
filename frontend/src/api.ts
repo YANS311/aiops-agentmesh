@@ -71,6 +71,9 @@ export function clearStoredRoleTokens(): StoredRoleTokens {
 
 async function parseJsonOrThrow<T>(resp: Response): Promise<T> {
   if (!resp.ok) {
+    if (resp.status === 401) {
+      throw new Error('当前未登录或 Token 无效（401），请在页面顶栏点击「认证配置」输入有效访问令牌后刷新。');
+    }
     const text = await resp.text();
     throw new Error(`HTTP ${resp.status}: ${text}`);
   }
