@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from app.agents.llm import MockLLMProvider
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db.models import (
     AgentTask,
     EvalCaseResult,
@@ -133,6 +133,10 @@ async def test_eval_rbac_auth_401_403_and_viewer_read_access(
     inc_id = await _seed_incident_with_trajectory(session_factory, title="eval-rbac-inc")
 
     app = create_app(
+        settings=Settings(
+            rbac_viewer_token="viewer-demo-token",
+            rbac_approver_token="sre-approver-demo-token",
+        ),
         database_url=test_db_url,
         redis_url=test_redis_url,
         start_worker=False,
@@ -204,6 +208,10 @@ async def test_eval_hybrid_scoring_qcp_and_prometheus_metrics(
     )
 
     app = create_app(
+        settings=Settings(
+            rbac_viewer_token="viewer-demo-token",
+            rbac_approver_token="sre-approver-demo-token",
+        ),
         database_url=test_db_url,
         redis_url=test_redis_url,
         start_worker=False,
@@ -285,6 +293,10 @@ async def test_eval_failure_attribution_decision_tree(
     )
 
     app = create_app(
+        settings=Settings(
+            rbac_viewer_token="viewer-demo-token",
+            rbac_approver_token="sre-approver-demo-token",
+        ),
         database_url=test_db_url,
         redis_url=test_redis_url,
         start_worker=False,
@@ -322,6 +334,10 @@ async def test_worker_async_skip_locked_consumes_pending_eval_run(
     inc_id = await _seed_incident_with_trajectory(session_factory, title="eval-worker-inc")
 
     app = create_app(
+        settings=Settings(
+            rbac_viewer_token="viewer-demo-token",
+            rbac_approver_token="sre-approver-demo-token",
+        ),
         database_url=test_db_url,
         redis_url=test_redis_url,
         start_worker=False,
@@ -382,6 +398,10 @@ async def test_eval_compare_detects_regressions_and_improvements(
     )
 
     app = create_app(
+        settings=Settings(
+            rbac_viewer_token="viewer-demo-token",
+            rbac_approver_token="sre-approver-demo-token",
+        ),
         database_url=test_db_url,
         redis_url=test_redis_url,
         start_worker=False,
