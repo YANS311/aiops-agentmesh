@@ -8,6 +8,7 @@ import {
   Database,
   FlaskConical,
   Globe,
+  KeyRound,
   Play,
   Plus,
   Scale,
@@ -20,8 +21,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
-  ROLE_TOKENS,
   approveIncident,
+  clearStoredRoleTokens,
   confirmNLIntent,
   deleteA2APeer,
   discoverA2APeer,
@@ -31,12 +32,16 @@ import {
   fetchIncidentDetail,
   fetchIncidents,
   fetchSkills,
+  hasCustomRoleTokens,
   injectFault,
+  loadStoredRoleTokens,
   parseNLIntent,
   registerA2APeer,
   rejectIncident,
+  saveStoredRoleTokens,
   subscribeIncidentEvents,
   testGuidanceConnection,
+  type StoredRoleTokens,
 } from './api';
 import { AgentEvalPanel } from './components/AgentEvalPanel';
 import { MathFormula } from './components/MathFormula';
@@ -141,9 +146,42 @@ export default function App() {
   const [guidanceConn, setGuidanceConn] = useState<GuidanceConnectionOut | null>(null);
   const [guidanceTesting, setGuidanceTesting] = useState<boolean>(false);
 
+  // Runtime Bearer token configuration stored only in browser localStorage
+  const [roleTokens, setRoleTokens] = useState<StoredRoleTokens>(() => loadStoredRoleTokens());
+  const [customTokensActive, setCustomTokensActive] = useState<boolean>(() => hasCustomRoleTokens());
+  const [showTokenModal, setShowTokenModal] = useState<boolean>(false);
+  const [viewerTokenInput, setViewerTokenInput] = useState<string>('');
+  const [approverTokenInput, setApproverTokenInput] = useState<string>('');
+  const activeToken = roleTokens[activeRole];
+
+  const openTokenModal = () => {
+    setViewerTokenInput(customTokensActive ? roleTokens.VIEWER : '');
+    setApproverTokenInput(customTokensActive ? roleTokens.SRE_APPROVER : '');
+    setShowTokenModal(true);
+  };
+
+  const handleSaveTokens = (e: React.FormEvent) => {
+    e.preventDefault();
+    const updated = saveStoredRoleTokens(viewerTokenInput, approverTokenInput);
+    setRoleTokens(updated);
+    setCustomTokensActive(hasCustomRoleTokens());
+    setUiError(null);
+    setShowTokenModal(false);
+  };
+
+  const handleResetTokens = () => {
+    const updated = clearStoredRoleTokens();
+    setRoleTokens(updated);
+    setCustomTokensActive(false);
+    setViewerTokenInput('');
+    setApproverTokenInput('');
+    setUiError(null);
+    setShowTokenModal(false);
+  };
+
   const refreshListAndDetail = useCallback(
     async (targetId: string | null) => {
-      const token = ROLE_TOKENS[activeRole];
+      const token = activeToken;
       try {
         const list = await fetchIncidents(token);
         setIncidents(list);
@@ -155,12 +193,12 @@ export default function App() {
         setUiError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activeRole]
+    [activeToken]
   );
 
   useEffect(() => {
     let active = true;
-    const token = ROLE_TOKENS[activeRole];
+    const token = activeToken;
     (async () => {
       try {
         const [h, s, list, peers] = await Promise.all([
@@ -186,11 +224,11 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [activeRole]);
+  }, [activeToken]);
 
   useEffect(() => {
     let active = true;
-    const token = ROLE_TOKENS[activeRole];
+    const token = activeToken;
     void fetchCurrentActor(token)
       .then((info) => {
         if (!active) return;
@@ -206,7 +244,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [activeRole]);
+  }, [activeToken]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -220,7 +258,7 @@ export default function App() {
 
     void refreshListAndDetail(selectedId);
 
-    const token = ROLE_TOKENS[activeRole];
+    const token = activeToken;
     const unsubscribe = subscribeIncidentEvents(
       selectedId,
       token,
@@ -253,7 +291,7 @@ export default function App() {
     setBusyAction(true);
     setUiError(null);
     try {
-      const created = await injectFault(selectedFault, ROLE_TOKENS[activeRole]);
+      const created = await injectFault(selectedFault, activeToken);
       setSelectedId(created.id);
       await refreshListAndDetail(created.id);
     } catch (err) {
@@ -268,7 +306,7 @@ export default function App() {
     setUiError(null);
     setA2aNotice(null);
     try {
-      const preview = await discoverA2APeer(a2aEndpoint, ROLE_TOKENS[activeRole]);
+      const preview = await discoverA2APeer(a2aEndpoint, activeToken);
       setA2aPreview(preview);
     } catch (err) {
       setA2aPreview(null);
@@ -289,8 +327,8 @@ export default function App() {
     setBusyAction(true);
     setA2aNotice(null);
     try {
-      await registerA2APeer(a2aEndpoint, ROLE_TOKENS[activeRole]);
-      const updatedPeers = await fetchA2APeers(ROLE_TOKENS[activeRole]);
+      await registerA2APeer(a2aEndpoint, activeToken);
+      const updatedPeers = await fetchA2APeers(activeToken);
       setA2aPeers(updatedPeers);
       setA2aPreview(null);
       setA2aNotice(`已成功接入 A2A 节点：${a2aEndpoint}`);
@@ -308,8 +346,8 @@ export default function App() {
     }
     setBusyAction(true);
     try {
-      await deleteA2APeer(peerId, ROLE_TOKENS[activeRole]);
-      setA2aPeers(await fetchA2APeers(ROLE_TOKENS[activeRole]));
+      await deleteA2APeer(peerId, activeToken);
+      setA2aPeers(await fetchA2APeers(activeToken));
     } catch (err) {
       setUiError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -322,7 +360,7 @@ export default function App() {
     setBusyAction(true);
     setUiError(null);
     try {
-      const draft = await parseNLIntent(nlQuery.trim(), ROLE_TOKENS[activeRole]);
+      const draft = await parseNLIntent(nlQuery.trim(), activeToken);
       setNlDraft(draft);
     } catch (err) {
       setUiError(err instanceof Error ? err.message : String(err));
@@ -336,7 +374,7 @@ export default function App() {
     setBusyAction(true);
     setUiError(null);
     try {
-      const created = await confirmNLIntent(nlDraft, ROLE_TOKENS[activeRole]);
+      const created = await confirmNLIntent(nlDraft, activeToken);
       setNlDraft(null);
       setSelectedId(created.id);
       await refreshListAndDetail(created.id);
@@ -362,7 +400,7 @@ export default function App() {
       const updated = await approveIncident(
         selectedId,
         actorInfo?.actor_id ?? operatorName,
-        ROLE_TOKENS[activeRole],
+        activeToken,
         approvalComment.trim() || undefined
       );
       setDetail(updated);
@@ -389,7 +427,7 @@ export default function App() {
       const updated = await rejectIncident(
         selectedId,
         actorInfo?.actor_id ?? operatorName,
-        ROLE_TOKENS[activeRole],
+        activeToken,
         '已由人工操作员拒绝执行'
       );
       setDetail(updated);
@@ -405,7 +443,7 @@ export default function App() {
     setGuidanceTesting(true);
     setUiError(null);
     try {
-      const res = await testGuidanceConnection(ROLE_TOKENS[activeRole]);
+      const res = await testGuidanceConnection(activeToken);
       setGuidanceConn(res);
     } catch (err) {
       setUiError(err instanceof Error ? err.message : String(err));
@@ -476,6 +514,21 @@ export default function App() {
                 SRE_APPROVER
               </button>
             </div>
+
+            <button
+              type="button"
+              data-testid="auth-token-config-btn"
+              onClick={openTokenModal}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                customTokensActive
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25'
+                  : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+              }`}
+              title="配置浏览器本地保存的 VIEWER / SRE_APPROVER Bearer Token"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              <span>{customTokensActive ? '已配置生产 Token' : '认证配置'}</span>
+            </button>
 
             <div
               data-testid="health-badge"
@@ -556,7 +609,7 @@ export default function App() {
 
       {workspaceView === 'eval' ? (
         <AgentEvalPanel
-          token={ROLE_TOKENS[activeRole]}
+          token={activeToken}
           activeRole={activeRole}
           incidents={incidents}
         />
@@ -565,8 +618,18 @@ export default function App() {
 
       {uiError && (
         <div className="max-w-7xl w-full mx-auto px-6 pt-4">
-          <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-            {uiError}
+          <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex flex-wrap items-center justify-between gap-2">
+            <span>{uiError}</span>
+            {uiError.includes('401') && (
+              <button
+                type="button"
+                onClick={openTokenModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-500/20 border border-amber-400/40 text-xs font-semibold text-amber-200 hover:bg-amber-500/30 cursor-pointer"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                填入生产 Token
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1072,7 +1135,7 @@ export default function App() {
               {detailTab === 'observability' ? (
                 <ObservabilityPanel
                   incidentId={detail.id}
-                  token={ROLE_TOKENS[activeRole]}
+                  token={activeToken}
                   incidentStatus={detail.status}
                 />
               ) : (
@@ -1529,6 +1592,92 @@ export default function App() {
         </section>
       </main>
         </>
+      )}
+
+      {/* Runtime Bearer Token Configuration Modal (saved strictly in browser localStorage) */}
+      {showTokenModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+          <form
+            data-testid="auth-token-modal"
+            onSubmit={handleSaveTokens}
+            className="w-full max-w-md rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-white font-semibold text-sm">
+                <KeyRound className="h-4 w-4 text-indigo-400" />
+                <span>控制台 RBAC Token 认证配置</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTokenModal(false)}
+                className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                关闭
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Token 仅保存在当前浏览器的 <code className="text-slate-200">localStorage</code> 中，随请求头{' '}
+              <code className="text-slate-200">Authorization: Bearer</code> 发送至后端，绝不写入仓库或代码。留空将使用本地开发默认 Demo Token。
+            </p>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  VIEWER_API_TOKEN（只读查询 / 故障注入）
+                </label>
+                <input
+                  type="password"
+                  data-testid="input-viewer-token"
+                  value={viewerTokenInput}
+                  onChange={(e) => setViewerTokenInput(e.target.value)}
+                  placeholder="输入 .env 中的 VIEWER_API_TOKEN"
+                  className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-300 mb-1">
+                  SRE_APPROVER_API_TOKEN（审批放行 / 发起评测 / A2A 管理）
+                </label>
+                <input
+                  type="password"
+                  data-testid="input-approver-token"
+                  value={approverTokenInput}
+                  onChange={(e) => setApproverTokenInput(e.target.value)}
+                  placeholder="输入 .env 中的 SRE_APPROVER_API_TOKEN"
+                  className="w-full rounded-lg bg-slate-950 border border-slate-700 px-3 py-2 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={handleResetTokens}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+              >
+                恢复默认 Demo Token
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowTokenModal(false)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 cursor-pointer"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  data-testid="save-auth-tokens-btn"
+                  className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white cursor-pointer"
+                >
+                  保存并刷新
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

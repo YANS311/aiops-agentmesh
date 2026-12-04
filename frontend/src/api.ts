@@ -17,6 +17,58 @@ export const ROLE_TOKENS = {
   SRE_APPROVER: 'sre-approver-demo-token',
 } as const;
 
+const STORAGE_VIEWER_KEY = 'aiops_viewer_api_token';
+const STORAGE_APPROVER_KEY = 'aiops_approver_api_token';
+
+export interface StoredRoleTokens {
+  VIEWER: string;
+  SRE_APPROVER: string;
+}
+
+export function loadStoredRoleTokens(): StoredRoleTokens {
+  if (typeof window === 'undefined') {
+    return { VIEWER: ROLE_TOKENS.VIEWER, SRE_APPROVER: ROLE_TOKENS.SRE_APPROVER };
+  }
+  const v = window.localStorage.getItem(STORAGE_VIEWER_KEY)?.trim() ?? '';
+  const a = window.localStorage.getItem(STORAGE_APPROVER_KEY)?.trim() ?? '';
+  return {
+    VIEWER: v || ROLE_TOKENS.VIEWER,
+    SRE_APPROVER: a || ROLE_TOKENS.SRE_APPROVER,
+  };
+}
+
+export function hasCustomRoleTokens(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(
+    window.localStorage.getItem(STORAGE_VIEWER_KEY)?.trim() ||
+      window.localStorage.getItem(STORAGE_APPROVER_KEY)?.trim()
+  );
+}
+
+export function saveStoredRoleTokens(viewerToken: string, approverToken: string): StoredRoleTokens {
+  if (typeof window !== 'undefined') {
+    if (viewerToken.trim()) {
+      window.localStorage.setItem(STORAGE_VIEWER_KEY, viewerToken.trim());
+    } else {
+      window.localStorage.removeItem(STORAGE_VIEWER_KEY);
+    }
+    if (approverToken.trim()) {
+      window.localStorage.setItem(STORAGE_APPROVER_KEY, approverToken.trim());
+    } else {
+      window.localStorage.removeItem(STORAGE_APPROVER_KEY);
+    }
+  }
+  return loadStoredRoleTokens();
+}
+
+export function clearStoredRoleTokens(): StoredRoleTokens {
+  if (typeof window !== 'undefined') {
+    window.localStorage.removeItem(STORAGE_VIEWER_KEY);
+    window.localStorage.removeItem(STORAGE_APPROVER_KEY);
+  }
+  return loadStoredRoleTokens();
+}
+
 async function parseJsonOrThrow<T>(resp: Response): Promise<T> {
   if (!resp.ok) {
     const text = await resp.text();
