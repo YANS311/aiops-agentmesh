@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Coins,
@@ -10,6 +11,7 @@ import {
   FlaskConical,
   Gauge,
   GitCompare,
+  KeyRound,
   Play,
   Plus,
   RefreshCw,
@@ -105,16 +107,38 @@ function downloadTextFile(filename: string, content: string, mime: string) {
 interface AgentEvalPanelProps {
   token: string;
   activeRole: RoleType;
+  actorRole?: string | null;
+  onOpenTokenModal?: () => void;
   incidents: IncidentSummary[];
 }
 
-export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelProps) {
+export function AgentEvalPanel({
+  token,
+  activeRole,
+  actorRole = null,
+  onOpenTokenModal,
+  incidents,
+}: AgentEvalPanelProps) {
   const [runs, setRuns] = useState<EvalRunSummary[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
   const [selectedDetail, setSelectedDetail] = useState<EvalRunDetail | null>(null);
   const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{
+    type: 'success' | 'info';
+    text: string;
+  } | null>(null);
+
+  const showNotice = useCallback((text: string, type: 'success' | 'info' = 'success') => {
+    setActionNotice({ type, text });
+  }, []);
+
+  useEffect(() => {
+    if (!actionNotice) return;
+    const t = window.setTimeout(() => setActionNotice(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [actionNotice]);
 
   // Create EvalRun form state
   const [showCreateForm, setShowCreateForm] = useState<boolean>(false);
@@ -173,32 +197,38 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
     );
   };
 
-  const loadRuns = useCallback(async () => {
-    setLoadingRuns(true);
-    setError(null);
-    try {
-      const data = await listEvalRuns(token, 30);
-      setRuns(data);
-      if (data.length > 0) {
-        setSelectedRunId((prev) => (prev && data.some((r) => r.id === prev) ? prev : data[0].id));
-        const completed = data.filter((r) => r.status === 'COMPLETED');
-        if (completed.length >= 2) {
-          setTargetRunId((prev) => prev || completed[0].id);
-          setBaseRunId((prev) => prev || completed[1].id);
-        } else if (completed.length === 1) {
-          setTargetRunId((prev) => prev || completed[0].id);
-          setBaseRunId((prev) => prev || completed[0].id);
+  const loadRuns = useCallback(
+    async (notifyUser = false) => {
+      setLoadingRuns(true);
+      setError(null);
+      try {
+        const data = await listEvalRuns(token, 30);
+        setRuns(data);
+        if (data.length > 0) {
+          setSelectedRunId((prev) => (prev && data.some((r) => r.id === prev) ? prev : data[0].id));
+          const completed = data.filter((r) => r.status === 'COMPLETED');
+          if (completed.length >= 2) {
+            setTargetRunId((prev) => prev || completed[0].id);
+            setBaseRunId((prev) => prev || completed[1].id);
+          } else if (completed.length === 1) {
+            setTargetRunId((prev) => prev || completed[0].id);
+            setBaseRunId((prev) => prev || completed[0].id);
+          }
+        } else {
+          setSelectedRunId('');
+          setSelectedDetail(null);
         }
-      } else {
-        setSelectedRunId('');
-        setSelectedDetail(null);
+        if (notifyUser) {
+          showNotice(`已刷新评测批次，共加载 ${data.length} 条记录。`);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoadingRuns(false);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoadingRuns(false);
-    }
-  }, [token]);
+    },
+    [token, showNotice]
+  );
 
   useEffect(() => {
     void loadRuns();
@@ -227,6 +257,36 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
       active = false;
     };
   }, [selectedRunId, token]);
+
+  // REST polling fallback when an EvalRun is still PENDING or RUNNING
+  useEffect(() => {
+    if (!selectedDetail || !['PENDING', 'RUNNING'].includes(selectedDetail.status)) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const updated = await getEvalRunDetail(selectedDetail.id, token);
+        if (cancelled) return;
+        setSelectedDetail(updated);
+        if (updated.status === 'COMPLETED' || updated.status === 'FAILED') {
+          void loadRuns(false);
+          showNotice(
+            updated.status === 'COMPLETED'
+              ? `评测批次「${updated.name}」已异步执行完成。`
+              : `评测批次「${updated.name}」执行失败。`,
+            updated.status === 'COMPLETED' ? 'success' : 'info'
+          );
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [selectedDetail, token, loadRuns, showNotice]);
 
   const toggleIncidentPick = (id: string) => {
     setSelectedIncidentIds((prev) =>
@@ -264,9 +324,14 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
       setShowCreateForm(false);
       setSelectedIncidentIds([]);
       setManualIncidentIds('');
-      await loadRuns();
+      await loadRuns(false);
       setSelectedRunId(created.id);
       setSelectedDetail(created);
+      showNotice(
+        created.status === 'COMPLETED'
+          ? `评测批次「${created.name}」已创建并完成评分（${created.case_results.length} 条用例）。`
+          : `评测批次「${created.name}」已创建（状态：${created.status}），正在后台异步执行...`
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -290,6 +355,9 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
       setCompareResult(cmp);
       setBaseCompareDetail(baseD);
       setTargetCompareDetail(targetD);
+      showNotice(
+        `已完成回归对比（共 ${cmp.common_case_count} 条交集用例，quality_delta=${cmp.quality_delta >= 0 ? '+' : ''}${cmp.quality_delta.toFixed(2)}）。`
+      );
     } catch (err) {
       setCompareResult(null);
       setCompareError(err instanceof Error ? err.message : String(err));
@@ -350,11 +418,9 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
       run: selectedDetail,
       compare: compareResult,
     };
-    downloadTextFile(
-      `agenteval-${selectedDetail.prompt_version}-${selectedDetail.id.slice(0, 8)}.json`,
-      JSON.stringify(payload, null, 2),
-      'application/json'
-    );
+    const filename = `agenteval-${selectedDetail.prompt_version}-${selectedDetail.id.slice(0, 8)}.json`;
+    downloadTextFile(filename, JSON.stringify(payload, null, 2), 'application/json');
+    showNotice(`已导出 JSON 报告：${filename}`);
   };
 
   const handleExportMarkdown = () => {
@@ -402,11 +468,9 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
         `- Improvements: ${compareResult.improvements.length} | Regressions: ${compareResult.regressions.length}`
       );
     }
-    downloadTextFile(
-      `agenteval-${selectedDetail.prompt_version}-${selectedDetail.id.slice(0, 8)}.md`,
-      lines.join('\n'),
-      'text/markdown'
-    );
+    const filename = `agenteval-${selectedDetail.prompt_version}-${selectedDetail.id.slice(0, 8)}.md`;
+    downloadTextFile(filename, lines.join('\n'), 'text/markdown');
+    showNotice(`已导出 Markdown 报告：${filename}`);
   };
 
   const compareRows = useMemo(() => {
@@ -450,12 +514,24 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
       {/* 1. 顶部批次栏与发起评测操作 */}
       <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
             <FlaskConical className="h-5 w-5 text-indigo-400" />
             <div>
-              <h2 className="text-sm font-semibold text-white">
-                AgentEval 混合评分与版本回归对比中心
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-white">
+                  AgentEval 混合评分与版本回归对比中心
+                </h2>
+                {selectedDetail && <ModeBadge modelTag={selectedDetail.model_tag} large />}
+                {selectedDetail && (
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                      RUN_STATUS_STYLE[selectedDetail.status] ?? 'bg-slate-800 text-slate-300 border-slate-700'
+                    }`}
+                  >
+                    {selectedDetail.status}
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-400">
                 Rule Scorer (60%) + LLM-as-a-Judge (40%) · QCP 指标 · 失败归因决策树
               </p>
@@ -466,12 +542,12 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
             <button
               type="button"
               data-testid="eval-refresh-btn"
-              onClick={() => void loadRuns()}
+              onClick={() => void loadRuns(true)}
               disabled={loadingRuns}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-slate-200 transition cursor-pointer"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingRuns ? 'animate-spin' : ''}`} />
-              刷新批次
+              {loadingRuns ? '刷新中...' : '刷新批次'}
             </button>
 
             <button
@@ -483,7 +559,7 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-xs font-semibold text-white transition cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" />
-              发起新评测
+              {showCreateForm ? '收起表单' : '发起新评测'}
             </button>
           </div>
         </div>
@@ -495,6 +571,41 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
               当前为 <strong>VIEWER</strong> 只读角色，「发起新评测」已置灰；如需创建批次，请在顶栏切换至{' '}
               <strong>SRE_APPROVER</strong>。
             </span>
+          </div>
+        )}
+
+        {isApprover && actorRole !== 'SRE_APPROVER' && (
+          <div
+            data-testid="eval-approver-token-warning"
+            className="rounded-lg border border-amber-500/40 bg-amber-950/25 px-3 py-2 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2"
+          >
+            <span className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                已切换至 <strong>SRE_APPROVER</strong> 视图，但尚未通过后端{' '}
+                <strong>SRE_APPROVER_API_TOKEN</strong> 鉴权，提交评测将返回 401。
+              </span>
+            </span>
+            {onOpenTokenModal && (
+              <button
+                type="button"
+                onClick={onOpenTokenModal}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500/20 border border-amber-400/40 text-amber-100 hover:bg-amber-500/30 font-semibold cursor-pointer"
+              >
+                <KeyRound className="h-3 w-3" />
+                配置 SRE_APPROVER Token
+              </button>
+            )}
+          </div>
+        )}
+
+        {actionNotice && (
+          <div
+            data-testid="eval-action-notice"
+            className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200 flex items-center gap-2"
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span>{actionNotice.text}</span>
           </div>
         )}
 
@@ -640,14 +751,6 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
             </select>
             {selectedDetail && (
               <>
-                <ModeBadge modelTag={selectedDetail.model_tag} large />
-                <span
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                    RUN_STATUS_STYLE[selectedDetail.status] ?? 'bg-slate-800 text-slate-300 border-slate-700'
-                  }`}
-                >
-                  {selectedDetail.status}
-                </span>
                 <button
                   type="button"
                   data-testid="eval-export-md-btn"

@@ -198,17 +198,22 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
+    void fetchHealth()
+      .then((h) => {
+        if (active) setHealth(h);
+      })
+      .catch(() => {
+        // Ignore transient health check errors
+      });
     const token = activeToken;
     (async () => {
       try {
-        const [h, s, list, peers] = await Promise.all([
-          fetchHealth(),
+        const [s, list, peers] = await Promise.all([
           fetchSkills(token),
           fetchIncidents(token),
           fetchA2APeers(token),
         ]);
         if (!active) return;
-        setHealth(h);
         setSkills(s);
         setIncidents(list);
         setA2aPeers(peers);
@@ -254,7 +259,17 @@ export default function App() {
     }
 
     let cancelled = false;
+    let pollTimer: number | null = null;
     setTraces([]);
+
+    const startRestFallbackPolling = () => {
+      if (cancelled || pollTimer !== null) return;
+      pollTimer = window.setInterval(() => {
+        if (!cancelled) {
+          void refreshListAndDetail(selectedId);
+        }
+      }, 2500);
+    };
 
     void refreshListAndDetail(selectedId);
 
@@ -278,14 +293,21 @@ export default function App() {
         if (!cancelled) {
           void refreshListAndDetail(selectedId);
         }
+      },
+      () => {
+        // SSE unavailable / dropped (e.g. proxy or tunnel timeout) -> degrade gracefully to REST polling
+        startRestFallbackPolling();
       }
     );
 
     return () => {
       cancelled = true;
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+      }
       unsubscribe();
     };
-  }, [selectedId, activeRole, refreshListAndDetail]);
+  }, [selectedId, activeToken, refreshListAndDetail]);
 
   const handleInjectFault = async () => {
     setBusyAction(true);
@@ -607,18 +629,12 @@ export default function App() {
         </div>
       </div>
 
-      {workspaceView === 'eval' ? (
-        <AgentEvalPanel
-          token={activeToken}
-          activeRole={activeRole}
-          incidents={incidents}
-        />
-      ) : (
-        <>
-
       {uiError && (
         <div className="max-w-7xl w-full mx-auto px-6 pt-4">
-          <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex flex-wrap items-center justify-between gap-2">
+          <div
+            data-testid="global-ui-error"
+            className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex flex-wrap items-center justify-between gap-2"
+          >
             <span>{uiError}</span>
             {uiError.includes('401') && (
               <button
@@ -633,6 +649,17 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {workspaceView === 'eval' ? (
+        <AgentEvalPanel
+          token={activeToken}
+          activeRole={activeRole}
+          actorRole={actorInfo?.role ?? null}
+          onOpenTokenModal={openTokenModal}
+          incidents={incidents}
+        />
+      ) : (
+        <>
 
       {/* Phase 6.1 + 8.2 Top Action Strip: A2A Peer Registration + Guidance LIVE Connectivity + Natural Language Troubleshooting */}
       <section className="max-w-7xl w-full mx-auto px-6 pt-5 grid grid-cols-1 lg:grid-cols-3 gap-5">
