@@ -5,6 +5,8 @@ import {
   ChevronDown,
   ChevronRight,
   Coins,
+  Download,
+  Filter,
   FlaskConical,
   Gauge,
   GitCompare,
@@ -53,6 +55,53 @@ function getCategoryStyle(category: string) {
   );
 }
 
+function isMockModelTag(tag: string | undefined | null): boolean {
+  return !tag || tag.trim().toLowerCase() === 'mock';
+}
+
+function ModeBadge({ modelTag, large = false }: { modelTag: string; large?: boolean }) {
+  const mock = isMockModelTag(modelTag);
+  return (
+    <span
+      data-testid="eval-mode-badge"
+      title={
+        mock
+          ? 'MOCK：确定性模拟评分（LLM_PROVIDER=mock），不消耗真实 Token'
+          : 'LIVE：由真实 LLM 作为 Judge 评分'
+      }
+      className={`inline-flex items-center gap-1 rounded-full border font-bold tracking-wide ${
+        large ? 'px-3 py-1 text-xs' : 'px-2 py-0.5 text-[10px]'
+      } ${
+        mock
+          ? 'bg-amber-500/20 text-amber-300 border-amber-400/50'
+          : 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+      }`}
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${mock ? 'bg-amber-400' : 'bg-emerald-400'}`} />
+      {mock ? 'MOCK 模拟评测' : `LIVE · ${modelTag}`}
+    </span>
+  );
+}
+
+function passRateTone(rate: number): { text: string; hint: string } {
+  if (rate >= 0.8) return { text: 'text-emerald-300', hint: '' };
+  if (rate >= 0.5) return { text: 'text-amber-300', hint: '' };
+  if (rate > 0) return { text: 'text-orange-400', hint: '' };
+  return { text: 'text-rose-400', hint: '无任何用例通过，需关注' };
+}
+
+function downloadTextFile(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: `${mime};charset=utf-8` });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 interface AgentEvalPanelProps {
   token: string;
   activeRole: RoleType;
@@ -91,6 +140,39 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
 
   const isApprover = activeRole === 'SRE_APPROVER';
 
+  // Failure-category click filter for the case-result table
+  const [categoryFilter, setCategoryFilter] = useState<string | null>(null);
+
+  // incident_id -> human readable case name (title + fault_type) to avoid raw UUIDs
+  const incidentNameMap = useMemo(() => {
+    const map = new Map<string, { title: string; faultType: string; service: string }>();
+    for (const inc of incidents) {
+      map.set(inc.id, {
+        title: inc.title,
+        faultType: inc.fault_type,
+        service: inc.service_name,
+      });
+    }
+    return map;
+  }, [incidents]);
+
+  const renderCaseName = (incidentId: string) => {
+    const meta = incidentNameMap.get(incidentId);
+    return (
+      <div className="space-y-0.5">
+        <div className="text-xs font-medium text-slate-100">
+          {meta ? meta.title : '（故障单不在当前列表）'}
+        </div>
+        <div className="text-[10px] text-slate-400">
+          {meta ? `${meta.faultType} · ${meta.service}` : 'fault_type 未知'}
+        </div>
+        <div className="font-mono text-[10px] text-slate-500" title={incidentId}>
+          {incidentId.slice(0, 8)}…
+        </div>
+      </div>
+    );
+  };
+
   const loadRuns = useCallback(async () => {
     setLoadingRuns(true);
     setError(null);
@@ -123,6 +205,7 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
   }, [loadRuns]);
 
   useEffect(() => {
+    setCategoryFilter(null);
     if (!selectedRunId) {
       setSelectedDetail(null);
       return;
@@ -218,6 +301,113 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
   const summary = selectedDetail?.summary_metrics ?? {};
   const totalCases = Number(summary.total_cases ?? selectedDetail?.case_results.length ?? 0);
   const failureDist = summary.failure_distribution ?? {};
+  const passRateValue = Number(summary.pass_rate ?? 0);
+  const passTone = passRateTone(passRateValue);
+
+  const visibleCases = useMemo(() => {
+    const all = selectedDetail?.case_results ?? [];
+    return categoryFilter ? all.filter((c) => c.failure_category === categoryFilter) : all;
+  }, [selectedDetail, categoryFilter]);
+
+  // Per-metric Delta rows for dual-version comparison (target - base)
+  const metricDeltaRows = useMemo(() => {
+    if (!baseCompareDetail || !targetCompareDetail) return [];
+    const b = baseCompareDetail.summary_metrics ?? {};
+    const t = targetCompareDetail.summary_metrics ?? {};
+    const defs: Array<{
+      key: string;
+      label: string;
+      base: number;
+      target: number;
+      higherIsBetter: boolean | null;
+      fmt: (n: number) => string;
+    }> = [
+      { key: 'overall', label: '综合均分 (overall)', base: Number(b.avg_overall_score ?? 0), target: Number(t.avg_overall_score ?? 0), higherIsBetter: true, fmt: (n) => n.toFixed(2) },
+      { key: 'rule', label: '规则分 (rule, 60%)', base: Number(b.avg_rule_score ?? 0), target: Number(t.avg_rule_score ?? 0), higherIsBetter: true, fmt: (n) => n.toFixed(2) },
+      { key: 'judge', label: 'Judge 分 (judge, 40%)', base: Number(b.avg_judge_score ?? 0), target: Number(t.avg_judge_score ?? 0), higherIsBetter: true, fmt: (n) => n.toFixed(2) },
+      { key: 'pass', label: '通过率 (pass_rate)', base: Number(b.pass_rate ?? 0) * 100, target: Number(t.pass_rate ?? 0) * 100, higherIsBetter: true, fmt: (n) => `${n.toFixed(1)}%` },
+      { key: 'tokens', label: '平均 Token（估算）', base: Number(b.avg_tokens ?? 0), target: Number(t.avg_tokens ?? 0), higherIsBetter: false, fmt: (n) => n.toFixed(1) },
+      { key: 'cost', label: '总成本（模拟估算 USD）', base: Number(b.total_cost_usd ?? 0), target: Number(t.total_cost_usd ?? 0), higherIsBetter: false, fmt: (n) => `$${n.toFixed(6)}` },
+      { key: 'p95', label: 'P95 耗时 (ms)', base: Number(b.p95_duration_ms ?? 0), target: Number(t.p95_duration_ms ?? 0), higherIsBetter: false, fmt: (n) => n.toFixed(1) },
+    ];
+    return defs.map((d) => {
+      const delta = d.target - d.base;
+      const eps = 1e-9;
+      let tone: 'good' | 'bad' | 'flat' = 'flat';
+      if (Math.abs(delta) > eps && d.higherIsBetter !== null) {
+        tone = (delta > 0) === d.higherIsBetter ? 'good' : 'bad';
+      }
+      return { ...d, delta, tone };
+    });
+  }, [baseCompareDetail, targetCompareDetail]);
+
+  const handleExportJson = () => {
+    if (!selectedDetail) return;
+    const payload = {
+      exported_at: new Date().toISOString(),
+      evidence_mode: isMockModelTag(selectedDetail.model_tag) ? 'MOCK' : 'LIVE',
+      cost_note: 'estimated_cost_usd 为按 Token 估算的模拟成本，并非真实 API 账单',
+      run: selectedDetail,
+      compare: compareResult,
+    };
+    downloadTextFile(
+      `agenteval-${selectedDetail.prompt_version}-${selectedDetail.id.slice(0, 8)}.json`,
+      JSON.stringify(payload, null, 2),
+      'application/json'
+    );
+  };
+
+  const handleExportMarkdown = () => {
+    if (!selectedDetail) return;
+    const s = selectedDetail.summary_metrics ?? {};
+    const mode = isMockModelTag(selectedDetail.model_tag) ? 'MOCK 模拟评测' : `LIVE (${selectedDetail.model_tag})`;
+    const lines: string[] = [
+      `# AgentEval 评测报告：${selectedDetail.name}`,
+      '',
+      `- **评测模式**: ${mode}`,
+      `- **Prompt 版本**: ${selectedDetail.prompt_version}`,
+      `- **Run ID**: ${selectedDetail.id}`,
+      `- **状态**: ${selectedDetail.status}`,
+      `- **导出时间**: ${new Date().toISOString()}`,
+      '',
+      '## QCP 指标',
+      `- 综合均分: ${Number(s.avg_overall_score ?? 0).toFixed(2)}`,
+      `- 规则分 / Judge 分: ${Number(s.avg_rule_score ?? 0).toFixed(2)} / ${Number(s.avg_judge_score ?? 0).toFixed(2)}`,
+      `- 通过率: ${(Number(s.pass_rate ?? 0) * 100).toFixed(1)}%`,
+      `- 平均 Token（估算）: ${Number(s.avg_tokens ?? 0).toFixed(1)}`,
+      `- 总成本（模拟估算，非真实 API 账单）: $${Number(s.total_cost_usd ?? 0).toFixed(6)}`,
+      `- P95 耗时: ${Number(s.p95_duration_ms ?? 0).toFixed(1)} ms`,
+      '',
+      '## 失败归因分布',
+      '| 归因 | 数量 |',
+      '| :--- | :---: |',
+      ...FAILURE_CATEGORIES.map((c) => `| ${c.key} | ${Number(failureDist[c.key] ?? 0)} |`),
+      '',
+      '## 单题明细',
+      '| 故障名称 | fault_type | Incident ID | Rule | Judge | Overall | 归因 |',
+      '| :--- | :--- | :--- | :---: | :---: | :---: | :--- |',
+      ...selectedDetail.case_results.map((c) => {
+        const meta = incidentNameMap.get(c.incident_id);
+        return `| ${meta?.title ?? '-'} | ${meta?.faultType ?? '-'} | ${c.incident_id} | ${c.rule_score.toFixed(1)} | ${c.judge_score.toFixed(1)} | ${c.overall_score.toFixed(2)} | ${c.failure_category} |`;
+      }),
+    ];
+    if (compareResult) {
+      lines.push(
+        '',
+        '## 版本回归对比',
+        `- ${compareResult.base_prompt_version} -> ${compareResult.target_prompt_version}`,
+        `- quality_delta: ${compareResult.quality_delta >= 0 ? '+' : ''}${compareResult.quality_delta.toFixed(2)}`,
+        `- cost_delta（模拟估算）: ${compareResult.cost_delta.toFixed(6)}`,
+        `- latency_delta_ms: ${compareResult.latency_delta_ms.toFixed(2)}`,
+        `- Improvements: ${compareResult.improvements.length} | Regressions: ${compareResult.regressions.length}`
+      );
+    }
+    downloadTextFile(
+      `agenteval-${selectedDetail.prompt_version}-${selectedDetail.id.slice(0, 8)}.md`,
+      lines.join('\n'),
+      'text/markdown'
+    );
+  };
 
   const compareRows = useMemo(() => {
     if (!compareResult || !baseCompareDetail || !targetCompareDetail) return [];
@@ -443,19 +633,40 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
             >
               {runs.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.name} | {r.prompt_version} | {r.model_tag} | {r.status} |{' '}
+                  [{isMockModelTag(r.model_tag) ? 'MOCK' : 'LIVE'}] {r.name} | {r.prompt_version} | {r.model_tag} | {r.status} |{' '}
                   {new Date(r.created_at).toLocaleString()}
                 </option>
               ))}
             </select>
             {selectedDetail && (
-              <span
-                className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
-                  RUN_STATUS_STYLE[selectedDetail.status] ?? 'bg-slate-800 text-slate-300 border-slate-700'
-                }`}
-              >
-                {selectedDetail.status}
-              </span>
+              <>
+                <ModeBadge modelTag={selectedDetail.model_tag} large />
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${
+                    RUN_STATUS_STYLE[selectedDetail.status] ?? 'bg-slate-800 text-slate-300 border-slate-700'
+                  }`}
+                >
+                  {selectedDetail.status}
+                </span>
+                <button
+                  type="button"
+                  data-testid="eval-export-md-btn"
+                  onClick={handleExportMarkdown}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 cursor-pointer"
+                >
+                  <Download className="h-3 w-3" />
+                  导出 Markdown
+                </button>
+                <button
+                  type="button"
+                  data-testid="eval-export-json-btn"
+                  onClick={handleExportJson}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 cursor-pointer"
+                >
+                  <Download className="h-3 w-3" />
+                  导出 JSON
+                </button>
+              </>
             )}
           </div>
         )}
@@ -490,9 +701,12 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
                 <div className="text-2xl font-bold text-white">
                   {Number(summary.avg_overall_score ?? 0).toFixed(2)}
                 </div>
-                <div className="text-xs text-emerald-300">
-                  通过率 {(Number(summary.pass_rate ?? 0) * 100).toFixed(1)}% ({summary.pass_count ?? 0}/
-                  {totalCases})
+                <div
+                  data-testid="eval-pass-rate"
+                  className={`text-xs font-semibold ${passTone.text}`}
+                >
+                  通过率 {(passRateValue * 100).toFixed(1)}% ({summary.pass_count ?? 0}/{totalCases})
+                  {passTone.hint ? ` · ${passTone.hint}` : ''}
                 </div>
               </div>
 
@@ -519,10 +733,13 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
                 </div>
                 <div className="text-2xl font-bold text-white">
                   {Math.round(Number(summary.avg_tokens ?? 0)).toLocaleString()}{' '}
-                  <span className="text-xs font-normal text-slate-400">tok/case</span>
+                  <span className="text-xs font-normal text-slate-400">tok/case（估算）</span>
                 </div>
                 <div className="text-xs text-amber-300 font-mono">
-                  总估算成本 ${Number(summary.total_cost_usd ?? 0).toFixed(6)}
+                  模拟估算成本 ${Number(summary.total_cost_usd ?? 0).toFixed(6)}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  按 Token 数估算，非真实 API 账单
                 </div>
               </div>
 
@@ -550,15 +767,25 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
                 {loadingDetail && <span className="text-xs text-slate-400">加载明细中...</span>}
               </div>
 
-              {/* 5 类归因横向进度条 */}
+              {/* 5 类归因横向进度条（点击筛选下方明细） */}
               <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
                 {FAILURE_CATEGORIES.map((cat) => {
                   const count = Number(failureDist[cat.key] ?? 0);
                   const pct = totalCases > 0 ? Math.round((count / totalCases) * 100) : 0;
+                  const active = categoryFilter === cat.key;
                   return (
-                    <div
+                    <button
                       key={cat.key}
-                      className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-2"
+                      type="button"
+                      data-testid={`eval-category-card-${cat.key}`}
+                      disabled={count === 0}
+                      title={count === 0 ? '该归因下暂无用例' : '点击筛选该归因的用例，再次点击取消'}
+                      onClick={() => setCategoryFilter(active ? null : cat.key)}
+                      className={`text-left rounded-lg border p-3 space-y-2 transition ${
+                        active
+                          ? 'border-indigo-400 bg-indigo-950/40 ring-1 ring-indigo-400/60'
+                          : 'border-slate-800 bg-slate-950/60 hover:border-slate-600'
+                      } ${count === 0 ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
                     >
                       <div className="flex items-center justify-between gap-1">
                         <span className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${cat.badge}`}>
@@ -571,17 +798,34 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
                       <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
                         <div className={`h-full ${cat.bar}`} style={{ width: `${pct}%` }} />
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
+
+              {categoryFilter && (
+                <div className="flex items-center justify-between rounded-lg border border-indigo-500/30 bg-indigo-950/20 px-3 py-2 text-xs text-indigo-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Filter className="h-3.5 w-3.5" />
+                    当前筛选：<strong>{categoryFilter}</strong>（{visibleCases.length}/
+                    {selectedDetail.case_results.length} 条）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCategoryFilter(null)}
+                    className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                  >
+                    清除筛选
+                  </button>
+                </div>
+              )}
 
               {/* eval_case_results 明细表 */}
               <div className="overflow-x-auto rounded-lg border border-slate-800">
                 <table className="w-full text-left text-xs">
                   <thead className="bg-slate-950/80 text-slate-400 border-b border-slate-800">
                     <tr>
-                      <th className="py-2.5 px-3">Incident ID</th>
+                      <th className="py-2.5 px-3">故障用例</th>
                       <th className="py-2.5 px-3">Rule 分</th>
                       <th className="py-2.5 px-3">Judge 分</th>
                       <th className="py-2.5 px-3">综合总分</th>
@@ -590,14 +834,12 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/80">
-                    {selectedDetail.case_results.map((c) => {
+                    {visibleCases.map((c) => {
                       const style = getCategoryStyle(c.failure_category);
                       const isOpen = Boolean(expandedCaseIds[c.id]);
                       return (
                         <tr key={c.id} className="hover:bg-slate-800/30 align-top">
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-300">
-                            {c.incident_id}
-                          </td>
+                          <td className="py-2.5 px-3">{renderCaseName(c.incident_id)}</td>
                           <td className="py-2.5 px-3 font-mono text-slate-200">
                             {c.rule_score.toFixed(1)}
                           </td>
@@ -731,7 +973,7 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
                 </div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                <div className="text-[11px] text-slate-400">cost_delta (单次成本变化)</div>
+                <div className="text-[11px] text-slate-400">cost_delta (模拟估算成本变化，非真实账单)</div>
                 <div className="text-xl font-bold font-mono text-amber-300 mt-1">
                   {compareResult.cost_delta > 0 ? '+' : ''}
                   ${compareResult.cost_delta.toFixed(6)}
@@ -746,12 +988,70 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
               </div>
             </div>
 
+            {/* 逐项指标 Delta 对比表 */}
+            {metricDeltaRows.length > 0 && (
+              <div
+                data-testid="eval-metric-delta-table"
+                className="overflow-x-auto rounded-lg border border-slate-800"
+              >
+                <div className="flex flex-wrap items-center gap-2 bg-slate-950/80 px-3 py-2 border-b border-slate-800 text-xs text-slate-300">
+                  <span className="font-semibold text-white">逐项指标 Delta（Target − Base）</span>
+                  {baseCompareDetail && <ModeBadge modelTag={baseCompareDetail.model_tag} />}
+                  <span className="text-slate-500">vs</span>
+                  {targetCompareDetail && <ModeBadge modelTag={targetCompareDetail.model_tag} />}
+                </div>
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-950/60 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="py-2 px-3">指标</th>
+                      <th className="py-2 px-3">Base ({compareResult.base_prompt_version})</th>
+                      <th className="py-2 px-3">Target ({compareResult.target_prompt_version})</th>
+                      <th className="py-2 px-3">Delta</th>
+                      <th className="py-2 px-3">结论</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {metricDeltaRows.map((m) => (
+                      <tr key={m.key} className="hover:bg-slate-800/30">
+                        <td className="py-2 px-3 text-slate-200">{m.label}</td>
+                        <td className="py-2 px-3 font-mono text-slate-300">{m.fmt(m.base)}</td>
+                        <td className="py-2 px-3 font-mono text-slate-100">{m.fmt(m.target)}</td>
+                        <td
+                          className={`py-2 px-3 font-mono font-semibold ${
+                            m.tone === 'good'
+                              ? 'text-emerald-400'
+                              : m.tone === 'bad'
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {m.delta > 0 ? '+' : ''}
+                          {m.key === 'cost'
+                            ? m.delta.toFixed(6)
+                            : m.key === 'pass'
+                            ? `${m.delta.toFixed(1)}%`
+                            : m.delta.toFixed(2)}
+                        </td>
+                        <td className="py-2 px-3">
+                          {m.tone === 'good' && (
+                            <span className="text-emerald-300">优化</span>
+                          )}
+                          {m.tone === 'bad' && <span className="text-rose-300">劣化</span>}
+                          {m.tone === 'flat' && <span className="text-slate-500">持平</span>}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
             {/* 交集明细表 */}
             <div className="overflow-x-auto rounded-lg border border-slate-800">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-950/80 text-slate-400 border-b border-slate-800">
                   <tr>
-                    <th className="py-2 px-3">Incident ID</th>
+                    <th className="py-2 px-3">故障用例</th>
                     <th className="py-2 px-3">Base ({compareResult.base_prompt_version})</th>
                     <th className="py-2 px-3">Target ({compareResult.target_prompt_version})</th>
                     <th className="py-2 px-3">Delta</th>
@@ -761,9 +1061,7 @@ export function AgentEvalPanel({ token, activeRole, incidents }: AgentEvalPanelP
                 <tbody className="divide-y divide-slate-800/80">
                   {compareRows.map((row) => (
                     <tr key={row.incidentId} className="hover:bg-slate-800/30">
-                      <td className="py-2 px-3 font-mono text-[11px] text-slate-300">
-                        {row.incidentId}
-                      </td>
+                      <td className="py-2 px-3">{renderCaseName(row.incidentId)}</td>
                       <td className="py-2 px-3 font-mono text-slate-300">
                         {row.baseScore.toFixed(2)} ({row.baseCategory})
                       </td>
