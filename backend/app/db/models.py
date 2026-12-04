@@ -68,6 +68,7 @@ class Incident(Base):
     __table_args__ = (
         Index("ix_incidents_alert_payload_gin", "alert_payload", postgresql_using="gin"),
         Index("ix_incidents_blackboard_gin", "blackboard", postgresql_using="gin"),
+        Index("ix_incidents_created_id", "created_at", "id"),
         Index(
             "uq_incidents_active_fingerprint",
             "alert_fingerprint",
@@ -221,6 +222,8 @@ class TraceEvent(Base):
 
     __table_args__ = (
         Index("ix_trace_events_payload_gin", "payload", postgresql_using="gin"),
+        Index("ix_trace_events_created_id", "created_at", "id"),
+        Index("ix_trace_events_incident_id_id", "incident_id", "id"),
     )
 
 
@@ -295,6 +298,7 @@ class EvalRun(Base):
     )
 
     __table_args__ = (
+        Index("ix_eval_runs_created_id", "created_at", "id"),
         Index(
             "ix_eval_runs_pending_partial",
             "created_at",
@@ -327,3 +331,7 @@ class EvalCaseResult(Base):
     )
 
     eval_run: Mapped[EvalRun] = relationship(back_populates="case_results")
+
+    __table_args__ = (
+        Index("ix_eval_case_results_run_created_id", "run_id", "created_at", "id"),
+    )

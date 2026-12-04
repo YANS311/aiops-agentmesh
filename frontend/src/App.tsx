@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { NavLink, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -10,52 +11,43 @@ import {
   Globe,
   KeyRound,
   Play,
-  Plus,
   Scale,
-  Search,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Terminal,
-  Trash2,
   XCircle,
 } from 'lucide-react';
 import {
   approveIncident,
   clearStoredRoleTokens,
-  confirmNLIntent,
-  deleteA2APeer,
-  discoverA2APeer,
   fetchA2APeers,
   fetchCurrentActor,
   fetchHealth,
   fetchIncidentDetail,
   fetchIncidents,
+  fetchIncidentsPaged,
   fetchSkills,
   hasCustomRoleTokens,
   injectFault,
   loadStoredRoleTokens,
-  parseNLIntent,
-  registerA2APeer,
   rejectIncident,
   saveStoredRoleTokens,
   subscribeIncidentEvents,
-  testGuidanceConnection,
   type StoredRoleTokens,
 } from './api';
+import { A2AConsolePage } from './components/A2AConsolePage';
 import { AgentEvalPanel } from './components/AgentEvalPanel';
+import { AuditAndObservabilityPage } from './components/AuditAndObservabilityPage';
 import { MathFormula } from './components/MathFormula';
 import { ObservabilityPanel } from './components/ObservabilityPanel';
+import { PaginationBar } from './components/PaginationBar';
 import type {
-  A2APeerDiscoverResponse,
   A2APeerOut,
   ActorInfo,
   ConsensusReport,
-  GuidanceConnectionOut,
   HealthResponse,
   IncidentDetail,
   IncidentSummary,
-  NLParseResponse,
   RoleType,
   ShapleyAttributionReport,
   SkillOut,
@@ -117,10 +109,19 @@ const REFRESH_TRIGGER_EVENTS = new Set([
 ]);
 
 export default function App() {
+  const navigate = useNavigate();
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [skills, setSkills] = useState<SkillOut[]>([]);
   const [selectedFault, setSelectedFault] = useState<string>('db_connection_pool_exhausted');
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
+  const [pagedIncidents, setPagedIncidents] = useState<IncidentSummary[]>([]);
+  const [incidentPage, setIncidentPage] = useState<number>(1);
+  const [incidentPageSize, setIncidentPageSize] = useState<number>(8);
+  const [incidentTotal, setIncidentTotal] = useState<number>(0);
+  const [incidentTotalPages, setIncidentTotalPages] = useState<number>(0);
+  const [incidentSearch, setIncidentSearch] = useState<string>('');
+  const [incidentStatusFilter, setIncidentStatusFilter] = useState<string>('');
+  const [incidentSortOrder, setIncidentSortOrder] = useState<'desc' | 'asc'>('desc');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<IncidentDetail | null>(null);
   const [traces, setTraces] = useState<TraceEvent[]>([]);
@@ -134,17 +135,8 @@ export default function App() {
   const [busyAction, setBusyAction] = useState<boolean>(false);
   const [uiError, setUiError] = useState<string | null>(null);
 
-  // Phase 6.1 A2A Peer Registration & NL Troubleshooting states
-  const [a2aEndpoint, setA2aEndpoint] = useState<string>('http://127.0.0.1:8020');
-  const [a2aPreview, setA2aPreview] = useState<A2APeerDiscoverResponse | null>(null);
   const [a2aPeers, setA2aPeers] = useState<A2APeerOut[]>([]);
-  const [a2aNotice, setA2aNotice] = useState<string | null>(null);
-  const [nlQuery, setNlQuery] = useState<string>('');
-  const [nlDraft, setNlDraft] = useState<NLParseResponse | null>(null);
   const [detailTab, setDetailTab] = useState<'overview' | 'observability'>('overview');
-  const [workspaceView, setWorkspaceView] = useState<'console' | 'eval'>('console');
-  const [guidanceConn, setGuidanceConn] = useState<GuidanceConnectionOut | null>(null);
-  const [guidanceTesting, setGuidanceTesting] = useState<boolean>(false);
 
   // Runtime Bearer token configuration stored only in browser localStorage
   const [roleTokens, setRoleTokens] = useState<StoredRoleTokens>(() => loadStoredRoleTokens());
@@ -183,7 +175,20 @@ export default function App() {
     async (targetId: string | null) => {
       const token = activeToken;
       try {
-        const list = await fetchIncidents(token);
+        const [paged, list] = await Promise.all([
+          fetchIncidentsPaged(token, {
+            page: incidentPage,
+            page_size: incidentPageSize,
+            status: incidentStatusFilter || undefined,
+            q: incidentSearch || undefined,
+            sort_by: 'created_at',
+            sort_order: incidentSortOrder,
+          }),
+          fetchIncidents(token),
+        ]);
+        setPagedIncidents(paged.items);
+        setIncidentTotal(paged.total);
+        setIncidentTotalPages(paged.total_pages);
         setIncidents(list);
         if (targetId) {
           const d = await fetchIncidentDetail(targetId, token);
@@ -193,8 +198,35 @@ export default function App() {
         setUiError(err instanceof Error ? err.message : String(err));
       }
     },
-    [activeToken]
+    [activeToken, incidentPage, incidentPageSize, incidentStatusFilter, incidentSearch, incidentSortOrder]
   );
+
+  useEffect(() => {
+    let active = true;
+    fetchIncidentsPaged(activeToken, {
+      page: incidentPage,
+      page_size: incidentPageSize,
+      status: incidentStatusFilter || undefined,
+      q: incidentSearch || undefined,
+      sort_by: 'created_at',
+      sort_order: incidentSortOrder,
+    })
+      .then((paged) => {
+        if (!active) return;
+        setPagedIncidents(paged.items);
+        setIncidentTotal(paged.total);
+        setIncidentTotalPages(paged.total_pages);
+        if (paged.items.length > 0) {
+          setSelectedId((prev) => prev ?? paged.items[0].id);
+        }
+      })
+      .catch((err) => {
+        if (active) setUiError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeToken, incidentPage, incidentPageSize, incidentStatusFilter, incidentSearch, incidentSortOrder]);
 
   useEffect(() => {
     let active = true;
@@ -323,90 +355,6 @@ export default function App() {
     }
   };
 
-  const handleDiscoverA2A = async () => {
-    setBusyAction(true);
-    setUiError(null);
-    setA2aNotice(null);
-    try {
-      const preview = await discoverA2APeer(a2aEndpoint, activeToken);
-      setA2aPreview(preview);
-    } catch (err) {
-      setA2aPreview(null);
-      setUiError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleRegisterA2A = async () => {
-    setUiError(null);
-    if (activeRole !== 'SRE_APPROVER') {
-      setA2aNotice(
-        `权限不足（RBAC 拦截）：当前身份 ${actorInfo?.actor_id ?? 'viewer-demo-01'} (VIEWER) 无权接入外部 A2A 节点，请先在顶栏切换为 SRE_APPROVER。`
-      );
-      return;
-    }
-    setBusyAction(true);
-    setA2aNotice(null);
-    try {
-      await registerA2APeer(a2aEndpoint, activeToken);
-      const updatedPeers = await fetchA2APeers(activeToken);
-      setA2aPeers(updatedPeers);
-      setA2aPreview(null);
-      setA2aNotice(`已成功接入 A2A 节点：${a2aEndpoint}`);
-    } catch (err) {
-      setUiError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleDeleteA2A = async (peerId: string) => {
-    if (activeRole !== 'SRE_APPROVER') {
-      setA2aNotice('权限不足：删除 A2A 节点需切换为 SRE_APPROVER。');
-      return;
-    }
-    setBusyAction(true);
-    try {
-      await deleteA2APeer(peerId, activeToken);
-      setA2aPeers(await fetchA2APeers(activeToken));
-    } catch (err) {
-      setUiError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleParseNL = async () => {
-    if (!nlQuery.trim()) return;
-    setBusyAction(true);
-    setUiError(null);
-    try {
-      const draft = await parseNLIntent(nlQuery.trim(), activeToken);
-      setNlDraft(draft);
-    } catch (err) {
-      setUiError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleConfirmNL = async () => {
-    if (!nlDraft) return;
-    setBusyAction(true);
-    setUiError(null);
-    try {
-      const created = await confirmNLIntent(nlDraft, activeToken);
-      setNlDraft(null);
-      setSelectedId(created.id);
-      await refreshListAndDetail(created.id);
-    } catch (err) {
-      setUiError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
   const handleApprove = async () => {
     if (!selectedId) return;
     setUiError(null);
@@ -458,19 +406,6 @@ export default function App() {
       setUiError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction(false);
-    }
-  };
-
-  const handleTestGuidanceConnection = async () => {
-    setGuidanceTesting(true);
-    setUiError(null);
-    try {
-      const res = await testGuidanceConnection(activeToken);
-      setGuidanceConn(res);
-    } catch (err) {
-      setUiError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setGuidanceTesting(false);
     }
   };
 
@@ -597,439 +532,203 @@ export default function App() {
         </div>
       </header>
 
-      {/* Top-Level Workspace View Switcher: Troubleshooting Console vs AgentEval */}
-      <div className="border-b border-slate-800/80 bg-slate-900/40">
-        <div className="max-w-7xl mx-auto px-6 py-2 flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="workspace-tab-console"
-            onClick={() => setWorkspaceView('console')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-              workspaceView === 'console'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
-            }`}
-          >
-            <Terminal className="h-3.5 w-3.5" />
-            故障排障控制台
-          </button>
-          <button
-            type="button"
-            data-testid="workspace-tab-eval"
-            onClick={() => setWorkspaceView('eval')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-              workspaceView === 'eval'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-slate-800/70 text-slate-300 hover:bg-slate-800'
-            }`}
-          >
-            <FlaskConical className="h-3.5 w-3.5" />
-            AgentEval 评测与回归
-          </button>
-        </div>
-      </div>
-
-      {uiError && (
-        <div className="max-w-7xl w-full mx-auto px-6 pt-4">
-          <div
-            data-testid="global-ui-error"
-            className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex flex-wrap items-center justify-between gap-2"
-          >
-            <span>{uiError}</span>
-            {uiError.includes('401') && (
-              <button
-                type="button"
-                onClick={openTokenModal}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-500/20 border border-amber-400/40 text-xs font-semibold text-amber-200 hover:bg-amber-500/30 cursor-pointer"
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                填入生产 Token
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {workspaceView === 'eval' ? (
-        <AgentEvalPanel
-          token={activeToken}
-          activeRole={activeRole}
-          actorRole={actorInfo?.role ?? null}
-          onOpenTokenModal={openTokenModal}
-          incidents={incidents}
-        />
-      ) : (
-        <>
-
-      {/* Phase 6.1 + 8.2 Top Action Strip: A2A Peer Registration + Guidance LIVE Connectivity + Natural Language Troubleshooting */}
-      <section className="max-w-7xl w-full mx-auto px-6 pt-5 grid grid-cols-1 lg:grid-cols-3 gap-5">
-        {/* Panel 1: A2A External Agent Onboarding */}
-        <div
-          data-testid="a2a-onboarding-panel"
-          className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
+      {/* Sidebar + Route Content Shell */}
+      <div className="flex-1 flex flex-col lg:flex-row">
+        <aside
+          data-testid="app-sidebar"
+          className="lg:w-56 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-900/50 p-3 flex lg:flex-col gap-1.5 overflow-x-auto"
         >
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-              <Globe className="h-4 w-4 text-cyan-400" />
-              A2A 外部智能体接入
-            </h2>
-            <span className="text-xs text-slate-400">已接入 {a2aPeers.length} 个节点</span>
-          </div>
+          <NavLink
+            to="/incidents"
+            data-testid="nav-incidents"
+            className={({ isActive }) =>
+              `inline-flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+                isActive
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+              }`
+            }
+          >
+            <Terminal className="h-4 w-4 shrink-0" />
+            <span>故障排障控制台</span>
+          </NavLink>
+          <NavLink
+            to="/eval"
+            data-testid="nav-eval"
+            className={({ isActive }) =>
+              `inline-flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+                isActive
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+              }`
+            }
+          >
+            <FlaskConical className="h-4 w-4 shrink-0" />
+            <span>AgentEval 评测中心</span>
+          </NavLink>
+          <NavLink
+            to="/a2a"
+            data-testid="nav-a2a"
+            className={({ isActive }) =>
+              `inline-flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+                isActive
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+              }`
+            }
+          >
+            <Globe className="h-4 w-4 shrink-0" />
+            <span>A2A 协作与连通性</span>
+          </NavLink>
+          <NavLink
+            to="/observability"
+            data-testid="nav-observability"
+            className={({ isActive }) =>
+              `inline-flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+                isActive
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+              }`
+            }
+          >
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            <span>审计轨迹与可观测</span>
+          </NavLink>
+        </aside>
 
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              data-testid="a2a-endpoint-input"
-              value={a2aEndpoint}
-              onChange={(e) => setA2aEndpoint(e.target.value)}
-              placeholder="http://127.0.0.1:8020"
-              className="flex-1 min-w-[200px] rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 font-mono focus:outline-none focus:ring-2 focus:ring-cyan-500"
-            />
-            <button
-              type="button"
-              data-testid="a2a-discover-btn"
-              onClick={handleDiscoverA2A}
-              disabled={busyAction}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-medium text-slate-100 transition cursor-pointer"
-            >
-              <Search className="h-3.5 w-3.5 text-cyan-400" />
-              探测 Agent Card
-            </button>
-          </div>
-
-          {a2aPreview && (
-            <div
-              data-testid="a2a-preview-card"
-              className="rounded-lg border border-cyan-500/40 bg-cyan-950/20 p-3 space-y-2 text-xs"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <span className="font-semibold text-cyan-200">{a2aPreview.card.name}</span>
-                  <span className="ml-2 font-mono text-slate-400">v{a2aPreview.card.version}</span>
-                </div>
-                <button
-                  type="button"
-                  data-testid="a2a-register-btn"
-                  onClick={handleRegisterA2A}
-                  disabled={busyAction}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  确认接入
-                </button>
-              </div>
-              <p className="text-slate-300">{a2aPreview.card.description}</p>
-              <div className="flex flex-wrap gap-1.5">
-                {a2aPreview.card.skills.map((sk) => (
-                  <span
-                    key={sk.id}
-                    className="px-2 py-0.5 rounded bg-slate-900 border border-cyan-500/30 text-cyan-300 font-mono text-[11px]"
+        <div className="flex-1 min-w-0">
+          {uiError && (
+            <div className="max-w-7xl w-full mx-auto px-6 pt-4">
+              <div
+                data-testid="global-ui-error"
+                className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200 flex flex-wrap items-center justify-between gap-2"
+              >
+                <span>{uiError}</span>
+                {uiError.includes('401') && (
+                  <button
+                    type="button"
+                    onClick={openTokenModal}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-md bg-amber-500/20 border border-amber-400/40 text-xs font-semibold text-amber-200 hover:bg-amber-500/30 cursor-pointer"
                   >
-                    {sk.id} ({sk.permission})
-                  </span>
-                ))}
+                    <KeyRound className="h-3.5 w-3.5" />
+                    填入生产 Token
+                  </button>
+                )}
               </div>
             </div>
           )}
 
-          {a2aNotice && (
-            <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-              {a2aNotice}
-            </div>
-          )}
-
-          <div data-testid="a2a-peers-list" className="space-y-1.5 max-h-28 overflow-y-auto">
-            {a2aPeers.length === 0 ? (
-              <div className="text-xs text-slate-500">
-                暂无已注册外部 A2A 节点，输入 Endpoint 并探测即可接入。
-              </div>
-            ) : (
-              a2aPeers.map((peer) => (
-                <div
-                  key={peer.id ?? peer.base_url}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-xs"
-                >
-                  <div className="min-w-0">
-                    <div className="font-mono text-slate-200 truncate">
-                      {peer.card?.name ?? peer.base_url}
-                    </div>
-                    <div className="text-[11px] text-slate-400 truncate">{peer.base_url}</div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
-                        peer.status === 'ONLINE'
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                          : 'bg-slate-800 text-slate-400 border-slate-700'
-                      }`}
-                    >
-                      {peer.status}
-                    </span>
-                    {peer.id && (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteA2A(peer.id!)}
-                        className="text-slate-500 hover:text-rose-400 cursor-pointer"
-                        title="移除节点"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-
-        {/* Panel 1.5: Target Agent / System LIVE Connectivity Card (Phase 8.2 Scheme A: zero credentials in browser) */}
-        <div
-          data-testid="guidance-live-card"
-          className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3 flex flex-col justify-between"
-        >
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-                <Database className="h-4 w-4 text-emerald-400" />
-                目标 Agent / 系统连通性
-              </h2>
-              <span
-                data-testid="guidance-adapter-mode-badge"
-                className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold border ${
-                  guidanceConn?.adapter_mode === 'live'
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                    : guidanceConn?.adapter_mode === 'mock'
-                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                    : 'bg-slate-800 text-slate-400 border-slate-700'
-                }`}
-              >
-                {guidanceConn?.adapter_mode
-                  ? guidanceConn.adapter_mode.toUpperCase()
-                  : '未探测'}
-              </span>
-            </div>
-
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              目标系统凭据严格保留在服务端 <code className="font-mono text-slate-300">.env</code>，不经浏览器传输；由后端代为执行只读连通性探测。
-            </p>
-
-            {guidanceConn ? (
-              <div className="space-y-2 text-xs">
-                {guidanceConn.peer_name && (
-                  <div className="text-[11px] font-mono text-cyan-300 truncate">
-                    目标节点：{guidanceConn.peer_name}
-                  </div>
-                )}
-                {guidanceConn.error && (
-                  <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200">
-                    {guidanceConn.error}
-                  </div>
-                )}
-                {guidanceConn.note && (
-                  <div className="rounded-lg border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-[11px] text-slate-300">
-                    {guidanceConn.note}
-                  </div>
-                )}
-                {guidanceConn.peer_found && !guidanceConn.error && (
-                  <div className="space-y-1.5">
-                    <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 space-y-1">
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono text-slate-200">图数据库依赖 (Neo4j)</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
-                            guidanceConn.neo4j.available === true
-                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                              : guidanceConn.neo4j.available === false
-                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                              : 'bg-slate-800 text-slate-300 border-slate-700'
-                          }`}
-                        >
-                          {guidanceConn.neo4j.available === true
-                            ? `ONLINE${guidanceConn.neo4j.rtt_ms != null ? ` · ${guidanceConn.neo4j.rtt_ms}ms` : ''}`
-                            : guidanceConn.neo4j.available === false
-                            ? 'OFFLINE'
-                            : guidanceConn.neo4j.configured
-                            ? '已配置'
-                            : '未配置'}
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        URI：{guidanceConn.neo4j.configured ? '已配置' : '未配置'} | 密码：
-                        {guidanceConn.neo4j_password_configured ? '已配置' : '未配置'}
-                      </div>
-                      {guidanceConn.neo4j.error && (
-                        <div className="text-[10px] font-mono text-rose-300 break-all">
-                          {guidanceConn.neo4j.error}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-2 space-y-1">
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono text-slate-200">目标业务服务 (HTTP / Metrics)</span>
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${
-                            guidanceConn.advisor.available === true
-                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                              : guidanceConn.advisor.available === false
-                              ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
-                              : 'bg-slate-800 text-slate-300 border-slate-700'
-                          }`}
-                        >
-                          {guidanceConn.advisor.available === true
-                            ? `ONLINE${guidanceConn.advisor.rtt_ms != null ? ` · ${guidanceConn.advisor.rtt_ms}ms` : ''}`
-                            : guidanceConn.advisor.available === false
-                            ? 'OFFLINE'
-                            : guidanceConn.advisor.configured
-                            ? '已配置'
-                            : '未配置'}
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        Health：{guidanceConn.rag_health_configured ? '已配置' : '未配置'} | Metrics：
-                        {guidanceConn.rag_metrics_configured ? '已配置' : '未配置'}
-                      </div>
-                      {guidanceConn.advisor.error && (
-                        <div className="text-[10px] font-mono text-rose-300 break-all">
-                          {guidanceConn.advisor.error}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/40 px-3 py-4 text-center text-[11px] text-slate-500">
-                点击下方按钮探测已接入目标 Agent 及下游依赖的实时连通状态
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            data-testid="guidance-test-connection-btn"
-            onClick={handleTestGuidanceConnection}
-            disabled={guidanceTesting}
-            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/90 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white transition cursor-pointer"
-          >
-            <Activity className={`h-3.5 w-3.5 ${guidanceTesting ? 'animate-spin' : ''}`} />
-            {guidanceTesting ? '正在探测连通性...' : '一键测试连通性'}
-          </button>
-        </div>
-
-        {/* Panel 2: Natural Language Troubleshooting */}
-        <div
-          data-testid="nl-troubleshooting-panel"
-          className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-white flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-indigo-400" />
-              自然语言排障
-            </h2>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="nl-example-neo4j"
-                onClick={() =>
-                  setNlQuery('学院智能导学 Neo4j 知识图谱 Cypher 查询超时，连接池接近打满，请帮忙排查')
-                }
-                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-indigo-300 border border-slate-700 cursor-pointer"
-              >
-                示例：导学 Neo4j 慢查询
-              </button>
-              <button
-                type="button"
-                data-testid="nl-example-rag"
-                onClick={() =>
-                  setNlQuery('学院导学 RAG 检索延迟飙升，空召回率超过 30%，请立即诊断向量检索链路')
-                }
-                className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-cyan-300 border border-slate-700 cursor-pointer"
-              >
-                示例：RAG 空召回
-              </button>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              data-testid="nl-query-input"
-              value={nlQuery}
-              onChange={(e) => setNlQuery(e.target.value)}
-              placeholder="用自然语言描述线上故障，例如：导学 Neo4j 图谱慢查询..."
-              className="flex-1 min-w-[220px] rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          <Routes>
+            <Route path="/" element={<Navigate to="/incidents" replace />} />
+            <Route
+              path="/eval"
+              element={
+                <AgentEvalPanel
+                  token={activeToken}
+                  activeRole={activeRole}
+                  actorRole={actorInfo?.role ?? null}
+                  onOpenTokenModal={openTokenModal}
+                  incidents={incidents}
+                />
+              }
             />
-            <button
-              type="button"
-              data-testid="nl-parse-btn"
-              onClick={handleParseNL}
-              disabled={busyAction || !nlQuery.trim()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white transition cursor-pointer"
-            >
-              解析意图
-            </button>
-          </div>
-
-          {nlDraft && (
-            <div
-              data-testid="nl-preview-card"
-              className="rounded-lg border border-indigo-500/40 bg-indigo-950/20 p-3 space-y-2 text-xs"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-indigo-200">
-                  意图确认卡 • [{nlDraft.severity}] {nlDraft.service_name}
-                </span>
-                <button
-                  type="button"
-                  data-testid="nl-confirm-btn"
-                  onClick={handleConfirmNL}
-                  disabled={busyAction}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  确认发起排障
-                </button>
-              </div>
-              <p className="text-slate-300">{nlDraft.parsed_summary}</p>
-              <div className="flex flex-wrap gap-2 text-[11px] font-mono text-slate-300">
-                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
-                  Runbook: {nlDraft.matched_runbook}
-                </span>
-                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
-                  A2A 节点: {nlDraft.target_a2a_peer ?? '自动匹配'}
-                </span>
-                {nlDraft.suggested_skill && (
-                  <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-700">
-                    Skill: {nlDraft.suggested_skill}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      </section>
+            <Route
+              path="/a2a"
+              element={
+                <A2AConsolePage
+                  token={activeToken}
+                  activeRole={activeRole}
+                  actorInfo={actorInfo}
+                  a2aPeers={a2aPeers}
+                  onPeersUpdated={setA2aPeers}
+                  onIncidentCreated={(incId) => {
+                    setSelectedId(incId);
+                    void refreshListAndDetail(incId);
+                    navigate('/incidents');
+                  }}
+                  onError={setUiError}
+                />
+              }
+            />
+            <Route
+              path="/observability"
+              element={
+                <AuditAndObservabilityPage
+                  token={activeToken}
+                  incidents={incidents}
+                  initialIncidentId={selectedId}
+                />
+              }
+            />
+            <Route
+              path="/incidents"
+              element={
+                <>
 
       {/* Main Content */}
       <main className="max-w-7xl w-full mx-auto flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 p-6">
-        {/* Left Incident Queue Sidebar */}
+        {/* Left Incident Queue Sidebar (Server-side Paginated) */}
         <aside className="lg:col-span-4 flex flex-col gap-3">
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-              故障事件列表 ({incidents.length})
+              故障事件列表 ({incidentTotal})
             </h2>
+            <select
+              aria-label="故障单排序"
+              value={incidentSortOrder}
+              onChange={(e) => {
+                setIncidentPage(1);
+                setIncidentSortOrder(e.target.value as 'asc' | 'desc');
+              }}
+              className="rounded bg-slate-900 border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300"
+            >
+              <option value="desc">最新优先</option>
+              <option value="asc">最早优先</option>
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              type="text"
+              data-testid="incidents-search-input"
+              value={incidentSearch}
+              onChange={(e) => {
+                setIncidentPage(1);
+                setIncidentSearch(e.target.value);
+              }}
+              placeholder="搜索标题 / 服务..."
+              className="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+            />
+            <select
+              aria-label="故障状态筛选"
+              data-testid="incidents-status-filter"
+              value={incidentStatusFilter}
+              onChange={(e) => {
+                setIncidentPage(1);
+                setIncidentStatusFilter(e.target.value);
+              }}
+              className="rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200"
+            >
+              <option value="">全部状态</option>
+              <option value="OPEN">OPEN</option>
+              <option value="PENDING_APPROVAL">PENDING_APPROVAL</option>
+              <option value="NEEDS_HUMAN_REVIEW">NEEDS_HUMAN_REVIEW</option>
+              <option value="RESOLVED">RESOLVED</option>
+              <option value="REJECTED">REJECTED</option>
+              <option value="FAILED">FAILED</option>
+            </select>
           </div>
 
           <div
             data-testid="incident-list"
-            className="flex flex-col gap-2.5 max-h-[75vh] overflow-y-auto pr-1"
+            className="flex flex-col gap-2.5 max-h-[68vh] overflow-y-auto pr-1"
           >
-            {incidents.length === 0 ? (
+            {pagedIncidents.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-500">
-                暂无故障单，点击右上角 <strong>注入故障告警</strong> 启动多智能体协同排障。
+                暂无匹配的故障单，可调整筛选条件或点击右上角 <strong>注入故障告警</strong>。
               </div>
             ) : (
-              incidents.map((inc) => {
+              pagedIncidents.map((inc) => {
                 const isSelected = inc.id === selectedId;
                 return (
                   <button
@@ -1062,6 +761,19 @@ export default function App() {
               })
             )}
           </div>
+          <PaginationBar
+            page={incidentPage}
+            pageSize={incidentPageSize}
+            total={incidentTotal}
+            totalPages={incidentTotalPages}
+            onPageChange={setIncidentPage}
+            onPageSizeChange={(sz) => {
+              setIncidentPage(1);
+              setIncidentPageSize(sz);
+            }}
+            pageSizeOptions={[5, 8, 15, 30]}
+            testIdPrefix="incidents"
+          />
         </aside>
 
         {/* Right Incident Detail Workspace */}
@@ -1618,8 +1330,13 @@ export default function App() {
           )}
         </section>
       </main>
-        </>
-      )}
+                </>
+              }
+            />
+            <Route path="*" element={<Navigate to="/incidents" replace />} />
+          </Routes>
+        </div>
+      </div>
 
       {/* Runtime Bearer Token Configuration Modal (saved strictly in browser localStorage) */}
       {showTokenModal && (

@@ -1,3 +1,5 @@
+import type { PaginatedResponse } from '../types';
+
 export type EvalRunStatus = 'PENDING' | 'RUNNING' | 'COMPLETED' | 'FAILED' | string;
 
 export type EvalFailureCategory =
@@ -144,6 +146,57 @@ export async function listEvalRuns(token: string, limit = 20): Promise<EvalRunSu
     headers: evalHeaders(token),
   });
   return parseEvalResponse<EvalRunSummary[]>(resp);
+}
+
+export interface ListEvalRunsPagedParams {
+  page?: number;
+  page_size?: number;
+  status?: string;
+  q?: string;
+  sort_by?: 'created_at' | 'completed_at' | 'name';
+  sort_order?: 'asc' | 'desc';
+}
+
+export async function listEvalRunsPaged(
+  token: string,
+  params: ListEvalRunsPagedParams = {}
+): Promise<PaginatedResponse<EvalRunSummary>> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(params.page ?? 1));
+  qs.set('page_size', String(params.page_size ?? 10));
+  if (params.status) qs.set('status', params.status);
+  if (params.q) qs.set('q', params.q);
+  if (params.sort_by) qs.set('sort_by', params.sort_by);
+  if (params.sort_order) qs.set('sort_order', params.sort_order);
+  const resp = await fetch(`/api/v1/eval/runs/paged?${qs.toString()}`, {
+    headers: evalHeaders(token),
+  });
+  return parseEvalResponse<PaginatedResponse<EvalRunSummary>>(resp);
+}
+
+export interface ListEvalCasesPagedParams {
+  page?: number;
+  page_size?: number;
+  failure_category?: string;
+  sort_by?: 'created_at' | 'overall_score' | 'rule_score' | 'judge_score';
+  sort_order?: 'asc' | 'desc';
+}
+
+export async function listEvalRunCasesPaged(
+  runId: string,
+  token: string,
+  params: ListEvalCasesPagedParams = {}
+): Promise<PaginatedResponse<EvalCaseResult>> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(params.page ?? 1));
+  qs.set('page_size', String(params.page_size ?? 10));
+  if (params.failure_category) qs.set('failure_category', params.failure_category);
+  if (params.sort_by) qs.set('sort_by', params.sort_by);
+  if (params.sort_order) qs.set('sort_order', params.sort_order);
+  const resp = await fetch(`/api/v1/eval/runs/${runId}/cases?${qs.toString()}`, {
+    headers: evalHeaders(token),
+  });
+  return parseEvalResponse<PaginatedResponse<EvalCaseResult>>(resp);
 }
 
 export async function getEvalRunDetail(runId: string, token: string): Promise<EvalRunDetail> {

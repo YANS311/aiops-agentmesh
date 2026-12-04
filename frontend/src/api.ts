@@ -8,6 +8,7 @@ import type {
   IncidentObservability,
   IncidentSummary,
   NLParseResponse,
+  PaginatedResponse,
   SkillOut,
   TraceEvent,
 } from './types';
@@ -114,6 +115,58 @@ export async function fetchIncidents(token: string): Promise<IncidentSummary[]> 
     headers: authHeaders(token, false),
   });
   return parseJsonOrThrow<IncidentSummary[]>(resp);
+}
+
+export interface FetchIncidentsPagedParams {
+  page?: number;
+  page_size?: number;
+  status?: string;
+  q?: string;
+  sort_by?: 'created_at' | 'updated_at' | 'severity' | 'status';
+  sort_order?: 'asc' | 'desc';
+}
+
+export async function fetchIncidentsPaged(
+  token: string,
+  params: FetchIncidentsPagedParams = {}
+): Promise<PaginatedResponse<IncidentSummary>> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(params.page ?? 1));
+  qs.set('page_size', String(params.page_size ?? 10));
+  if (params.status) qs.set('status', params.status);
+  if (params.q) qs.set('q', params.q);
+  if (params.sort_by) qs.set('sort_by', params.sort_by);
+  if (params.sort_order) qs.set('sort_order', params.sort_order);
+  const resp = await fetch(`/api/v1/incidents/paged?${qs.toString()}`, {
+    headers: authHeaders(token, false),
+  });
+  return parseJsonOrThrow<PaginatedResponse<IncidentSummary>>(resp);
+}
+
+export interface FetchTracesPagedParams {
+  page?: number;
+  page_size?: number;
+  incident_id?: string;
+  event_type?: string;
+  q?: string;
+  sort_order?: 'asc' | 'desc';
+}
+
+export async function fetchTracesPaged(
+  token: string,
+  params: FetchTracesPagedParams = {}
+): Promise<PaginatedResponse<TraceEvent>> {
+  const qs = new URLSearchParams();
+  qs.set('page', String(params.page ?? 1));
+  qs.set('page_size', String(params.page_size ?? 20));
+  if (params.incident_id) qs.set('incident_id', params.incident_id);
+  if (params.event_type) qs.set('event_type', params.event_type);
+  if (params.q) qs.set('q', params.q);
+  if (params.sort_order) qs.set('sort_order', params.sort_order);
+  const resp = await fetch(`/api/v1/traces/paged?${qs.toString()}`, {
+    headers: authHeaders(token, false),
+  });
+  return parseJsonOrThrow<PaginatedResponse<TraceEvent>>(resp);
 }
 
 export async function fetchIncidentDetail(

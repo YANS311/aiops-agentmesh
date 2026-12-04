@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import selectinload
+
+from app.api.pagination import PaginatedResponse, paginate_query
 
 from app.auth.rbac import Actor, require_authenticated, require_sre_approver
 from app.db.models import EvalCaseResult, EvalRun
@@ -171,10 +173,112 @@ async def list_eval_runs(
     async with session_factory() as session:
         rows = (
             await session.execute(
-                select(EvalRun).order_by(desc(EvalRun.created_at)).limit(limit)
+                select(EvalRun).order_by(desc(EvalRun.created_at), desc(EvalRun.id)).limit(limit)
             )
         ).scalars().all()
         return [_serialize_run_summary(r) for r in rows]
+
+
+_EVAL_RUN_SORT_COLUMNS = {
+    "created_at": EvalRun.created_at,
+    "completed_at": EvalRun.completed_at,
+    "name": EvalRun.name,
+}
+
+_EVAL_CASE_SORT_COLUMNS = {
+    "created_at": EvalCaseResult.created_at,
+    "overall_score": EvalCaseResult.overall_score,
+    "rule_score": EvalCaseResult.rule_score,
+    "judge_score": EvalCaseResult.judge_score,
+}
+
+
+@eval_router.get("/runs/paged", response_model=PaginatedResponse[EvalRunSummaryOut])
+async def list_eval_runs_paged(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    status_filter: str | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None, max_length=128),
+    sort_by: Literal["created_at", "completed_at", "name"] = Query(default="created_at"),
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+    _actor: Actor = Depends(require_authenticated),
+) -> PaginatedResponse[EvalRunSummaryOut]:
+    stmt = select(EvalRun)
+    if status_filter and status_filter.strip():
+        stmt = stmt.where(EvalRun.status == status_filter.strip())
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                EvalRun.name.ilike(pattern),
+                EvalRun.prompt_version.ilike(pattern),
+                EvalRun.model_tag.ilike(pattern),
+            )
+        )
+
+    sort_col = _EVAL_RUN_SORT_COLUMNS[sort_by]
+    if sort_order == "asc":
+        stmt = stmt.order_by(sort_col.asc(), EvalRun.id.asc())
+    else:
+        stmt = stmt.order_by(sort_col.desc(), EvalRun.id.desc())
+
+    async with request.app.state.session_factory() as session:
+        rows, total, total_pages = await paginate_query(
+            session, stmt, page=page, page_size=page_size
+        )
+    return PaginatedResponse(
+        items=[_serialize_run_summary(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@eval_router.get("/runs/{run_id}/cases", response_model=PaginatedResponse[EvalCaseResultOut])
+async def list_eval_run_cases_paged(
+    run_id: UUID,
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    failure_category: str | None = Query(default=None),
+    sort_by: Literal["created_at", "overall_score", "rule_score", "judge_score"] = Query(
+        default="created_at"
+    ),
+    sort_order: Literal["asc", "desc"] = Query(default="asc"),
+    _actor: Actor = Depends(require_authenticated),
+) -> PaginatedResponse[EvalCaseResultOut]:
+    async with request.app.state.session_factory() as session:
+        exists = (
+            await session.execute(select(EvalRun.id).where(EvalRun.id == run_id))
+        ).scalar_one_or_none()
+        if exists is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "EVAL_RUN_NOT_FOUND", "message": f"EvalRun {run_id} not found"},
+            )
+
+        stmt = select(EvalCaseResult).where(EvalCaseResult.run_id == run_id)
+        if failure_category and failure_category.strip():
+            stmt = stmt.where(EvalCaseResult.failure_category == failure_category.strip())
+
+        sort_col = _EVAL_CASE_SORT_COLUMNS[sort_by]
+        if sort_order == "asc":
+            stmt = stmt.order_by(sort_col.asc(), EvalCaseResult.id.asc())
+        else:
+            stmt = stmt.order_by(sort_col.desc(), EvalCaseResult.id.desc())
+
+        rows, total, total_pages = await paginate_query(
+            session, stmt, page=page, page_size=page_size
+        )
+    return PaginatedResponse(
+        items=[_serialize_case(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
 
 
 @eval_router.get("/runs/{run_id}", response_model=EvalRunDetailOut)

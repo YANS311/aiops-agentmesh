@@ -5,16 +5,17 @@ import hmac
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 
 from app.a2a.client import A2AClientError
 from app.a2a.models import AgentCard, AgentCapabilities, AgentSkillCard
+from app.api.pagination import PaginatedResponse, paginate_query
 from app.agents.orchestrator import (
     TERMINAL_INCIDENT_STATUSES,
     AIOpsOrchestrator,
@@ -56,7 +57,7 @@ from app.api.schemas import (
     TrajectoryOut,
 )
 from app.auth.rbac import Actor, require_authenticated, require_sre_approver
-from app.db.models import A2APeer, AgentTask, Incident, OutboxEvent, RemediationApproval
+from app.db.models import A2APeer, AgentTask, Incident, OutboxEvent, RemediationApproval, TraceEvent
 from app.db.repositories import append_trace_event
 from app.observability.clients import (
     LokiClient,
@@ -628,6 +629,104 @@ async def get_incidents(
             session, fault_type=fault_type, blackboard_contains=parsed_bb
         )
     return [IncidentSummaryOut.model_validate(r) for r in rows]
+
+
+_INCIDENT_SORT_COLUMNS = {
+    "created_at": Incident.created_at,
+    "updated_at": Incident.updated_at,
+    "severity": Incident.severity,
+    "status": Incident.status,
+}
+
+
+@router.get("/incidents/paged", response_model=PaginatedResponse[IncidentSummaryOut])
+async def get_incidents_paged(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    status_filter: str | None = Query(default=None, alias="status"),
+    fault_type: str | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=128),
+    sort_by: Literal["created_at", "updated_at", "severity", "status"] = Query(default="created_at"),
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+    _actor: Actor = Depends(require_authenticated),
+) -> PaginatedResponse[IncidentSummaryOut]:
+    stmt = select(Incident)
+    if status_filter and status_filter.strip():
+        stmt = stmt.where(Incident.status == status_filter.strip())
+    if fault_type and fault_type.strip():
+        stmt = stmt.where(Incident.fault_type == fault_type.strip())
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                Incident.title.ilike(pattern),
+                Incident.service_name.ilike(pattern),
+                Incident.fault_type.ilike(pattern),
+            )
+        )
+
+    sort_col = _INCIDENT_SORT_COLUMNS[sort_by]
+    if sort_order == "asc":
+        stmt = stmt.order_by(sort_col.asc(), Incident.id.asc())
+    else:
+        stmt = stmt.order_by(sort_col.desc(), Incident.id.desc())
+
+    async with request.app.state.session_factory() as session:
+        rows, total, total_pages = await paginate_query(
+            session, stmt, page=page, page_size=page_size
+        )
+    return PaginatedResponse(
+        items=[IncidentSummaryOut.model_validate(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get("/traces/paged", response_model=PaginatedResponse[TraceEventOut])
+async def get_traces_paged(
+    request: Request,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    incident_id: UUID | None = Query(default=None),
+    event_type: str | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=128),
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+    _actor: Actor = Depends(require_authenticated),
+) -> PaginatedResponse[TraceEventOut]:
+    stmt = select(TraceEvent)
+    if incident_id is not None:
+        stmt = stmt.where(TraceEvent.incident_id == incident_id)
+    if event_type and event_type.strip():
+        stmt = stmt.where(TraceEvent.event_type == event_type.strip())
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                TraceEvent.summary.ilike(pattern),
+                TraceEvent.agent_role.ilike(pattern),
+                TraceEvent.event_type.ilike(pattern),
+            )
+        )
+
+    if sort_order == "asc":
+        stmt = stmt.order_by(TraceEvent.created_at.asc(), TraceEvent.id.asc())
+    else:
+        stmt = stmt.order_by(TraceEvent.created_at.desc(), TraceEvent.id.desc())
+
+    async with request.app.state.session_factory() as session:
+        rows, total, total_pages = await paginate_query(
+            session, stmt, page=page, page_size=page_size
+        )
+    return PaginatedResponse(
+        items=[TraceEventOut.model_validate(r) for r in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
 
 
 @router.get("/incidents/{incident_id}", response_model=IncidentDetailOut)

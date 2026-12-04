@@ -23,13 +23,16 @@ import {
   compareEvalRuns,
   createEvalRun,
   getEvalRunDetail,
+  listEvalRunCasesPaged,
   listEvalRuns,
+  listEvalRunsPaged,
   type EvalCaseResult,
   type EvalCompareResult,
   type EvalRunDetail,
   type EvalRunSummary,
 } from '../api/eval';
 import type { IncidentSummary, RoleType } from '../types';
+import { PaginationBar } from './PaginationBar';
 
 const FAILURE_CATEGORIES = [
   { key: 'PASS', label: 'PASS 通过', badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', bar: 'bg-emerald-400' },
@@ -120,10 +123,26 @@ export function AgentEvalPanel({
   incidents,
 }: AgentEvalPanelProps) {
   const [runs, setRuns] = useState<EvalRunSummary[]>([]);
+  const [runsPage, setRunsPage] = useState<number>(1);
+  const [runsPageSize, setRunsPageSize] = useState<number>(10);
+  const [runsTotal, setRunsTotal] = useState<number>(0);
+  const [runsTotalPages, setRunsTotalPages] = useState<number>(0);
+  const [runsSearch, setRunsSearch] = useState<string>('');
+  const [allCompletedRuns, setAllCompletedRuns] = useState<EvalRunSummary[]>([]);
+
   const [selectedRunId, setSelectedRunId] = useState<string>('');
   const [selectedDetail, setSelectedDetail] = useState<EvalRunDetail | null>(null);
+  const [pagedCases, setPagedCases] = useState<EvalCaseResult[]>([]);
+  const [casesPage, setCasesPage] = useState<number>(1);
+  const [casesPageSize, setCasesPageSize] = useState<number>(10);
+  const [casesTotal, setCasesTotal] = useState<number>(0);
+  const [casesTotalPages, setCasesTotalPages] = useState<number>(0);
+  const [casesSortBy, setCasesSortBy] = useState<'created_at' | 'overall_score' | 'rule_score' | 'judge_score'>('created_at');
+  const [casesSortOrder, setCasesSortOrder] = useState<'asc' | 'desc'>('asc');
+
   const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
+  const [loadingCases, setLoadingCases] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<{
     type: 'success' | 'info';
@@ -202,24 +221,40 @@ export function AgentEvalPanel({
       setLoadingRuns(true);
       setError(null);
       try {
-        const data = await listEvalRuns(token, 30);
+        const [paged, recent] = await Promise.all([
+          listEvalRunsPaged(token, {
+            page: runsPage,
+            page_size: runsPageSize,
+            q: runsSearch || undefined,
+            sort_by: 'created_at',
+            sort_order: 'desc',
+          }),
+          listEvalRuns(token, 50),
+        ]);
+        const data = paged.items;
         setRuns(data);
+        setRunsTotal(paged.total);
+        setRunsTotalPages(paged.total_pages);
+        const completed = recent.filter((r) => r.status === 'COMPLETED');
+        setAllCompletedRuns(completed);
+
         if (data.length > 0) {
           setSelectedRunId((prev) => (prev && data.some((r) => r.id === prev) ? prev : data[0].id));
-          const completed = data.filter((r) => r.status === 'COMPLETED');
-          if (completed.length >= 2) {
-            setTargetRunId((prev) => prev || completed[0].id);
-            setBaseRunId((prev) => prev || completed[1].id);
-          } else if (completed.length === 1) {
-            setTargetRunId((prev) => prev || completed[0].id);
-            setBaseRunId((prev) => prev || completed[0].id);
-          }
-        } else {
+        } else if (recent.length === 0) {
           setSelectedRunId('');
           setSelectedDetail(null);
         }
+
+        if (completed.length >= 2) {
+          setTargetRunId((prev) => prev || completed[0].id);
+          setBaseRunId((prev) => prev || completed[1].id);
+        } else if (completed.length === 1) {
+          setTargetRunId((prev) => prev || completed[0].id);
+          setBaseRunId((prev) => prev || completed[0].id);
+        }
+
         if (notifyUser) {
-          showNotice(`已刷新评测批次，共加载 ${data.length} 条记录。`);
+          showNotice(`已刷新评测批次，当前第 ${runsPage} 页（共 ${paged.total} 条）。`);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
@@ -227,7 +262,7 @@ export function AgentEvalPanel({
         setLoadingRuns(false);
       }
     },
-    [token, showNotice]
+    [token, runsPage, runsPageSize, runsSearch, showNotice]
   );
 
   useEffect(() => {
@@ -236,8 +271,10 @@ export function AgentEvalPanel({
 
   useEffect(() => {
     setCategoryFilter(null);
+    setCasesPage(1);
     if (!selectedRunId) {
       setSelectedDetail(null);
+      setPagedCases([]);
       return;
     }
     let active = true;
@@ -257,6 +294,40 @@ export function AgentEvalPanel({
       active = false;
     };
   }, [selectedRunId, token]);
+
+  // Server-side paginated case results for the selected EvalRun
+  useEffect(() => {
+    if (!selectedRunId) {
+      setPagedCases([]);
+      setCasesTotal(0);
+      setCasesTotalPages(0);
+      return;
+    }
+    let active = true;
+    setLoadingCases(true);
+    listEvalRunCasesPaged(selectedRunId, token, {
+      page: casesPage,
+      page_size: casesPageSize,
+      failure_category: categoryFilter || undefined,
+      sort_by: casesSortBy,
+      sort_order: casesSortOrder,
+    })
+      .then((res) => {
+        if (!active) return;
+        setPagedCases(res.items);
+        setCasesTotal(res.total);
+        setCasesTotalPages(res.total_pages);
+      })
+      .catch(() => {
+        // Error surfaced by detail loader
+      })
+      .finally(() => {
+        if (active) setLoadingCases(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedRunId, selectedDetail?.status, token, casesPage, casesPageSize, categoryFilter, casesSortBy, casesSortOrder]);
 
   // REST polling fallback when an EvalRun is still PENDING or RUNNING
   useEffect(() => {
@@ -372,10 +443,7 @@ export function AgentEvalPanel({
   const passRateValue = Number(summary.pass_rate ?? 0);
   const passTone = passRateTone(passRateValue);
 
-  const visibleCases = useMemo(() => {
-    const all = selectedDetail?.case_results ?? [];
-    return categoryFilter ? all.filter((c) => c.failure_category === categoryFilter) : all;
-  }, [selectedDetail, categoryFilter]);
+  const visibleCases = pagedCases;
 
   // Per-metric Delta rows for dual-version comparison (target - base)
   const metricDeltaRows = useMemo(() => {
@@ -507,7 +575,7 @@ export function AgentEvalPanel({
     return rows;
   }, [compareResult, baseCompareDetail, targetCompareDetail]);
 
-  const completedRuns = runs.filter((r) => r.status === 'COMPLETED');
+  const completedRuns = allCompletedRuns;
 
   return (
     <div data-testid="agent-eval-panel" className="max-w-7xl mx-auto px-6 py-5 space-y-5">
@@ -539,6 +607,28 @@ export function AgentEvalPanel({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {selectedDetail && (
+              <>
+                <button
+                  type="button"
+                  data-testid="eval-export-md-btn"
+                  onClick={handleExportMarkdown}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导出 Markdown
+                </button>
+                <button
+                  type="button"
+                  data-testid="eval-export-json-btn"
+                  onClick={handleExportJson}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导出 JSON
+                </button>
+              </>
+            )}
             <button
               type="button"
               data-testid="eval-refresh-btn"
@@ -732,45 +822,49 @@ export function AgentEvalPanel({
           </form>
         )}
 
-        {/* 批次选择器 */}
-        {runs.length > 0 && (
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            <label className="text-xs font-medium text-slate-400">当前评测批次：</label>
-            <select
-              data-testid="eval-run-selector"
-              value={selectedRunId}
-              onChange={(e) => setSelectedRunId(e.target.value)}
-              className="flex-1 min-w-[260px] rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
-            >
-              {runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  [{isMockModelTag(r.model_tag) ? 'MOCK' : 'LIVE'}] {r.name} | {r.prompt_version} | {r.model_tag} | {r.status} |{' '}
-                  {new Date(r.created_at).toLocaleString()}
-                </option>
-              ))}
-            </select>
-            {selectedDetail && (
-              <>
-                <button
-                  type="button"
-                  data-testid="eval-export-md-btn"
-                  onClick={handleExportMarkdown}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 cursor-pointer"
-                >
-                  <Download className="h-3 w-3" />
-                  导出 Markdown
-                </button>
-                <button
-                  type="button"
-                  data-testid="eval-export-json-btn"
-                  onClick={handleExportJson}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-medium text-slate-200 cursor-pointer"
-                >
-                  <Download className="h-3 w-3" />
-                  导出 JSON
-                </button>
-              </>
-            )}
+        {/* 批次筛选与服务端分页 */}
+        {(runs.length > 0 || runsSearch) && (
+          <div className="space-y-2 pt-1">
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="text"
+                data-testid="eval-runs-search"
+                value={runsSearch}
+                onChange={(e) => {
+                  setRunsPage(1);
+                  setRunsSearch(e.target.value);
+                }}
+                placeholder="搜索批次名称 / Prompt 版本 / 模型..."
+                className="w-60 rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+              />
+              <label className="text-xs font-medium text-slate-400">当前评测批次：</label>
+              <select
+                data-testid="eval-run-selector"
+                value={selectedRunId}
+                onChange={(e) => setSelectedRunId(e.target.value)}
+                className="flex-1 min-w-[260px] rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+              >
+                {runs.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    [{isMockModelTag(r.model_tag) ? 'MOCK' : 'LIVE'}] {r.name} | {r.prompt_version} | {r.model_tag} | {r.status} |{' '}
+                    {new Date(r.created_at).toLocaleString()}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <PaginationBar
+              page={runsPage}
+              pageSize={runsPageSize}
+              total={runsTotal}
+              totalPages={runsTotalPages}
+              onPageChange={setRunsPage}
+              onPageSizeChange={(sz) => {
+                setRunsPage(1);
+                setRunsPageSize(sz);
+              }}
+              pageSizeOptions={[5, 10, 20]}
+              testIdPrefix="eval-runs"
+            />
           </div>
         )}
       </section>
@@ -859,11 +953,43 @@ export function AgentEvalPanel({
 
             {/* 3. 失败归因决策树分布与单题明细 */}
             <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-white">
-                  失败归因决策树分布与单题明细
+                  失败归因决策树分布与单题明细（服务端分页）
                 </h3>
-                {loadingDetail && <span className="text-xs text-slate-400">加载明细中...</span>}
+                <div className="flex items-center gap-2 text-xs">
+                  <select
+                    aria-label="明细排序字段"
+                    value={casesSortBy}
+                    onChange={(e) => {
+                      setCasesPage(1);
+                      setCasesSortBy(
+                        e.target.value as 'created_at' | 'overall_score' | 'rule_score' | 'judge_score'
+                      );
+                    }}
+                    className="rounded bg-slate-950 border border-slate-700 px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    <option value="created_at">按创建时间</option>
+                    <option value="overall_score">按综合总分</option>
+                    <option value="rule_score">按规则分</option>
+                    <option value="judge_score">按 Judge 分</option>
+                  </select>
+                  <select
+                    aria-label="明细排序方向"
+                    value={casesSortOrder}
+                    onChange={(e) => {
+                      setCasesPage(1);
+                      setCasesSortOrder(e.target.value as 'asc' | 'desc');
+                    }}
+                    className="rounded bg-slate-950 border border-slate-700 px-2 py-1 text-[11px] text-slate-200"
+                  >
+                    <option value="asc">升序</option>
+                    <option value="desc">降序</option>
+                  </select>
+                  {(loadingDetail || loadingCases) && (
+                    <span className="text-slate-400">加载明细中...</span>
+                  )}
+                </div>
               </div>
 
               {/* 5 类归因横向进度条（点击筛选下方明细） */}
@@ -879,7 +1005,10 @@ export function AgentEvalPanel({
                       data-testid={`eval-category-card-${cat.key}`}
                       disabled={count === 0}
                       title={count === 0 ? '该归因下暂无用例' : '点击筛选该归因的用例，再次点击取消'}
-                      onClick={() => setCategoryFilter(active ? null : cat.key)}
+                      onClick={() => {
+                        setCasesPage(1);
+                        setCategoryFilter(active ? null : cat.key);
+                      }}
                       className={`text-left rounded-lg border p-3 space-y-2 transition ${
                         active
                           ? 'border-indigo-400 bg-indigo-950/40 ring-1 ring-indigo-400/60'
@@ -911,7 +1040,10 @@ export function AgentEvalPanel({
                   </span>
                   <button
                     type="button"
-                    onClick={() => setCategoryFilter(null)}
+                    onClick={() => {
+                      setCasesPage(1);
+                      setCategoryFilter(null);
+                    }}
                     className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
                   >
                     清除筛选
@@ -989,6 +1121,20 @@ export function AgentEvalPanel({
                   </tbody>
                 </table>
               </div>
+
+              <PaginationBar
+                page={casesPage}
+                pageSize={casesPageSize}
+                total={casesTotal}
+                totalPages={casesTotalPages}
+                onPageChange={setCasesPage}
+                onPageSizeChange={(sz) => {
+                  setCasesPage(1);
+                  setCasesPageSize(sz);
+                }}
+                pageSizeOptions={[5, 10, 20, 50]}
+                testIdPrefix="eval-cases"
+              />
             </section>
           </>
         )
