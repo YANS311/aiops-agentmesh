@@ -26,6 +26,7 @@ from app.agents.tools import (
     ToolRegistry,
     run_remediation_post_check,
 )
+from app.agents.write_gate import assert_writes_allowed
 from app.db.models import (
     A2APeer,
     AgentTask,
@@ -1157,11 +1158,42 @@ class AIOpsOrchestrator:
         approval: RemediationApproval | None,
         pending_events: list[TraceEvent],
     ) -> None:
+        await assert_writes_allowed(session, entrypoint="worker_or_executor")
+
         plan_tool = str((approval.action_plan or {}).get("tool_name") or "") if approval else ""
         task_tool = str((task.input_payload or {}).get("tool_name") or "")
         tool_name = task_tool or plan_tool
 
         if approval is not None:
+            if approval.status == "EXECUTING_INTENT":
+                now_unk = datetime.now(timezone.utc)
+                task.status = "FAILED"
+                task.max_attempts = task.attempt_count
+                task.error_message = (
+                    "Irreversible write intent already persisted; refusing automatic re-execution. "
+                    "Human verification required."
+                )
+                task.completed_at = now_unk
+                incident.status = "NEEDS_HUMAN_REVIEW"
+                bb_unk = dict(incident.blackboard or {})
+                bb_unk["stage"] = "NEEDS_HUMAN_REVIEW"
+                incident.blackboard = bb_unk
+                flag_modified(incident, "blackboard")
+                incident.version += 1
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EXECUTION_OUTCOME_UNKNOWN_HUMAN_REQUIRED").inc()
+                pending_events.append(
+                    await append_trace_event(
+                        session,
+                        incident_id=incident.id,
+                        agent_role="POLICY_GATE",
+                        event_type="EXECUTION_OUTCOME_UNKNOWN_HUMAN_REQUIRED",
+                        risk_tier="HIGH_RISK_WRITE",
+                        summary="Refused re-execution of EXECUTING_INTENT write; escalated to NEEDS_HUMAN_REVIEW.",
+                        payload={"approval_id": str(approval.id), "task_id": str(task.id)},
+                    )
+                )
+                return
+
             now_check = datetime.now(timezone.utc)
             if approval.expires_at is not None and now_check > approval.expires_at:
                 approval.status = "EXPIRED"
@@ -1673,6 +1705,7 @@ class AIOpsOrchestrator:
                     )
 
                     try:
+                        await assert_writes_allowed(session, entrypoint="api_direct_execute")
                         self.policy_guard.authorize_tool_call(
                             agent_role="EXECUTOR",
                             tool_name=tool_name,

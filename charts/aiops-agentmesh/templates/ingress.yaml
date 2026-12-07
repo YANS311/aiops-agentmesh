@@ -5,10 +5,12 @@ metadata:
   name: {{ include "aiops-agentmesh.fullname" . }}
   labels:
     {{- include "aiops-agentmesh.labels" . | nindent 4 }}
-  {{- with .Values.ingress.annotations }}
   annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    {{- with .Values.ingress.annotations }}
     {{- toYaml . | nindent 4 }}
-  {{- end }}
+    {{- end }}
 spec:
   {{- if .Values.ingress.className }}
   ingressClassName: {{ .Values.ingress.className }}
@@ -35,13 +37,8 @@ spec:
                 name: {{ include "aiops-agentmesh.fullname" $ }}-backend-api
                 port:
                   number: {{ $.Values.backendApi.service.port }}
-          - path: /metrics
-            pathType: Exact
-            backend:
-              service:
-                name: {{ include "aiops-agentmesh.fullname" $ }}-backend-api
-                port:
-                  number: {{ $.Values.backendApi.service.port }}
+          # /metrics is intentionally NOT exposed on external Ingress;
+          # Prometheus scrapes internal backend-api ClusterIP service :8016/metrics directly.
           - path: /
             pathType: Prefix
             backend:

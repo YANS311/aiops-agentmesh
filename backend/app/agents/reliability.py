@@ -13,7 +13,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db.models import AgentTask, Incident, OutboxEvent
+from app.db.models import AgentTask, Incident, OutboxEvent, RemediationApproval
 from app.db.repositories import append_trace_event
 from app.observability.metrics import DLQ_EVENTS_TOTAL
 from app.observability.telemetry import (
@@ -285,6 +285,44 @@ class LeaseWatchdog:
                         "max_attempts": task.max_attempts,
                     }
                     expired_owner = task.lease_owner
+
+                    # SEC-02: Never automatically requeue an irreversible EXECUTOR task whose
+                    # execution intent was already persisted before the worker crashed.
+                    if task.agent_role == "EXECUTOR":
+                        approval_row = (
+                            await session.execute(
+                                select(RemediationApproval)
+                                .where(RemediationApproval.incident_id == incident.id)
+                                .with_for_update(skip_locked=True)
+                            )
+                        ).scalar_one_or_none()
+                        if approval_row is not None and approval_row.status == "EXECUTING_INTENT":
+                            reason_text = (
+                                f"Irreversible write intent persisted before worker {expired_owner} crashed; "
+                                "refusing auto-retry; human verification required."
+                            )
+                            task.status = "FAILED"
+                            task.max_attempts = task.attempt_count
+                            task.error_message = reason_text
+                            task.dead_letter_reason = reason_text
+                            task.dead_lettered_at = now
+                            task.completed_at = now
+                            task.lease_owner = None
+                            task.lease_expires_at = None
+                            incident.status = "NEEDS_HUMAN_REVIEW"
+                            incident.version += 1
+                            dead_lettered += 1
+                            DLQ_EVENTS_TOTAL.labels(source="task").inc()
+                            await append_trace_event(
+                                session,
+                                incident_id=incident.id,
+                                agent_role="WATCHDOG",
+                                event_type="EXECUTION_OUTCOME_UNKNOWN_HUMAN_REQUIRED",
+                                risk_tier="HIGH_RISK_WRITE",
+                                summary=reason_text,
+                                payload={**audit, "approval_id": str(approval_row.id)},
+                            )
+                            continue
 
                     if task.attempt_count >= task.max_attempts:
                         reason_text = (

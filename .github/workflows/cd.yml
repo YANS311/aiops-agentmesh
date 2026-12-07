@@ -52,7 +52,29 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
 
-      - name: Build and push ${{ matrix.component }} image
+      - name: Build local candidate ${{ matrix.component }} image for pre-release scan
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          load: true
+          push: false
+          tags: aiops-candidate-${{ matrix.component }}:${{ github.sha }}
+          build-args: ${{ matrix.build_args }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+
+      - name: Gate release with Trivy vulnerability scan on candidate ${{ matrix.component }} image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: "aiops-candidate-${{ matrix.component }}:${{ github.sha }}"
+          format: "json"
+          output: "trivy-cd-${{ matrix.component }}.json"
+          severity: "CRITICAL,HIGH"
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Push verified ${{ matrix.component }} image to GHCR
+        id: push
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
@@ -63,6 +85,32 @@ jobs:
           build-args: ${{ matrix.build_args }}
           cache-from: type=gha,scope=${{ matrix.component }}
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
+      - name: Record immutable image digest and scan attestation
+        if: always()
+        run: |
+          cat <<EOF > "image-attestation-${{ matrix.component }}.json"
+          {
+            "component": "${{ matrix.component }}",
+            "git_sha": "${{ github.sha }}",
+            "run_id": "${{ github.run_id }}",
+            "image_digest": "${{ steps.push.outputs.digest }}",
+            "scanner": "aquasecurity/trivy-action@v0.36.0",
+            "scan_report": "trivy-cd-${{ matrix.component }}.json",
+            "timestamp_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Upload CD scan report and digest attestation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cd-security-attestation-${{ matrix.component }}
+          path: |
+            trivy-cd-${{ matrix.component }}.json
+            image-attestation-${{ matrix.component }}.json
+          if-no-files-found: warn
+          retention-days: 90
 
   publish-release:
     name: Publish GitHub Release

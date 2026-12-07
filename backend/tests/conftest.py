@@ -36,6 +36,7 @@ async def pg_engine_and_factory() -> AsyncIterator[
                 "remediation_approvals, agent_tasks, incidents RESTART IDENTITY CASCADE"
             )
         )
+        await conn.execute(text("DROP TABLE IF EXISTS safety_write_controls"))
 
     try:
         yield engine, session_factory

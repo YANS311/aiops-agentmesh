@@ -30,11 +30,21 @@ spec:
           image: {{ include "aiops-agentmesh.backendImage" . }}
           imagePullPolicy: {{ .Values.image.backend.pullPolicy }}
           command: ["alembic", "upgrade", "head"]
+          # Inline non-sensitive config so pre-install Job never blocks on uncreated release ConfigMap
+          env:
+            {{- range $key, $val := .Values.config }}
+            - name: {{ $key }}
+              value: {{ $val | quote }}
+            {{- end }}
+            {{- if not .Values.secrets.existingSecret }}
+            - name: DATABASE_URL
+              value: {{ .Values.secrets.databaseUrl | quote }}
+            {{- end }}
+          {{- if .Values.secrets.existingSecret }}
           envFrom:
-            - configMapRef:
-                name: {{ include "aiops-agentmesh.configMapName" . }}
             - secretRef:
-                name: {{ include "aiops-agentmesh.secretName" . }}
+                name: {{ .Values.secrets.existingSecret }}
+          {{- end }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:

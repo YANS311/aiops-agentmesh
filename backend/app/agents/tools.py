@@ -657,53 +657,82 @@ async def _live_pg_terminate_whitelisted_backends(
         ctx.get("live_remediation_allowed_app_name") or DEFAULT_LIVE_REMEDIATION_APP_NAME
     ).strip()
 
-    # 1. Gather candidate PIDs (explicit target_pids > blackboard evidence > live auto-discovery)
-    explicit_pids = ctx.get("target_pids") or (ctx.get("alert_payload") or {}).get("target_pids")
-    candidate_pids: list[int] = []
-    if explicit_pids is not None:
-        if not isinstance(explicit_pids, list):
+    # 0. SEC-01 Strict Approved Target Binding (db_name, pid, backend_start, target_count)
+    approved_targets = ctx.get("approved_targets")
+    approved_target_count = ctx.get("approved_target_count")
+    expected_backend_starts: dict[int, str] = {}
+    if isinstance(approved_targets, list) and approved_targets:
+        if approved_target_count is not None and len(approved_targets) != int(approved_target_count):
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_COUNT_MISMATCH").inc()
             raise PolicyViolationError(
-                f"Fail-Closed: `{tool_name}` requires `target_pids` to be a list of positive integers."
+                f"Fail-Closed: approved target_count={approved_target_count} does not match "
+                f"provided approved_targets length={len(approved_targets)}; re-approval required."
             )
-        if explicit_pids:
-            for raw_pid in explicit_pids:
-                if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
-                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_INVALID_PARAM").inc()
-                    raise PolicyViolationError(
-                        f"Fail-Closed: `{tool_name}` rejected invalid target PID {raw_pid!r} (must be positive int)."
-                    )
-                candidate_pids.append(raw_pid)
-    if not candidate_pids:
-        bb = ctx.get("blackboard") if isinstance(ctx.get("blackboard"), dict) else {}
-        db_ev = (bb.get("evidence") or {}).get("db_diagnostics") if isinstance(bb.get("evidence"), dict) else {}
-        if isinstance(db_ev, dict):
-            raw_pids = db_ev.get("blocking_pids") or db_ev.get("suspect_pids") or []
-            candidate_pids = [int(p) for p in raw_pids if isinstance(p, int)]
-
-        if not candidate_pids:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT DISTINCT a.pid
-                        FROM pg_stat_activity a
-                        LEFT JOIN pg_roles r ON r.rolname = a.usename
-                        WHERE a.application_name = :app_name
-                          AND a.pid <> pg_backend_pid()
-                          AND COALESCE(r.rolsuper, true) = false
-                          AND (
-                              a.state = 'idle in transaction'
-                              OR EXISTS (
-                                  SELECT 1 FROM pg_stat_activity w
-                                  WHERE a.pid = ANY(pg_blocking_pids(w.pid))
-                              )
-                          )
-                        """
-                    ),
-                    {"app_name": allowed_app},
+        current_db = str((await session.execute(text("SELECT current_database()"))).scalar_one())
+        candidate_pids: list[int] = []
+        for item in approved_targets:
+            if not isinstance(item, dict):
+                raise PolicyViolationError("Fail-Closed: malformed approved_targets entry.")
+            t_db = str(item.get("database_name") or "").strip()
+            if t_db and t_db != current_db:
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_DATABASE_MISMATCH").inc()
+                raise PolicyViolationError(
+                    f"Fail-Closed: approved database {t_db!r} does not match live database {current_db!r}; re-approval required."
                 )
-            ).scalars().all()
-            candidate_pids = [int(p) for p in rows]
+            raw_pid = item.get("pid")
+            if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+                raise PolicyViolationError(f"Fail-Closed: invalid approved target PID {raw_pid!r}.")
+            candidate_pids.append(raw_pid)
+            if item.get("backend_start"):
+                expected_backend_starts[raw_pid] = str(item["backend_start"])
+    else:
+        # 1. Gather candidate PIDs (explicit target_pids > blackboard evidence > live auto-discovery)
+        explicit_pids = ctx.get("target_pids") or (ctx.get("alert_payload") or {}).get("target_pids")
+        candidate_pids = []
+        if explicit_pids is not None:
+            if not isinstance(explicit_pids, list):
+                raise PolicyViolationError(
+                    f"Fail-Closed: `{tool_name}` requires `target_pids` to be a list of positive integers."
+                )
+            if explicit_pids:
+                for raw_pid in explicit_pids:
+                    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+                        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_INVALID_PARAM").inc()
+                        raise PolicyViolationError(
+                            f"Fail-Closed: `{tool_name}` rejected invalid target PID {raw_pid!r} (must be positive int)."
+                        )
+                    candidate_pids.append(raw_pid)
+        if not candidate_pids:
+            bb = ctx.get("blackboard") if isinstance(ctx.get("blackboard"), dict) else {}
+            db_ev = (bb.get("evidence") or {}).get("db_diagnostics") if isinstance(bb.get("evidence"), dict) else {}
+            if isinstance(db_ev, dict):
+                raw_pids = db_ev.get("blocking_pids") or db_ev.get("suspect_pids") or []
+                candidate_pids = [int(p) for p in raw_pids if isinstance(p, int)]
+
+            if not candidate_pids:
+                rows = (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT DISTINCT a.pid
+                            FROM pg_stat_activity a
+                            LEFT JOIN pg_roles r ON r.rolname = a.usename
+                            WHERE a.application_name = :app_name
+                              AND a.pid <> pg_backend_pid()
+                              AND COALESCE(r.rolsuper, true) = false
+                              AND (
+                                  a.state = 'idle in transaction'
+                                  OR EXISTS (
+                                      SELECT 1 FROM pg_stat_activity w
+                                      WHERE a.pid = ANY(pg_blocking_pids(w.pid))
+                                  )
+                              )
+                            """
+                        ),
+                        {"app_name": allowed_app},
+                    )
+                ).scalars().all()
+                candidate_pids = [int(p) for p in rows]
 
     if not candidate_pids:
         return {
@@ -727,6 +756,7 @@ async def _live_pg_terminate_whitelisted_backends(
                         a.pid,
                         COALESCE(a.application_name, '') AS application_name,
                         COALESCE(a.usename, '') AS usename,
+                        a.backend_start AS backend_start,
                         COALESCE(r.rolsuper, true) AS is_superuser,
                         COALESCE(a.state, '') AS state,
                         (a.pid = pg_backend_pid()) AS is_self,
@@ -746,6 +776,12 @@ async def _live_pg_terminate_whitelisted_backends(
         rejection_reason: str | None = None
         if info is None:
             rejection_reason = f"PID {pid} not found in pg_stat_activity."
+        elif pid in expected_backend_starts and (
+            info.backend_start is None or info.backend_start.isoformat() != expected_backend_starts[pid]
+        ):
+            rejection_reason = (
+                f"PID {pid} backend_start changed (possible PID reuse); re-approval required."
+            )
         elif bool(info.is_self):
             rejection_reason = f"PID {pid} is the current control-plane session (pg_backend_pid())."
         elif str(info.application_name) != allowed_app:

@@ -19,6 +19,8 @@ from sqlalchemy import or_, select, text
 
 from app.a2a.client import A2AClientError
 from app.a2a.models import AgentCard, AgentCapabilities, AgentSkillCard
+from app.agents.reconciliation import reconcile_post_restore_state
+from app.agents.write_gate import get_write_stop_state, set_write_stop_state
 from app.api.pagination import PaginatedResponse, paginate_query
 from app.agents.orchestrator import (
     TERMINAL_INCIDENT_STATUSES,
@@ -87,16 +89,93 @@ def _get_orchestrator(request: Request) -> AIOpsOrchestrator:
     return request.app.state.orchestrator
 
 
+@router.get("/health/live")
+async def health_live() -> dict[str, str]:
+    """Process liveness probe (zero external dependencies; Redis/DB outage never restarts API)."""
+    return {"status": "alive"}
+
+
+@router.get("/health/ready")
+async def health_ready(request: Request) -> dict[str, Any]:
+    """Business readiness probe: PostgreSQL 16 is required; Redis degradation is non-fatal."""
+    session_factory = request.app.state.session_factory
+    redis_bus = request.app.state.redis_bus
+    try:
+        async with session_factory() as session:
+            await session.execute(text("SELECT 1"))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"PostgreSQL unavailable: {type(exc).__name__}") from exc
+
+    try:
+        redis_ok = bool(await redis_bus.ping())
+    except Exception:
+        redis_ok = False
+
+    return {
+        "status": "ok" if redis_ok else "degraded",
+        "postgres": "ok",
+        "redis": "ok" if redis_ok else "degraded",
+        "degraded_features": [] if redis_ok else ["sse_stream", "blackboard_cache"],
+    }
+
+
 @router.get("/health", response_model=HealthResponse)
 async def health_check(request: Request) -> HealthResponse:
     session_factory = request.app.state.session_factory
     redis_bus = request.app.state.redis_bus
     async with session_factory() as session:
         await session.execute(text("SELECT 1"))
-    redis_ok = await redis_bus.ping()
-    if not redis_ok:
-        raise HTTPException(status_code=503, detail="Redis ping failed")
-    return HealthResponse(status="ok", postgres="ok", redis="ok")
+    try:
+        redis_ok = bool(await redis_bus.ping())
+    except Exception:
+        redis_ok = False
+    return HealthResponse(
+        status="ok" if redis_ok else "degraded",
+        postgres="ok",
+        redis="ok" if redis_ok else "degraded",
+    )
+
+
+@router.get("/safety/write-stop")
+async def get_emergency_write_stop(
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> dict[str, Any]:
+    return await get_write_stop_state(request.app.state.session_factory)
+
+
+@router.post("/safety/write-stop")
+async def toggle_emergency_write_stop(
+    body: dict[str, Any],
+    request: Request,
+    actor: Actor = Depends(require_sre_approver),
+) -> dict[str, Any]:
+    enabled = bool(body.get("enabled", True))
+    reason = str(body.get("reason") or "")
+    return await set_write_stop_state(
+        request.app.state.session_factory,
+        enabled=enabled,
+        actor_id=actor.actor_id,
+        reason=reason,
+    )
+
+
+@router.post("/reliability/reconcile")
+async def trigger_post_restore_reconciliation(
+    request: Request,
+    actor: Actor = Depends(require_sre_approver),
+) -> dict[str, Any]:
+    """Post-restore authoritative PG16 task & outbox reconciliation (SRE_APPROVER only)."""
+    report = await reconcile_post_restore_state(
+        request.app.state.session_factory,
+        request.app.state.redis_bus,
+        actor_id=actor.actor_id,
+    )
+    orch = _get_orchestrator(request)
+    orch.outbox_relay.notify()
+    if report["readonly_tasks_requeued"] > 0:
+        orch.notify_worker()
+    return report
 
 
 @router.get("/auth/me", response_model=ActorOut)
