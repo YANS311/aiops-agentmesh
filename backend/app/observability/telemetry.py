@@ -54,7 +54,7 @@ def init_telemetry(
         endpoint = otlp_endpoint.rstrip("/")
         if not endpoint.endswith("/v1/traces"):
             endpoint = f"{endpoint}/v1/traces"
-        span_exporter = OTLPSpanExporter(endpoint=endpoint)
+        span_exporter = OTLPSpanExporter(endpoint=endpoint, timeout=2)
 
     provider.add_span_processor(BatchSpanProcessor(span_exporter))
     trace.set_tracer_provider(provider)
@@ -176,3 +176,45 @@ def extract_trace_context(carrier: dict[str, Any] | None) -> Context:
     if not string_carrier:
         return otel_context.Context()
     return propagate.extract(string_carrier)
+
+
+_SENSITIVE_ATTR_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "credential",
+    "private_key",
+)
+
+
+def sanitize_span_attributes(attrs: dict[str, Any] | None) -> dict[str, Any]:
+    """Ensure credentials and unredacted secrets are never attached to OpenTelemetry spans."""
+    if not attrs:
+        return {}
+    from app.observability.logging import redact_sensitive_text
+
+    sanitized: dict[str, Any] = {}
+    for key, val in attrs.items():
+        lowered = str(key).lower()
+        if any(marker in lowered for marker in _SENSITIVE_ATTR_SUBSTRINGS):
+            sanitized[key] = "[REDACTED]"
+        elif isinstance(val, str):
+            sanitized[key] = redact_sensitive_text(val)
+        else:
+            sanitized[key] = val
+    return sanitized
+
+
+def build_span_links_from_carrier(carrier: dict[str, Any] | None) -> list[trace.Link]:
+    """Build W3C OTel Span Links from a stored traceparent carrier for async correlation."""
+    ctx = extract_trace_context(carrier)
+    span = trace.get_current_span(ctx)
+    span_ctx = span.get_span_context() if span is not None else None
+    if span_ctx is not None and span_ctx.is_valid:
+        return [trace.Link(span_ctx)]
+    return []

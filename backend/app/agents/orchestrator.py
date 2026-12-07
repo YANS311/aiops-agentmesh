@@ -50,9 +50,11 @@ from app.observability.metrics import (
     TASK_DURATION_SECONDS,
 )
 from app.observability.telemetry import (
+    build_span_links_from_carrier,
     extract_trace_context,
     get_tracer,
     inject_trace_context,
+    sanitize_span_attributes,
 )
 from app.redis_bus.events import RedisEventBus
 from app.skills.loader import SkillRegistry
@@ -811,13 +813,36 @@ class AIOpsOrchestrator:
             "tempo_client": self.tool_registry.tempo_client,
             "trace_id": incident_trace_id,
         }
-        spec, tool_output = await self.policy_guard.execute_authorized_async(
-            agent_role=task.agent_role,
-            tool_name=plan.tool_name,
-            incident=incident,
-            context=diag_context,
-            approval=None,
-        )
+        with get_tracer("aiops.tools").start_as_current_span(
+            "agent.tool.invoke",
+            attributes=sanitize_span_attributes(
+                {
+                    "aiops.stage": True,
+                    "aiops.stage_name": f"Agent 工具调用 ({plan.tool_name})",
+                    "incident.id": str(incident.id),
+                    "task.id": str(task.id),
+                    "agent.role": task.agent_role,
+                    "tool.name": plan.tool_name,
+                }
+            ),
+        ) as tool_span:
+            spec, tool_output = await self.policy_guard.execute_authorized_async(
+                agent_role=task.agent_role,
+                tool_name=plan.tool_name,
+                incident=incident,
+                context=diag_context,
+                approval=None,
+            )
+            tool_span.set_attribute("tool.permission", spec.permission.value)
+            if isinstance(tool_output, dict):
+                if tool_output.get("evidence_source"):
+                    tool_span.set_attribute("evidence.source", str(tool_output["evidence_source"]))
+                if "probe_available" in tool_output:
+                    tool_span.set_attribute("tool.probe_available", bool(tool_output["probe_available"]))
+                if tool_output.get("a2a_status"):
+                    tool_span.set_attribute("a2a.status", str(tool_output["a2a_status"]))
+                if tool_output.get("execution_status"):
+                    tool_span.set_attribute("tool.execution_status", str(tool_output["execution_status"]))
 
         pending_events.append(
             await append_trace_event(
@@ -1399,15 +1424,24 @@ class AIOpsOrchestrator:
                         else None
                     )
 
+                    approval_links = build_span_links_from_carrier(
+                        blackboard_copy.get("_trace_context")
+                        if isinstance(blackboard_copy.get("_trace_context"), dict)
+                        else None
+                    )
                     with get_tracer("aiops.api").start_as_current_span(
                         "incident.remediation.approve",
                         context=trace_parent_ctx,
-                        attributes={
-                            "aiops.stage": True,
-                            "aiops.stage_name": "人工 SRE 审批放行",
-                            "incident.id": str(incident.id),
-                            "actor.id": approved_by,
-                        },
+                        links=approval_links,
+                        attributes=sanitize_span_attributes(
+                            {
+                                "aiops.stage": True,
+                                "aiops.stage_name": "人工 SRE 审批放行",
+                                "incident.id": str(incident.id),
+                                "approval.id": str(approval.id),
+                                "actor.id": approved_by,
+                            }
+                        ),
                     ):
                         if approval.expires_at is not None and now > approval.expires_at:
                             approval.status = "EXPIRED"

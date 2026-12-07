@@ -4,9 +4,33 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 import logging
+import re
 from typing import Any
 
 from opentelemetry import trace
+
+_REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}"), r"\1***"),
+    (re.compile(r"(?i)(Basic\s+)[A-Za-z0-9+/=]{6,}"), r"\1***"),
+    (re.compile(r"(://[^:/@\s]+:)([^@\s]+)(@)"), r"\1***\3"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "sk-***"),
+    (
+        re.compile(
+            r"(?i)\b(password|passwd|secret|api_key|apikey|access_token|auth_token|authorization)\s*([=:])\s*([^\s,;\"'\}]+)"
+        ),
+        r"\1\2***",
+    ),
+)
+
+
+def redact_sensitive_text(raw: str) -> str:
+    """Scrub credentials, Bearer/Basic headers, URL passwords, and API keys from logs/traces."""
+    if not raw:
+        return raw
+    cleaned = raw
+    for pattern, repl in _REDACTION_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
 
 _incident_id_ctx: ContextVar[str | None] = ContextVar("incident_id", default=None)
 _task_id_ctx: ContextVar[str | None] = ContextVar("task_id", default=None)
@@ -46,7 +70,7 @@ class JsonLogFormatter(logging.Formatter):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_sensitive_text(record.getMessage()),
         }
         inc_id = _incident_id_ctx.get()
         task_id = _task_id_ctx.get()
@@ -68,7 +92,7 @@ class JsonLogFormatter(logging.Formatter):
             payload["span_id"] = f"{span_ctx.span_id:016x}"
 
         if record.exc_info:
-            payload["exception"] = self.formatException(record.exc_info)
+            payload["exception"] = redact_sensitive_text(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
