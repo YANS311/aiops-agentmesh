@@ -48,9 +48,9 @@ def _make_settings() -> Settings:
         auto_init_db=False,
         embedded_workers=False,
         enable_fault_injection=True,
-        rbac_viewer_token="qa-viewer-token-82",
-        rbac_approver_token="qa-approver-token-82",
-        alertmanager_webhook_secret="qa-webhook-secret-82",
+        rbac_viewer_token="mock-test-viewer-token",
+        rbac_approver_token="mock-test-approver-token",
+        alertmanager_webhook_secret="mock-test-webhook-secret",
     )
 
 
