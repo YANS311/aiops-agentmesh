@@ -39,7 +39,54 @@ def resolve_actor_from_token(request: Request) -> Actor | None:
     return None
 
 
-def require_authenticated(request: Request) -> Actor:
+async def require_authenticated(request: Request) -> Actor:
+    auth_provider = getattr(request.app.state, "auth_provider", None)
+    if auth_provider is not None:
+        from app.auth.oidc import TokenValidationError
+
+        auth_header = request.headers.get("authorization", "").strip()
+        if not auth_header or not auth_header.lower().startswith("bearer "):
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="AUTH_REQUIRED").inc()
+            logger.warning("Unauthenticated request blocked on %s", request.url.path)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "code": "AUTH_REQUIRED",
+                    "message": "Valid Bearer token is required for this endpoint.",
+                },
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        token = auth_header[7:].strip()
+        if not token:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="AUTH_REQUIRED").inc()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": "AUTH_REQUIRED", "message": "Empty Bearer token."},
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        try:
+            actor = await auth_provider.authenticate(token)
+        except TokenValidationError as exc:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason=exc.code).inc()
+            logger.warning("OIDC auth rejected on %s: code=%s", request.url.path, exc.code)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={"code": exc.code, "message": exc.message},
+                headers={"WWW-Authenticate": "Bearer"},
+            ) from exc
+        if actor is None:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="AUTH_REQUIRED").inc()
+            logger.warning("Unauthenticated request blocked on %s", request.url.path)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "code": "AUTH_REQUIRED",
+                    "message": "Valid Bearer token is required for this endpoint.",
+                },
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return actor
+
     actor = resolve_actor_from_token(request)
     if actor is None:
         FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="AUTH_REQUIRED").inc()

@@ -34,6 +34,14 @@ class Settings(BaseSettings):
     outbox_poll_interval_seconds: float = 0.2
     outbox_max_retries: int = 5
     shutdown_timeout_seconds: float = 10.0
+    auth_mode: str = "static"
+    oidc_issuer: str = ""
+    oidc_audience: str = "aiops-agentmesh"
+    oidc_jwks_uri: str = ""
+    oidc_client_id: str = "aiops-agentmesh-ui"
+    oidc_role_claim_paths: str = "roles,groups,realm_access.roles"
+    oidc_approver_roles: str = "sre_approver,SRE_APPROVER,aiops-approver"
+    oidc_viewer_roles: str = "viewer,VIEWER,aiops-viewer"
     rbac_viewer_token: str = Field(
         default="viewer-demo-token",
         validation_alias=AliasChoices("RBAC_VIEWER_TOKEN", "VIEWER_API_TOKEN"),
@@ -89,15 +97,25 @@ class Settings(BaseSettings):
 
     def validate_production_secrets(self) -> None:
         """Fail-Fast at startup if APP_ENV=production uses missing or weak/placeholder secrets."""
+        mode = self.auth_mode.strip().lower()
+        if mode not in {"static", "oidc"}:
+            raise ValueError(f"Unsupported AUTH_MODE={self.auth_mode!r}; expected 'static' or 'oidc'.")
+        if mode == "oidc":
+            if not (self.oidc_issuer or "").strip() or not (self.oidc_audience or "").strip():
+                raise ValueError(
+                    "Fail-Fast: AUTH_MODE=oidc requires non-empty OIDC_ISSUER and OIDC_AUDIENCE (never falls back to static tokens)."
+                )
+
         if self.app_env.strip().lower() != "production":
             return
 
         checks = {
-            "RBAC_VIEWER_TOKEN / VIEWER_API_TOKEN": self.rbac_viewer_token,
-            "RBAC_APPROVER_TOKEN / SRE_APPROVER_API_TOKEN": self.rbac_approver_token,
             "ALERTMANAGER_WEBHOOK_SECRET": self.alertmanager_webhook_secret,
             "DATABASE_URL": self.database_url,
         }
+        if mode == "static":
+            checks["RBAC_VIEWER_TOKEN / VIEWER_API_TOKEN"] = self.rbac_viewer_token
+            checks["RBAC_APPROVER_TOKEN / SRE_APPROVER_API_TOKEN"] = self.rbac_approver_token
         for name, value in checks.items():
             raw = (value or "").strip()
             lowered = raw.lower()
@@ -105,7 +123,7 @@ class Settings(BaseSettings):
                 raise ValueError(
                     f"Production Fail-Fast: {name} is missing, too short (<12), or contains a weak/demo placeholder."
                 )
-        if self.rbac_viewer_token == self.rbac_approver_token:
+        if mode == "static" and self.rbac_viewer_token == self.rbac_approver_token:
             raise ValueError(
                 "Production Fail-Fast: VIEWER and SRE_APPROVER tokens must be distinct."
             )

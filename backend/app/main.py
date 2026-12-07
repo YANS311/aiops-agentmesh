@@ -17,6 +17,7 @@ from app.agents.tools import ToolRegistry
 from app.agents.trajectory_consumer import TrajectoryStreamConsumer
 from app.api.eval_routes import eval_router
 from app.api.routes import router as api_router
+from app.auth.oidc import AuthProvider, OIDCAuthProvider, OIDCConfig, StaticTokenAuthProvider
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker, init_db
 from app.observability.clients import LokiClient, TempoClient
@@ -43,6 +44,7 @@ def create_app(
     enable_fault_injection: bool | None = None,
     a2a_client: A2AClient | None = None,
     a2a_peer_urls: list[str] | None = None,
+    auth_provider: AuthProvider | None = None,
 ) -> FastAPI:
     resolved_settings = settings or get_settings()
     resolved_settings.validate_production_secrets()
@@ -68,6 +70,31 @@ def create_app(
         timeout_seconds=resolved_settings.a2a_timeout_seconds,
         auth_token=resolved_settings.a2a_auth_token,
     )
+    if auth_provider is not None:
+        resolved_auth_provider: AuthProvider = auth_provider
+    elif resolved_settings.auth_mode.strip().lower() == "oidc":
+        resolved_auth_provider = OIDCAuthProvider(
+            OIDCConfig(
+                issuer=resolved_settings.oidc_issuer,
+                audience=resolved_settings.oidc_audience,
+                jwks_uri=resolved_settings.oidc_jwks_uri,
+                client_id=resolved_settings.oidc_client_id,
+                role_claim_paths=tuple(
+                    p.strip() for p in resolved_settings.oidc_role_claim_paths.split(",") if p.strip()
+                ),
+                approver_roles=frozenset(
+                    r.strip() for r in resolved_settings.oidc_approver_roles.split(",") if r.strip()
+                ),
+                viewer_roles=frozenset(
+                    r.strip() for r in resolved_settings.oidc_viewer_roles.split(",") if r.strip()
+                ),
+            )
+        )
+    else:
+        resolved_auth_provider = StaticTokenAuthProvider(
+            viewer_token=resolved_settings.rbac_viewer_token,
+            approver_token=resolved_settings.rbac_approver_token,
+        )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -141,6 +168,7 @@ def create_app(
         )
 
         app.state.settings = resolved_settings
+        app.state.auth_provider = resolved_auth_provider
         app.state.enable_fault_injection = resolved_fault_injection
         app.state.engine = engine
         app.state.session_factory = session_factory

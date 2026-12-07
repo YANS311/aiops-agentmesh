@@ -18,6 +18,7 @@ dependencies = [
     "pydantic-settings>=2.6.0",
     "pyyaml>=6.0.2",
     "httpx>=0.28.0",
+    "PyJWT[crypto]>=2.10.0",
     "prometheus-client>=0.21.0",
     "opentelemetry-api>=1.29.0",
     "opentelemetry-sdk>=1.29.0",
