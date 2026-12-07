@@ -100,8 +100,10 @@ async def test_tc_live_01_live_probes_never_fabricate_mock_fallback() -> None:
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_tc_live_02_post_check_rejects_false_positive_verified(
+    pg_engine_and_factory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _, session_factory = pg_engine_and_factory
     incident = Incident(
         title="PG lock contention",
         severity="P0",
@@ -112,17 +114,18 @@ async def test_tc_live_02_post_check_rejects_false_positive_verified(
         blackboard={},
     )
 
-    # Case A: NO_MATCHING_TARGET must NEVER be VERIFIED
-    pc_no_target = await run_remediation_post_check(
-        incident,
-        {
-            "executed_tool": "cancel_blocking_backend_pid",
-            "simulated": False,
-            "status": "NO_MATCHING_TARGET",
-            "terminated_pids": [],
-        },
-        {},
-    )
+    # Case A: NO_MATCHING_TARGET with a LIVE healthy DB session must STILL NEVER be VERIFIED
+    async with session_factory() as live_sess:
+        pc_no_target = await run_remediation_post_check(
+            incident,
+            {
+                "executed_tool": "cancel_blocking_backend_pid",
+                "simulated": False,
+                "status": "NO_MATCHING_TARGET",
+                "terminated_pids": [],
+            },
+            {"db_session": live_sess},
+        )
     assert pc_no_target["outcome"] == "UNKNOWN"
     assert pc_no_target["verification_result"] == "UNKNOWN"
 
