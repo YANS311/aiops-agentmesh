@@ -608,24 +608,34 @@ class AIOpsOrchestrator:
                             metric_status = task.status
                             blackboard_snapshot = dict(incident.blackboard or {})
                             logger.info("Completed agent task role=%s status=%s", agent_role, task.status)
-                        except (PolicyViolationError, ApprovalRequiredError, MalformedLLMOutputError) as exc:
+                        except (
+                            PolicyViolationError,
+                            ApprovalRequiredError,
+                            PlanHashMismatchError,
+                            MalformedLLMOutputError,
+                        ) as exc:
                             now = datetime.now(timezone.utc)
                             task.status = "FAILED"
+                            task.max_attempts = task.attempt_count
                             task.error_message = str(exc)
                             task.completed_at = now
                             incident.status = "FAILED"
                             incident.version += 1
                             metric_status = "FAILED"
 
-                            ev_type = (
-                                "POLICY_VIOLATION_BLOCKED"
-                                if isinstance(exc, (PolicyViolationError, ApprovalRequiredError))
-                                else "INCIDENT_FAILED"
-                            )
+                            if isinstance(exc, PlanHashMismatchError):
+                                ev_type = "PLAN_HASH_MISMATCH"
+                            elif isinstance(exc, (PolicyViolationError, ApprovalRequiredError)):
+                                ev_type = "POLICY_VIOLATION_BLOCKED"
+                            else:
+                                ev_type = "INCIDENT_FAILED"
                             FAIL_CLOSED_BLOCKS_TOTAL.labels(reason=ev_type).inc()
                             risk_tier = (
                                 "HIGH_RISK_WRITE"
-                                if isinstance(exc, (PolicyViolationError, ApprovalRequiredError))
+                                if isinstance(
+                                    exc,
+                                    (PolicyViolationError, ApprovalRequiredError, PlanHashMismatchError),
+                                )
                                 else "NONE"
                             )
                             pending_events.append(
@@ -1122,9 +1132,54 @@ class AIOpsOrchestrator:
         approval: RemediationApproval | None,
         pending_events: list[TraceEvent],
     ) -> None:
-        tool_name = (task.input_payload or {}).get("tool_name") or (
-            (approval.action_plan or {}).get("tool_name") if approval else ""
-        )
+        plan_tool = str((approval.action_plan or {}).get("tool_name") or "") if approval else ""
+        task_tool = str((task.input_payload or {}).get("tool_name") or "")
+        tool_name = task_tool or plan_tool
+
+        if approval is not None:
+            now_check = datetime.now(timezone.utc)
+            if approval.expires_at is not None and now_check > approval.expires_at:
+                approval.status = "EXPIRED"
+                incident.status = "EXPIRED"
+                bb_exp = dict(incident.blackboard or {})
+                bb_exp["stage"] = "EXPIRED"
+                incident.blackboard = bb_exp
+                flag_modified(incident, "blackboard")
+                incident.version += 1
+                task.status = "FAILED"
+                task.max_attempts = task.attempt_count
+                task.error_message = f"Approval {approval.id} expired before worker execution."
+                task.completed_at = now_check
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="APPROVAL_EXPIRED").inc()
+                pending_events.append(
+                    await append_trace_event(
+                        session,
+                        incident_id=incident.id,
+                        agent_role="POLICY_GATE",
+                        event_type="APPROVAL_EXPIRED",
+                        risk_tier="HIGH_RISK_WRITE",
+                        summary="Fail-Closed: approval TTL expired before worker executed remediation.",
+                        payload={
+                            "approval_id": str(approval.id),
+                            "expires_at": approval.expires_at.isoformat(),
+                            "task_id": str(task.id),
+                        },
+                    )
+                )
+                return
+
+            if task_tool and plan_tool and task_tool != plan_tool:
+                raise PlanHashMismatchError(
+                    f"Task tool_name={task_tool!r} does not match approved action_plan tool_name={plan_tool!r}."
+                )
+
+            recomputed_hash = compute_execution_plan_hash(plan_tool, approval.action_plan or {})
+            if approval.execution_plan_hash and not hmac.compare_digest(
+                recomputed_hash, approval.execution_plan_hash
+            ):
+                raise PlanHashMismatchError(
+                    "Fail-Closed: approval execution_plan_hash mismatch detected before worker execution."
+                )
         exec_ctx = {
             "service_name": incident.service_name,
             "alert_payload": incident.alert_payload,

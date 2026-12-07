@@ -21,3 +21,5 @@ frontend/.vite/
 
 # Local-only notes & weekly reports (never commit)
 .local/
+*周报*.md
+weekly_report*.md

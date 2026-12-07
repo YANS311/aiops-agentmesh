@@ -1,5 +1,5 @@
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import AgentTask, Incident, OutboxEvent
@@ -75,6 +75,11 @@ EVAL_OVERALL_SCORE = Gauge(
     "Latest average overall score (0-100) of completed AgentEval runs",
 )
 
+PG_WAITING_LOCKS_GAUGE = Gauge(
+    "aiops_pg_waiting_locks",
+    "Current number of ungranted waiting locks observed in PostgreSQL pg_locks",
+)
+
 
 async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -> None:
     """Refresh live PG16 gauges before rendering Prometheus /metrics."""
@@ -111,6 +116,15 @@ async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -
             ).scalar_one()
         )
         DEAD_LETTER_TASKS_GAUGE.set(dead_letters)
+
+        waiting_locks = int(
+            (
+                await session.execute(
+                    text("SELECT count(*)::int FROM pg_locks WHERE NOT granted")
+                )
+            ).scalar_one()
+        )
+        PG_WAITING_LOCKS_GAUGE.set(waiting_locks)
 
 
 def render_prometheus_metrics() -> tuple[bytes, str]:

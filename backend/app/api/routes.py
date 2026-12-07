@@ -1,10 +1,14 @@
+from collections import deque
 from datetime import datetime, timezone
 import asyncio
+import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
+import time
 from typing import Any, Literal
 from urllib.parse import urlparse
 from uuid import UUID, uuid4
@@ -100,14 +104,90 @@ async def get_current_actor(actor: Actor = Depends(require_authenticated)) -> Ac
     return ActorOut(actor_id=actor.actor_id, role=actor.role.value)
 
 
-def _validate_peer_base_url(raw_url: str) -> str:
+_BLOCKED_METADATA_HOSTS = {
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "metadata.google.internal",
+    "metadata.goog",
+}
+
+
+def _validate_peer_base_url(raw_url: str, request: Request | None = None) -> str:
     cleaned = raw_url.strip().rstrip("/")
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         raise HTTPException(
             status_code=400,
             detail="Invalid A2A peer URL: must be http:// or https:// with a valid host.",
         )
+    if parsed.username is not None or parsed.password is not None:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="A2A_SSRF_BLOCKED").inc()
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid A2A peer URL: embedded credentials are forbidden.",
+        )
+    if parsed.query or parsed.fragment:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="A2A_SSRF_BLOCKED").inc()
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid A2A peer URL: query strings and fragments are forbidden.",
+        )
+
+    host = parsed.hostname.lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    # Always block cloud metadata endpoints and link-local addresses
+    if host in _BLOCKED_METADATA_HOSTS:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="A2A_SSRF_BLOCKED").inc()
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "A2A_SSRF_BLOCKED", "message": f"Metadata target {host!r} is forbidden."},
+        )
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="A2A_SSRF_BLOCKED").inc()
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "A2A_SSRF_BLOCKED", "message": f"Link-local/reserved IP {host!r} is forbidden."},
+            )
+    except ValueError:
+        pass
+
+    if request is not None:
+        settings = request.app.state.settings
+        allowed_hosts = set(settings.parsed_a2a_allowed_hosts())
+        for env_u in getattr(request.app.state, "a2a_peer_urls", []) or []:
+            ep = urlparse(str(env_u))
+            if ep.hostname:
+                allowed_hosts.add(ep.hostname.lower().rstrip("."))
+        allowed_ports = settings.parsed_a2a_allowed_ports()
+
+        host_allowed = any(
+            host == allowed or (allowed.startswith(".") and host.endswith(allowed))
+            for allowed in allowed_hosts
+        )
+        if not host_allowed:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="A2A_SSRF_BLOCKED").inc()
+            logger.warning("Security audit: A2A SSRF guard blocked unauthorized host=%s", host)
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "A2A_SSRF_BLOCKED",
+                    "message": f"Host {host!r} is not in the authorized A2A_ALLOWED_HOSTS allowlist.",
+                },
+            )
+        if allowed_ports and port not in allowed_ports:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="A2A_SSRF_BLOCKED").inc()
+            logger.warning("Security audit: A2A SSRF guard blocked unauthorized port=%s host=%s", port, host)
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "A2A_SSRF_BLOCKED",
+                    "message": f"Port {port} is not in the authorized A2A_ALLOWED_PORTS allowlist.",
+                },
+            )
     return cleaned
 
 
@@ -125,7 +205,7 @@ async def discover_a2a_peer(
     request: Request,
     actor: Actor = Depends(require_authenticated),
 ) -> A2APeerDiscoverResponse:
-    base_url = _validate_peer_base_url(body.base_url)
+    base_url = _validate_peer_base_url(body.base_url, request)
     a2a_client = request.app.state.a2a_client
     try:
         card = await a2a_client.discover_agent_card(base_url, use_cache=False)
@@ -205,7 +285,7 @@ async def register_a2a_peer(
     request: Request,
     actor: Actor = Depends(require_sre_approver),
 ) -> A2APeerOut:
-    base_url = _validate_peer_base_url(body.base_url)
+    base_url = _validate_peer_base_url(body.base_url, request)
     a2a_client = request.app.state.a2a_client
     try:
         card = await a2a_client.discover_agent_card(base_url, use_cache=False)
@@ -529,15 +609,60 @@ def _verify_alertmanager_auth(
             )
         return
 
+    if auth.lower().startswith("basic "):
+        encoded = auth[6:].strip()
+        try:
+            decoded = base64.b64decode(encoded).decode("utf-8")
+            _, password = decoded.split(":", 1)
+        except Exception:
+            password = ""
+        if not password or not hmac.compare_digest(password, secret):
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_SIGNATURE_INVALID").inc()
+            logger.warning("Security audit: Alertmanager webhook Basic Auth verification failed")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "WEBHOOK_SIGNATURE_INVALID",
+                    "message": "Invalid Alertmanager Authorization Basic credential.",
+                },
+            )
+        return
+
     FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_SIGNATURE_MISSING").inc()
-    logger.warning("Alertmanager webhook rejected: missing signature or bearer credentials")
+    logger.warning("Alertmanager webhook rejected: missing signature, bearer, or basic credentials")
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail={
             "code": "WEBHOOK_SIGNATURE_MISSING",
-            "message": "Missing X-Alertmanager-Signature or Authorization Bearer credential.",
+            "message": "Missing X-Alertmanager-Signature or Authorization (Bearer/Basic) credential.",
         },
     )
+
+
+def _enforce_webhook_rate_limit(request: Request) -> None:
+    limit = int(getattr(request.app.state.settings, "webhook_rate_limit_per_minute", 0) or 0)
+    if limit <= 0:
+        return
+    buckets = getattr(request.app.state, "_webhook_rate_buckets", None)
+    if buckets is None:
+        buckets = {}
+        request.app.state._webhook_rate_buckets = buckets
+    client_key = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    q: deque[float] = buckets.setdefault(client_key, deque())
+    cutoff = now - 60.0
+    while q and q[0] < cutoff:
+        q.popleft()
+    if len(q) >= limit:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="WEBHOOK_RATE_LIMITED").inc()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": "WEBHOOK_RATE_LIMITED",
+                "message": f"Alertmanager webhook rate limit exceeded ({limit}/min).",
+            },
+        )
+    q.append(now)
 
 
 @router.post("/webhooks/alertmanager", response_model=AlertmanagerWebhookResponse)
@@ -550,6 +675,7 @@ async def alertmanager_webhook(request: Request) -> AlertmanagerWebhookResponse:
         request.headers.get("authorization", ""),
         secret,
     )
+    _enforce_webhook_rate_limit(request)
     try:
         body = AlertmanagerWebhookPayload.model_validate_json(raw_body)
     except Exception as exc:

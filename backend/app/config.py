@@ -51,8 +51,12 @@ class Settings(BaseSettings):
     enable_live_remediation: bool = False
     live_remediation_allowed_app_name: str = "target_order_svc"
     a2a_peer_urls: str = ""
+    a2a_allowed_hosts: str = "guidance-a2a-adapter"
+    a2a_allowed_ports: str = "80,443,8020,8021,8080,8081,8443"
     a2a_auth_token: str = ""
     a2a_timeout_seconds: float = 5.0
+    webhook_rate_limit_per_minute: int = 120
+    metrics_auth_token: str = ""
     otel_enabled: bool = False
     otel_exporter_otlp_endpoint: str = "http://otel-collector:4318"
     otel_service_name: str = "aiops-api"
@@ -64,6 +68,24 @@ class Settings(BaseSettings):
 
     def parsed_a2a_peer_urls(self) -> list[str]:
         return [item.strip().rstrip("/") for item in self.a2a_peer_urls.split(",") if item.strip()]
+
+    def parsed_a2a_allowed_hosts(self) -> set[str]:
+        from urllib.parse import urlparse
+
+        hosts = {h.strip().lower() for h in self.a2a_allowed_hosts.split(",") if h.strip()}
+        for raw_url in self.parsed_a2a_peer_urls():
+            parsed = urlparse(raw_url)
+            if parsed.hostname:
+                hosts.add(parsed.hostname.lower())
+        return hosts
+
+    def parsed_a2a_allowed_ports(self) -> set[int]:
+        ports: set[int] = set()
+        for token in self.a2a_allowed_ports.split(","):
+            cleaned = token.strip()
+            if cleaned.isdigit():
+                ports.add(int(cleaned))
+        return ports
 
     def validate_production_secrets(self) -> None:
         """Fail-Fast at startup if APP_ENV=production uses missing or weak/placeholder secrets."""

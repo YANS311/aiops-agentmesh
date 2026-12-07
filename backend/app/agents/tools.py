@@ -12,7 +12,13 @@ from sqlalchemy import text
 
 from app.a2a.client import A2AClient, A2AClientError
 from app.a2a.models import A2ATaskRequest
-from app.agents.semantics import EvidenceSource, ExecutionOutcome
+from app.agents.semantics import (
+    EvidenceSource,
+    ExecutionOutcome,
+    ExecutionStatus,
+    RunningMode,
+    VerificationResult,
+)
 from app.db.models import Incident, RemediationApproval
 from app.observability.clients import LokiClient, TempoClient
 from app.observability.metrics import FAIL_CLOSED_BLOCKS_TOTAL
@@ -118,45 +124,84 @@ def _inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
 async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
     session = ctx.get("db_session")
     if session is None:
-        return {**_inspect_pg_stat_activity(ctx), "mode": "mock_fallback"}
+        return {
+            "mode": "live",
+            "running_mode": RunningMode.LIVE.value,
+            "execution_status": ExecutionStatus.EVIDENCE_UNAVAILABLE.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "probe_available": False,
+            "source": "pg16-live:unconfigured",
+            "total_connections": None,
+            "active_connections": None,
+            "max_connections": None,
+            "idle_in_transaction_count": None,
+            "oldest_idle_tx_seconds": None,
+            "suspect_pids": [],
+            "degraded_reason": "No live PG16 session provided; returning empty telemetry without mock fabrication.",
+        }
 
-    max_conn_raw = (await session.execute(text("SHOW max_connections"))).scalar_one()
-    row = (
-        await session.execute(
-            text(
-                """
-                SELECT
-                    count(*)::int AS total_connections,
-                    count(*) FILTER (WHERE state = 'active')::int AS active_connections,
-                    count(*) FILTER (WHERE state = 'idle in transaction')::int AS idle_in_tx,
-                    COALESCE(
-                        EXTRACT(
-                            EPOCH FROM max(now() - state_change)
-                            FILTER (WHERE state = 'idle in transaction')
-                        ),
-                        0
-                    )::float AS oldest_idle_tx_seconds
-                FROM pg_stat_activity
-                """
+    try:
+        max_conn_raw = (await session.execute(text("SHOW max_connections"))).scalar_one()
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT
+                        count(*)::int AS total_connections,
+                        count(*) FILTER (WHERE state = 'active')::int AS active_connections,
+                        count(*) FILTER (WHERE state = 'idle in transaction')::int AS idle_in_tx,
+                        COALESCE(
+                            EXTRACT(
+                                EPOCH FROM max(now() - state_change)
+                                FILTER (WHERE state = 'idle in transaction')
+                            ),
+                            0
+                        )::float AS oldest_idle_tx_seconds
+                    FROM pg_stat_activity
+                    """
+                )
             )
-        )
-    ).one()
-    pids = (
-        await session.execute(
-            text(
-                """
-                SELECT pid
-                FROM pg_stat_activity
-                WHERE state = 'idle in transaction'
-                ORDER BY state_change ASC
-                LIMIT 5
-                """
+        ).one()
+        pids = (
+            await session.execute(
+                text(
+                    """
+                    SELECT pid
+                    FROM pg_stat_activity
+                    WHERE state = 'idle in transaction'
+                    ORDER BY state_change ASC
+                    LIMIT 5
+                    """
+                )
             )
-        )
-    ).scalars().all()
+        ).scalars().all()
+    except Exception as exc:
+        logger.warning("Live PG16 pg_stat_activity probe failed: %s", exc)
+        return {
+            "mode": "live",
+            "running_mode": RunningMode.LIVE.value,
+            "execution_status": ExecutionStatus.FAILED.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "probe_available": False,
+            "source": "pg16-live:error",
+            "total_connections": None,
+            "active_connections": None,
+            "max_connections": None,
+            "idle_in_transaction_count": None,
+            "oldest_idle_tx_seconds": None,
+            "suspect_pids": [],
+            "degraded_reason": f"PG16 probe error: {type(exc).__name__}",
+        }
+
     return {
         "mode": "live",
+        "running_mode": RunningMode.LIVE.value,
+        "execution_status": ExecutionStatus.EXECUTED.value,
+        "verification_result": VerificationResult.NOT_APPLICABLE.value,
         "evidence_source": EvidenceSource.LIVE.value,
+        "probe_available": True,
         "source": "pg16-live:pg_stat_activity",
         "total_connections": int(row.total_connections),
         "active_connections": int(row.active_connections),
@@ -170,48 +215,89 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
 async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
     session = ctx.get("db_session")
     if session is None:
-        return {**_inspect_pg_locks(ctx), "mode": "mock_fallback"}
+        return {
+            "mode": "live",
+            "running_mode": RunningMode.LIVE.value,
+            "execution_status": ExecutionStatus.EVIDENCE_UNAVAILABLE.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "probe_available": False,
+            "source": "pg16-live:unconfigured",
+            "total_locks": None,
+            "waiting_locks": None,
+            "blocking_pids": [],
+            "wait_event_type": "Unknown",
+            "lock_mode": None,
+            "lock_modes": {},
+            "blocked_relation": "pg_locks",
+            "degraded_reason": "No live PG16 session provided; returning empty telemetry without mock fabrication.",
+        }
 
-    row = (
-        await session.execute(
-            text(
-                """
-                SELECT
-                    count(*)::int AS total_locks,
-                    count(*) FILTER (WHERE NOT granted)::int AS waiting_locks
-                FROM pg_locks
-                """
+    try:
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT
+                        count(*)::int AS total_locks,
+                        count(*) FILTER (WHERE NOT granted)::int AS waiting_locks
+                    FROM pg_locks
+                    """
+                )
             )
-        )
-    ).one()
-    blocking_rows = (
-        await session.execute(
-            text(
-                """
-                SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS blocker_pid
-                FROM pg_stat_activity
-                WHERE wait_event_type = 'Lock'
-                LIMIT 10
-                """
+        ).one()
+        blocking_rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS blocker_pid
+                    FROM pg_stat_activity
+                    WHERE wait_event_type = 'Lock'
+                    LIMIT 10
+                    """
+                )
             )
-        )
-    ).scalars().all()
-    modes = (
-        await session.execute(
-            text(
-                """
-                SELECT mode, count(*)::int AS cnt
-                FROM pg_locks
-                GROUP BY mode
-                ORDER BY cnt DESC
-                LIMIT 5
-                """
+        ).scalars().all()
+        modes = (
+            await session.execute(
+                text(
+                    """
+                    SELECT mode, count(*)::int AS cnt
+                    FROM pg_locks
+                    GROUP BY mode
+                    ORDER BY cnt DESC
+                    LIMIT 5
+                    """
+                )
             )
-        )
-    ).all()
+        ).all()
+    except Exception as exc:
+        logger.warning("Live PG16 pg_locks probe failed: %s", exc)
+        return {
+            "mode": "live",
+            "running_mode": RunningMode.LIVE.value,
+            "execution_status": ExecutionStatus.FAILED.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "probe_available": False,
+            "source": "pg16-live:error",
+            "total_locks": None,
+            "waiting_locks": None,
+            "blocking_pids": [],
+            "wait_event_type": "Unknown",
+            "lock_mode": None,
+            "lock_modes": {},
+            "blocked_relation": "pg_locks",
+            "degraded_reason": f"PG16 probe error: {type(exc).__name__}",
+        }
+
     return {
         "mode": "live",
+        "running_mode": RunningMode.LIVE.value,
+        "execution_status": ExecutionStatus.EXECUTED.value,
+        "verification_result": VerificationResult.NOT_APPLICABLE.value,
         "evidence_source": EvidenceSource.LIVE.value,
+        "probe_available": True,
         "source": "pg16-live:pg_locks",
         "total_locks": int(row.total_locks),
         "waiting_locks": int(row.waiting_locks),
@@ -226,11 +312,51 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
 async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
     redis_client = ctx.get("redis_client")
     if redis_client is None:
-        return {**_inspect_redis_hotkeys(ctx), "mode": "mock_fallback"}
+        return {
+            "mode": "live",
+            "running_mode": RunningMode.LIVE.value,
+            "execution_status": ExecutionStatus.EVIDENCE_UNAVAILABLE.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "probe_available": False,
+            "source": "redis7-live:unconfigured",
+            "used_memory_bytes": None,
+            "used_memory_human": None,
+            "keyspace_hits": None,
+            "keyspace_misses": None,
+            "miss_rate": None,
+            "instantaneous_ops_per_sec": None,
+            "evicted_keys": None,
+            "slowlog_count": 0,
+            "slowlog_sample": [],
+            "degraded_reason": "No live Redis client provided; returning empty telemetry without mock fabrication.",
+        }
 
-    mem_info = await redis_client.info("memory")
-    stats_info = await redis_client.info("stats")
-    slowlog = await redis_client.slowlog_get(5)
+    try:
+        mem_info = await redis_client.info("memory")
+        stats_info = await redis_client.info("stats")
+        slowlog = await redis_client.slowlog_get(5)
+    except Exception as exc:
+        logger.warning("Live Redis7 probe failed: %s", exc)
+        return {
+            "mode": "live",
+            "running_mode": RunningMode.LIVE.value,
+            "execution_status": ExecutionStatus.FAILED.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "probe_available": False,
+            "source": "redis7-live:error",
+            "used_memory_bytes": None,
+            "used_memory_human": None,
+            "keyspace_hits": None,
+            "keyspace_misses": None,
+            "miss_rate": None,
+            "instantaneous_ops_per_sec": None,
+            "evicted_keys": None,
+            "slowlog_count": 0,
+            "slowlog_sample": [],
+            "degraded_reason": f"Redis7 probe error: {type(exc).__name__}",
+        }
 
     hits = int(stats_info.get("keyspace_hits", 0))
     misses = int(stats_info.get("keyspace_misses", 0))
@@ -239,7 +365,11 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "mode": "live",
+        "running_mode": RunningMode.LIVE.value,
+        "execution_status": ExecutionStatus.EXECUTED.value,
+        "verification_result": VerificationResult.NOT_APPLICABLE.value,
         "evidence_source": EvidenceSource.LIVE.value,
+        "probe_available": True,
         "source": "redis7-live:info_and_slowlog",
         "used_memory_bytes": int(mem_info.get("used_memory", 0)),
         "used_memory_human": str(mem_info.get("used_memory_human", "0B")),
@@ -530,9 +660,20 @@ async def _live_pg_terminate_whitelisted_backends(
     # 1. Gather candidate PIDs (explicit target_pids > blackboard evidence > live auto-discovery)
     explicit_pids = ctx.get("target_pids") or (ctx.get("alert_payload") or {}).get("target_pids")
     candidate_pids: list[int] = []
-    if isinstance(explicit_pids, list) and explicit_pids:
-        candidate_pids = [int(p) for p in explicit_pids]
-    else:
+    if explicit_pids is not None:
+        if not isinstance(explicit_pids, list):
+            raise PolicyViolationError(
+                f"Fail-Closed: `{tool_name}` requires `target_pids` to be a list of positive integers."
+            )
+        if explicit_pids:
+            for raw_pid in explicit_pids:
+                if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_INVALID_PARAM").inc()
+                    raise PolicyViolationError(
+                        f"Fail-Closed: `{tool_name}` rejected invalid target PID {raw_pid!r} (must be positive int)."
+                    )
+                candidate_pids.append(raw_pid)
+    if not candidate_pids:
         bb = ctx.get("blackboard") if isinstance(ctx.get("blackboard"), dict) else {}
         db_ev = (bb.get("evidence") or {}).get("db_diagnostics") if isinstance(bb.get("evidence"), dict) else {}
         if isinstance(db_ev, dict):
@@ -823,6 +964,19 @@ async def run_remediation_post_check(
                 }
             await asyncio.sleep(0.1)
 
+    # Never claim VERIFIED when the write tool found no matching target to remediate
+    if str(execution_result.get("status", "")).upper() == ExecutionStatus.NO_MATCHING_TARGET.value:
+        return {
+            "outcome": ExecutionOutcome.UNKNOWN.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
+            "evidence_source": EvidenceSource.LIVE.value,
+            "summary": (
+                "No matching target was terminated during remediation (NO_MATCHING_TARGET); "
+                "cannot declare VERIFIED without human reconciliation."
+            ),
+            "probe_data": {"execution_status": ExecutionStatus.NO_MATCHING_TARGET.value},
+        }
+
     # Default real read-only probe verification against PG16 / Redis 7
     try:
         if "redis" in incident.fault_type:
@@ -831,8 +985,37 @@ async def run_remediation_post_check(
             probe = await _live_inspect_pg_locks(context)
         else:
             probe = await _live_inspect_pg_stat_activity(context)
+
+        if probe.get("probe_available") is False or probe.get("evidence_source") != EvidenceSource.LIVE.value:
+            return {
+                "outcome": ExecutionOutcome.UNKNOWN.value,
+                "verification_result": VerificationResult.UNKNOWN.value,
+                "evidence_source": EvidenceSource.LIVE.value,
+                "summary": (
+                    f"Independent Post-Check probe unavailable ({probe.get('degraded_reason', 'no live telemetry')}); "
+                    "human reconciliation required."
+                ),
+                "probe_data": probe,
+            }
+
+        if "lock" in incident.fault_type:
+            waiting = probe.get("waiting_locks")
+            blockers = probe.get("blocking_pids") or []
+            if (isinstance(waiting, int) and waiting > 0) or blockers:
+                return {
+                    "outcome": ExecutionOutcome.FAILED.value,
+                    "verification_result": VerificationResult.FAILED.value,
+                    "evidence_source": EvidenceSource.LIVE.value,
+                    "summary": (
+                        f"Independent Post-Check detected lock contention persists "
+                        f"(waiting_locks={waiting}, blocking_pids={blockers})."
+                    ),
+                    "probe_data": probe,
+                }
+
         return {
             "outcome": ExecutionOutcome.VERIFIED.value,
+            "verification_result": VerificationResult.VERIFIED.value,
             "evidence_source": probe.get("evidence_source", EvidenceSource.LIVE.value),
             "summary": f"Independent Post-Check passed via {probe.get('source', 'read-only-probe')}.",
             "probe_data": probe,
@@ -840,6 +1023,7 @@ async def run_remediation_post_check(
     except Exception as exc:
         return {
             "outcome": ExecutionOutcome.UNKNOWN.value,
+            "verification_result": VerificationResult.UNKNOWN.value,
             "evidence_source": EvidenceSource.LIVE.value,
             "summary": f"Independent Post-Check failed with error ({exc}); human reconciliation required.",
             "probe_data": {},

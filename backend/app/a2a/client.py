@@ -76,6 +76,7 @@ class A2AClient:
             async with httpx.AsyncClient(
                 timeout=self.timeout_seconds,
                 transport=self.transport,
+                follow_redirects=False,
             ) as client:
                 resp = await client.get(url, headers=self._headers())
         except httpx.TimeoutException as exc:
@@ -109,6 +110,7 @@ class A2AClient:
             async with httpx.AsyncClient(
                 timeout=self.timeout_seconds,
                 transport=self.transport,
+                follow_redirects=False,
             ) as client:
                 resp = await client.post(
                     url,
@@ -139,7 +141,9 @@ class A2AClient:
         url = f"{base_url.rstrip('/')}/connectivity"
         try:
             async with httpx.AsyncClient(
-                timeout=self.timeout_seconds, transport=self.transport
+                timeout=self.timeout_seconds,
+                transport=self.transport,
+                follow_redirects=False,
             ) as client:
                 resp = await client.get(url, headers=self._headers())
         except httpx.TimeoutException as exc:

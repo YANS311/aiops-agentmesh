@@ -22,3 +22,14 @@ groups:
         annotations:
           summary: "AIOps remediation failure rate or dead-letter tasks detected"
           description: "Elevated FAILED remediation outcomes or dead-lettered agent tasks detected in the last 5 minutes."
+
+      - alert: AIOpsPgLockContention
+        expr: aiops_pg_waiting_locks > 0
+        for: 5s
+        labels:
+          severity: critical
+          service: target_order_svc
+          fault_type: slow_sql_lock_contention
+        annotations:
+          summary: "PostgreSQL waiting locks detected ({{ $value }})"
+          description: "Active ungranted PostgreSQL locks detected; inspect pg_locks and pg_blocking_pids."

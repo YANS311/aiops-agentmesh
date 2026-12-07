@@ -1,9 +1,10 @@
 from contextlib import asynccontextmanager
+import hmac
 import logging
 from pathlib import Path
 import time
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 import redis.asyncio as aioredis
 
@@ -256,6 +257,21 @@ def create_app(
 
     @app.get("/metrics", include_in_schema=False)
     async def prometheus_metrics(request: Request) -> Response:
+        metrics_token = (request.app.state.settings.metrics_auth_token or "").strip()
+        if metrics_token:
+            auth_header = request.headers.get("authorization", "").strip()
+            if not auth_header.lower().startswith("bearer "):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={"code": "METRICS_AUTH_REQUIRED", "message": "Bearer token required for /metrics."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            provided = auth_header[7:].strip()
+            if not provided or not hmac.compare_digest(provided, metrics_token):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "METRICS_AUTH_INVALID", "message": "Invalid /metrics Bearer token."},
+                )
         await refresh_db_gauges(request.app.state.session_factory)
         body, media_type = render_prometheus_metrics()
         return Response(content=body, media_type=media_type)

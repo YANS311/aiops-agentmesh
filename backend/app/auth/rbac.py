@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from enum import StrEnum
+import hmac
 import logging
 
 from fastapi import Depends, HTTPException, Request, status
@@ -31,9 +32,9 @@ def resolve_actor_from_token(request: Request) -> Actor | None:
         return None
 
     settings = request.app.state.settings
-    if token == settings.rbac_approver_token:
+    if hmac.compare_digest(token, settings.rbac_approver_token):
         return Actor(actor_id="sre-lead-01", role=Role.SRE_APPROVER)
-    if token == settings.rbac_viewer_token:
+    if hmac.compare_digest(token, settings.rbac_viewer_token):
         return Actor(actor_id="viewer-demo-01", role=Role.VIEWER)
     return None
 
