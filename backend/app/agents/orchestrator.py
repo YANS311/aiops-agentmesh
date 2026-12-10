@@ -1,8 +1,10 @@
 import asyncio
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import time
@@ -133,6 +135,7 @@ class AIOpsOrchestrator:
         approval_ttl_seconds: int = 900,
         a2a_client: A2AClient | None = None,
         a2a_peer_urls: list[str] | None = None,
+        execution_lifecycle_hook: Callable[[str, UUID], Any] | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.redis_bus = redis_bus
@@ -149,7 +152,14 @@ class AIOpsOrchestrator:
         self.approval_ttl_seconds = approval_ttl_seconds
         self.a2a_client = a2a_client or A2AClient()
         self.a2a_peer_urls = list(a2a_peer_urls or [])
+        self.execution_lifecycle_hook = execution_lifecycle_hook
         self._worker_wakeups: set[asyncio.Event] = set()
+
+    async def _invoke_lifecycle_hook(self, stage: str, incident_id: UUID) -> None:
+        if self.execution_lifecycle_hook is not None:
+            res = self.execution_lifecycle_hook(stage, incident_id)
+            if inspect.isawaitable(res):
+                await res
 
     def register_worker_wakeup(self, ev: asyncio.Event) -> None:
         self._worker_wakeups.add(ev)
@@ -532,10 +542,49 @@ class AIOpsOrchestrator:
         if self.step_delay_ms > 0:
             await asyncio.sleep(self.step_delay_ms / 1000.0)
 
+        exec_started = time.perf_counter()
+        async with self.session_factory() as peek_sess:
+            peek_row = (
+                await peek_sess.execute(
+                    select(
+                        AgentTask.agent_role,
+                        AgentTask.incident_id,
+                        AgentTask.input_payload,
+                        Incident.blackboard,
+                    )
+                    .join(Incident, Incident.id == AgentTask.incident_id)
+                    .where(AgentTask.id == task_id)
+                )
+            ).one_or_none()
+        if peek_row is not None and peek_row.agent_role == "EXECUTOR":
+            parent_carrier = (
+                peek_row.input_payload
+                if isinstance(peek_row.input_payload, dict) and peek_row.input_payload.get("traceparent")
+                else (peek_row.blackboard or {}).get("_trace_context")
+            )
+            parent_ctx = extract_trace_context(
+                parent_carrier if isinstance(parent_carrier, dict) else None
+            )
+            with get_tracer("aiops.worker").start_as_current_span(
+                "worker.task.execute",
+                context=parent_ctx,
+                attributes={
+                    "aiops.stage": True,
+                    "aiops.stage_name": "Agent 执行 (EXECUTOR)",
+                    "incident.id": str(peek_row.incident_id),
+                    "task.id": str(task_id),
+                    "agent.role": "EXECUTOR",
+                    "worker.id": worker_id,
+                },
+            ):
+                with bind_log_context(incident_id=str(peek_row.incident_id), task_id=str(task_id)):
+                    return await self._execute_claimed_executor_task(
+                        task_id=task_id, worker_id=worker_id, exec_started=exec_started
+                    )
+
         pending_events: list[TraceEvent] = []
         blackboard_snapshot: dict[str, Any] | None = None
         enqueued_more = False
-        exec_started = time.perf_counter()
         metric_role = "UNKNOWN"
         metric_status = "FAILED"
 
@@ -599,11 +648,6 @@ class AIOpsOrchestrator:
                             elif agent_role == "REMEDIATION":
                                 await self._handle_remediation_agent(
                                     session, incident, task, pending_events
-                                )
-                            elif agent_role == "EXECUTOR":
-                                approval = await get_approval_for_update(session, incident.id)
-                                await self._execute_approved_remediation(
-                                    session, incident, task, approval, pending_events
                                 )
                             else:
                                 raise RuntimeError(f"Unsupported agent_role: {agent_role}")
@@ -813,6 +857,7 @@ class AIOpsOrchestrator:
             "loki_client": self.tool_registry.loki_client,
             "tempo_client": self.tool_registry.tempo_client,
             "trace_id": incident_trace_id,
+            "live_remediation_allowed_app_name": self.tool_registry.live_remediation_allowed_app_name,
         }
         with get_tracer("aiops.tools").start_as_current_span(
             "agent.tool.invoke",
@@ -1100,9 +1145,43 @@ class AIOpsOrchestrator:
         session.add(executor_task)
         await session.flush()
 
+        pg_write_tools = {"terminate_idle_in_tx_and_recycle_pool", "cancel_blocking_backend_pid"}
+        db_ev = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
+        db_instance = str(db_ev.get("database_instance") or "") if isinstance(db_ev, dict) else ""
+        db_name = str(db_ev.get("database_name") or "") if isinstance(db_ev, dict) else ""
+        raw_candidates = db_ev.get("candidate_targets") if isinstance(db_ev, dict) else None
+
+        if proposal.tool_name in pg_write_tools:
+            approved_targets = [
+                {
+                    "instance_id": str(t.get("instance_id") or db_instance),
+                    "database_name": str(t.get("database_name") or db_name),
+                    "pid": int(t["pid"]),
+                    "backend_start": str(t.get("backend_start") or ""),
+                    "application_name": str(t.get("application_name") or ""),
+                    "usename": str(t.get("usename") or ""),
+                    "allowed_operation": proposal.tool_name,
+                }
+                for t in (raw_candidates or [])
+                if isinstance(t, dict) and isinstance(t.get("pid"), int)
+            ]
+            approved_targets.sort(key=lambda item: int(item["pid"]))
+        else:
+            approved_targets = [
+                {
+                    "target_resource": incident.service_name,
+                    "allowed_operation": proposal.tool_name,
+                }
+            ]
+
         action_plan = {
             "tool_name": proposal.tool_name,
+            "allowed_operation": proposal.tool_name,
             "target_resource": incident.service_name,
+            "database_instance": db_instance,
+            "database_name": db_name,
+            "approved_targets": approved_targets,
+            "approved_target_count": len(approved_targets),
             "blast_radius": proposal.blast_radius,
             "rollback_command": proposal.rollback_command,
             "rationale": proposal.rationale,
@@ -1150,113 +1229,56 @@ class AIOpsOrchestrator:
             )
         )
 
-    async def _execute_approved_remediation(
+    async def _escalate_executing_intent_unknown(
         self,
         session: AsyncSession,
         incident: Incident,
         task: AgentTask,
-        approval: RemediationApproval | None,
+        approval: RemediationApproval,
         pending_events: list[TraceEvent],
+        *,
+        summary: str = "Refused re-execution of EXECUTING_INTENT write; escalated to NEEDS_HUMAN_REVIEW.",
     ) -> None:
-        await assert_writes_allowed(session, entrypoint="worker_or_executor")
-
-        plan_tool = str((approval.action_plan or {}).get("tool_name") or "") if approval else ""
-        task_tool = str((task.input_payload or {}).get("tool_name") or "")
-        tool_name = task_tool or plan_tool
-
-        if approval is not None:
-            if approval.status == "EXECUTING_INTENT":
-                now_unk = datetime.now(timezone.utc)
-                task.status = "FAILED"
-                task.max_attempts = task.attempt_count
-                task.error_message = (
-                    "Irreversible write intent already persisted; refusing automatic re-execution. "
-                    "Human verification required."
-                )
-                task.completed_at = now_unk
-                incident.status = "NEEDS_HUMAN_REVIEW"
-                bb_unk = dict(incident.blackboard or {})
-                bb_unk["stage"] = "NEEDS_HUMAN_REVIEW"
-                incident.blackboard = bb_unk
-                flag_modified(incident, "blackboard")
-                incident.version += 1
-                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EXECUTION_OUTCOME_UNKNOWN_HUMAN_REQUIRED").inc()
-                pending_events.append(
-                    await append_trace_event(
-                        session,
-                        incident_id=incident.id,
-                        agent_role="POLICY_GATE",
-                        event_type="EXECUTION_OUTCOME_UNKNOWN_HUMAN_REQUIRED",
-                        risk_tier="HIGH_RISK_WRITE",
-                        summary="Refused re-execution of EXECUTING_INTENT write; escalated to NEEDS_HUMAN_REVIEW.",
-                        payload={"approval_id": str(approval.id), "task_id": str(task.id)},
-                    )
-                )
-                return
-
-            now_check = datetime.now(timezone.utc)
-            if approval.expires_at is not None and now_check > approval.expires_at:
-                approval.status = "EXPIRED"
-                incident.status = "EXPIRED"
-                bb_exp = dict(incident.blackboard or {})
-                bb_exp["stage"] = "EXPIRED"
-                incident.blackboard = bb_exp
-                flag_modified(incident, "blackboard")
-                incident.version += 1
-                task.status = "FAILED"
-                task.max_attempts = task.attempt_count
-                task.error_message = f"Approval {approval.id} expired before worker execution."
-                task.completed_at = now_check
-                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="APPROVAL_EXPIRED").inc()
-                pending_events.append(
-                    await append_trace_event(
-                        session,
-                        incident_id=incident.id,
-                        agent_role="POLICY_GATE",
-                        event_type="APPROVAL_EXPIRED",
-                        risk_tier="HIGH_RISK_WRITE",
-                        summary="Fail-Closed: approval TTL expired before worker executed remediation.",
-                        payload={
-                            "approval_id": str(approval.id),
-                            "expires_at": approval.expires_at.isoformat(),
-                            "task_id": str(task.id),
-                        },
-                    )
-                )
-                return
-
-            if task_tool and plan_tool and task_tool != plan_tool:
-                raise PlanHashMismatchError(
-                    f"Task tool_name={task_tool!r} does not match approved action_plan tool_name={plan_tool!r}."
-                )
-
-            recomputed_hash = compute_execution_plan_hash(plan_tool, approval.action_plan or {})
-            if approval.execution_plan_hash and not hmac.compare_digest(
-                recomputed_hash, approval.execution_plan_hash
-            ):
-                raise PlanHashMismatchError(
-                    "Fail-Closed: approval execution_plan_hash mismatch detected before worker execution."
-                )
-        exec_ctx = {
-            "service_name": incident.service_name,
-            "alert_payload": incident.alert_payload,
-            "blackboard": incident.blackboard,
-            "db_session": session,
-            "redis_client": self.redis_bus.redis,
-            "enable_live_remediation": self.tool_registry.enable_live_remediation,
-            "live_remediation_allowed_app_name": self.tool_registry.live_remediation_allowed_app_name,
-        }
-        spec, exec_result = await self.policy_guard.execute_authorized_async(
-            agent_role="EXECUTOR",
-            tool_name=tool_name,
-            incident=incident,
-            context=exec_ctx,
-            approval=approval,
+        now_unk = datetime.now(timezone.utc)
+        task.status = "FAILED"
+        task.max_attempts = task.attempt_count
+        task.error_message = (
+            "Irreversible write intent already persisted; refusing automatic re-execution. "
+            "Human verification required."
+        )
+        task.completed_at = now_unk
+        task.lease_expires_at = None
+        incident.status = "NEEDS_HUMAN_REVIEW"
+        bb_unk = dict(incident.blackboard or {})
+        bb_unk["stage"] = "NEEDS_HUMAN_REVIEW"
+        incident.blackboard = bb_unk
+        flag_modified(incident, "blackboard")
+        incident.version += 1
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EXECUTION_OUTCOME_UNKNOWN_HUMAN_REQUIRED").inc()
+        pending_events.append(
+            await append_trace_event(
+                session,
+                incident_id=incident.id,
+                agent_role="POLICY_GATE",
+                event_type="EXECUTION_OUTCOME_UNKNOWN_HUMAN_REQUIRED",
+                risk_tier="HIGH_RISK_WRITE",
+                summary=summary,
+                payload={"approval_id": str(approval.id), "task_id": str(task.id)},
+            )
         )
 
+    async def _finalize_remediation_writeback(
+        self,
+        session: AsyncSession,
+        incident: Incident,
+        task: AgentTask,
+        approval: RemediationApproval,
+        spec: Any,
+        exec_result: dict[str, Any],
+        exec_ctx: dict[str, Any],
+        pending_events: list[TraceEvent],
+    ) -> None:
         now = datetime.now(timezone.utc)
-        assert approval is not None
-
         if exec_result.get("simulated", True):
             exec_result["execution_outcome"] = ExecutionOutcome.SIMULATED.value
             REMEDIATION_OUTCOMES_TOTAL.labels(outcome=ExecutionOutcome.SIMULATED.value).inc()
@@ -1268,6 +1290,7 @@ class AIOpsOrchestrator:
             task.status = "COMPLETED"
             task.output_payload = exec_result
             task.completed_at = now
+            task.lease_expires_at = None
 
             pending_events.append(
                 await append_trace_event(
@@ -1301,6 +1324,7 @@ class AIOpsOrchestrator:
             return
 
         # Real execution path: run independent read-only Post-Check (never trust write tool return value).
+        post_ctx = {**exec_ctx, "db_session": session}
         with get_tracer("aiops.remediation").start_as_current_span(
             "remediation.post_check",
             attributes={
@@ -1310,7 +1334,7 @@ class AIOpsOrchestrator:
                 "tool.name": spec.name,
             },
         ):
-            post_check = await run_remediation_post_check(incident, exec_result, exec_ctx)
+            post_check = await run_remediation_post_check(incident, exec_result, post_ctx)
         outcome = str(post_check.get("outcome", ExecutionOutcome.UNKNOWN.value))
         exec_result["execution_outcome"] = outcome
         exec_result["post_check"] = post_check
@@ -1318,6 +1342,7 @@ class AIOpsOrchestrator:
 
         approval.executed_at = now
         approval.execution_result = exec_result
+        task.lease_expires_at = None
         bb = dict(incident.blackboard or {})
         bb["execution_outcome"] = outcome
         bb["execution_result"] = exec_result
@@ -1353,7 +1378,6 @@ class AIOpsOrchestrator:
             )
             bb["stage"] = "AWAITING_TRAJECTORY_ARCHIVE"
         elif outcome == ExecutionOutcome.UNKNOWN.value:
-            # Never auto-retry high-risk writes when post-check is inconclusive; require human reconciliation.
             approval.status = "EXECUTED"
             task.status = "FAILED"
             task.max_attempts = task.attempt_count
@@ -1370,7 +1394,9 @@ class AIOpsOrchestrator:
                     agent_role="POST_CHECK",
                     event_type="POST_CHECK_UNKNOWN_RECONCILE_REQUIRED",
                     risk_tier="HIGH_RISK_WRITE",
-                    summary=str(post_check.get("summary", "Post-check timed out; human reconciliation required.")),
+                    summary=str(
+                        post_check.get("summary", "Post-check timed out; human reconciliation required.")
+                    ),
                     payload=post_check,
                 )
             )
@@ -1410,6 +1436,323 @@ class AIOpsOrchestrator:
         incident.blackboard = bb
         flag_modified(incident, "blackboard")
         incident.version += 1
+
+    async def _execute_claimed_executor_task(
+        self,
+        *,
+        task_id: UUID,
+        worker_id: str,
+        exec_started: float,
+    ) -> bool:
+        """Two-phase EXECUTOR pipeline:
+        Phase A (Tx 1): Fencing + write_gate + plan hash + commit approval.status='EXECUTING_INTENT'
+        Phase B: PolicyGuard + target identity check + irreversible side effect
+        Phase C (Tx 2): Fencing re-check + Post-Check + commit final outcome
+        """
+        phase_a_events: list[TraceEvent] = []
+        phase_a_bb: dict[str, Any] | None = None
+        early_done = False
+        metric_status = "FAILED"
+        incident_id: UUID | None = None
+        tool_name = ""
+        plan_snapshot: dict[str, Any] = {}
+        service_name = ""
+        alert_payload: dict[str, Any] = {}
+        blackboard_pre: dict[str, Any] = {}
+
+        # --- Phase A: Pre-Write Validation & Committed EXECUTING_INTENT ---
+        async with self.session_factory() as session:
+            async with session.begin():
+                task = (
+                    await session.execute(
+                        select(AgentTask).where(AgentTask.id == task_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if task is None or task.status != "RUNNING" or task.lease_owner != worker_id:
+                    logger.warning(
+                        "Fencing: worker %s no longer owns EXECUTOR task %s (status=%s, owner=%s); aborting.",
+                        worker_id,
+                        task_id,
+                        task.status if task is not None else None,
+                        task.lease_owner if task is not None else None,
+                    )
+                    return False
+
+                incident_id = task.incident_id
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one()
+                approval = await get_approval_for_update(session, incident.id)
+
+                try:
+                    await assert_writes_allowed(session, entrypoint="worker_or_executor")
+                    plan_snapshot = dict(approval.action_plan or {}) if approval else {}
+                    plan_tool = str(plan_snapshot.get("tool_name") or "")
+                    task_tool = str((task.input_payload or {}).get("tool_name") or "")
+                    tool_name = task_tool or plan_tool
+
+                    if approval is not None and approval.status == "EXECUTING_INTENT":
+                        await self._escalate_executing_intent_unknown(
+                            session, incident, task, approval, phase_a_events
+                        )
+                        phase_a_bb = dict(incident.blackboard or {})
+                        early_done = True
+                    elif (
+                        approval is not None
+                        and approval.expires_at is not None
+                        and datetime.now(timezone.utc) > approval.expires_at
+                    ):
+                        now_exp = datetime.now(timezone.utc)
+                        approval.status = "EXPIRED"
+                        incident.status = "EXPIRED"
+                        bb_exp = dict(incident.blackboard or {})
+                        bb_exp["stage"] = "EXPIRED"
+                        incident.blackboard = bb_exp
+                        flag_modified(incident, "blackboard")
+                        incident.version += 1
+                        task.status = "FAILED"
+                        task.max_attempts = task.attempt_count
+                        task.error_message = f"Approval {approval.id} expired before worker execution."
+                        task.completed_at = now_exp
+                        task.lease_expires_at = None
+                        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="APPROVAL_EXPIRED").inc()
+                        phase_a_events.append(
+                            await append_trace_event(
+                                session,
+                                incident_id=incident.id,
+                                agent_role="POLICY_GATE",
+                                event_type="APPROVAL_EXPIRED",
+                                risk_tier="HIGH_RISK_WRITE",
+                                summary="Fail-Closed: approval TTL expired before worker executed remediation.",
+                                payload={
+                                    "approval_id": str(approval.id),
+                                    "expires_at": approval.expires_at.isoformat(),
+                                    "task_id": str(task.id),
+                                },
+                            )
+                        )
+                        phase_a_bb = dict(incident.blackboard or {})
+                        early_done = True
+                    else:
+                        if task_tool and plan_tool and task_tool != plan_tool:
+                            raise PlanHashMismatchError(
+                                f"Task tool_name={task_tool!r} does not match approved action_plan tool_name={plan_tool!r}."
+                            )
+                        if approval is not None:
+                            recomputed_hash = compute_execution_plan_hash(plan_tool, plan_snapshot)
+                            if approval.execution_plan_hash and not hmac.compare_digest(
+                                recomputed_hash, approval.execution_plan_hash
+                            ):
+                                raise PlanHashMismatchError(
+                                    "Fail-Closed: approval execution_plan_hash mismatch detected before worker execution."
+                                )
+                        self.policy_guard.authorize_tool_call(
+                            agent_role="EXECUTOR",
+                            tool_name=tool_name,
+                            incident=incident,
+                            approval=approval,
+                        )
+                        assert approval is not None
+
+                        await self._invoke_lifecycle_hook("before_intent_commit", incident.id)
+
+                        approval.status = "EXECUTING_INTENT"
+                        service_name = incident.service_name
+                        alert_payload = dict(incident.alert_payload or {})
+                        blackboard_pre = dict(incident.blackboard or {})
+                        phase_a_events.append(
+                            await append_trace_event(
+                                session,
+                                incident_id=incident.id,
+                                agent_role="EXECUTOR",
+                                event_type="EXECUTION_INTENT_PERSISTED",
+                                risk_tier="HIGH_RISK_WRITE",
+                                summary=f"Persisted EXECUTING_INTENT for `{tool_name}` prior to irreversible side effect.",
+                                payload={
+                                    "approval_id": str(approval.id),
+                                    "task_id": str(task.id),
+                                    "approved_target_count": plan_snapshot.get("approved_target_count"),
+                                },
+                            )
+                        )
+                        phase_a_bb = dict(incident.blackboard or {})
+                except (PolicyViolationError, ApprovalRequiredError, PlanHashMismatchError) as exc:
+                    now_err = datetime.now(timezone.utc)
+                    task.status = "FAILED"
+                    task.max_attempts = task.attempt_count
+                    task.error_message = str(exc)
+                    task.completed_at = now_err
+                    task.lease_expires_at = None
+                    incident.status = "FAILED"
+                    incident.version += 1
+                    ev_type = (
+                        "PLAN_HASH_MISMATCH"
+                        if isinstance(exc, PlanHashMismatchError)
+                        else "POLICY_VIOLATION_BLOCKED"
+                    )
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason=ev_type).inc()
+                    phase_a_events.append(
+                        await append_trace_event(
+                            session,
+                            incident_id=incident.id,
+                            agent_role="EXECUTOR",
+                            event_type=ev_type,
+                            risk_tier="HIGH_RISK_WRITE",
+                            summary=str(exc),
+                            payload={"task_id": str(task.id), "error": str(exc)},
+                        )
+                    )
+                    phase_a_events.append(
+                        await append_trace_event(
+                            session,
+                            incident_id=incident.id,
+                            agent_role="SYSTEM",
+                            event_type="INCIDENT_FAILED",
+                            risk_tier="HIGH_RISK_WRITE",
+                            summary=f"Incident terminated Fail-Closed due to {ev_type}",
+                            payload={"reason": str(exc)},
+                        )
+                    )
+                    phase_a_bb = dict(incident.blackboard or {})
+                    early_done = True
+
+        assert incident_id is not None
+        await self._publish_pending(incident_id, phase_a_events, phase_a_bb)
+        if early_done:
+            TASK_DURATION_SECONDS.labels(agent_role="EXECUTOR", status="FAILED").observe(
+                time.perf_counter() - exec_started
+            )
+            return True
+
+        await self._invoke_lifecycle_hook("after_intent_commit_before_tool", incident_id)
+
+        # --- Phase B: Execute High-Risk Write Tool via PolicyGuard ---
+        phase_b_policy_err: Exception | None = None
+        spec: Any = None
+        exec_result: dict[str, Any] = {}
+        exec_ctx: dict[str, Any] = {}
+
+        async with self.session_factory() as tool_session:
+            inc_guard = (
+                await tool_session.execute(select(Incident).where(Incident.id == incident_id))
+            ).scalar_one()
+            app_guard = (
+                await tool_session.execute(
+                    select(RemediationApproval).where(RemediationApproval.incident_id == incident_id)
+                )
+            ).scalar_one()
+            exec_ctx = {
+                "service_name": service_name,
+                "alert_payload": alert_payload,
+                "blackboard": blackboard_pre,
+                "db_session": tool_session,
+                "redis_client": self.redis_bus.redis,
+                "enable_live_remediation": self.tool_registry.enable_live_remediation,
+                "live_remediation_allowed_app_name": self.tool_registry.live_remediation_allowed_app_name,
+                "approved_targets": plan_snapshot.get("approved_targets"),
+                "approved_target_count": plan_snapshot.get("approved_target_count"),
+                "allowed_operation": plan_snapshot.get("allowed_operation"),
+                "database_instance": plan_snapshot.get("database_instance"),
+                "database_name": plan_snapshot.get("database_name"),
+            }
+            try:
+                spec, exec_result = await self.policy_guard.execute_authorized_async(
+                    agent_role="EXECUTOR",
+                    tool_name=tool_name,
+                    incident=inc_guard,
+                    context=exec_ctx,
+                    approval=app_guard,
+                    _intent_committed=True,
+                )
+            except (PolicyViolationError, ApprovalRequiredError, PlanHashMismatchError) as exc:
+                phase_b_policy_err = exc
+
+        if phase_b_policy_err is None:
+            await self._invoke_lifecycle_hook("after_tool_before_writeback", incident_id)
+
+        # --- Phase C: Fenced Writeback & Post-Check (Tx 2) ---
+        phase_c_events: list[TraceEvent] = []
+        phase_c_bb: dict[str, Any] | None = None
+
+        async with self.session_factory() as session:
+            async with session.begin():
+                task = (
+                    await session.execute(
+                        select(AgentTask).where(AgentTask.id == task_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                if task is None or task.status != "RUNNING" or task.lease_owner != worker_id:
+                    logger.warning(
+                        "Fencing (Phase C): worker %s lost lease on EXECUTOR task %s before writeback; aborting.",
+                        worker_id,
+                        task_id,
+                    )
+                    return False
+
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one()
+                approval = await get_approval_for_update(session, incident.id)
+                assert approval is not None
+
+                if phase_b_policy_err is not None:
+                    now_b_err = datetime.now(timezone.utc)
+                    approval.status = "FAILED"
+                    task.status = "FAILED"
+                    task.max_attempts = task.attempt_count
+                    task.error_message = str(phase_b_policy_err)
+                    task.completed_at = now_b_err
+                    task.lease_expires_at = None
+                    incident.status = "FAILED"
+                    incident.version += 1
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="POLICY_VIOLATION_BLOCKED").inc()
+                    phase_c_events.append(
+                        await append_trace_event(
+                            session,
+                            incident_id=incident.id,
+                            agent_role="EXECUTOR",
+                            event_type="POLICY_VIOLATION_BLOCKED",
+                            risk_tier="HIGH_RISK_WRITE",
+                            summary=str(phase_b_policy_err),
+                            payload={"task_id": str(task.id), "error": str(phase_b_policy_err)},
+                        )
+                    )
+                    phase_c_events.append(
+                        await append_trace_event(
+                            session,
+                            incident_id=incident.id,
+                            agent_role="SYSTEM",
+                            event_type="INCIDENT_FAILED",
+                            risk_tier="HIGH_RISK_WRITE",
+                            summary="Incident terminated Fail-Closed due to POLICY_VIOLATION_BLOCKED",
+                            payload={"reason": str(phase_b_policy_err)},
+                        )
+                    )
+                    metric_status = "FAILED"
+                else:
+                    await self._finalize_remediation_writeback(
+                        session,
+                        incident,
+                        task,
+                        approval,
+                        spec,
+                        exec_result,
+                        exec_ctx,
+                        phase_c_events,
+                    )
+                    metric_status = task.status
+                phase_c_bb = dict(incident.blackboard or {})
+
+        TASK_DURATION_SECONDS.labels(agent_role="EXECUTOR", status=metric_status).observe(
+            time.perf_counter() - exec_started
+        )
+        await self._publish_pending(incident_id, phase_c_events, phase_c_bb)
+        await self._invoke_lifecycle_hook("after_writeback_commit", incident_id)
+        return True
 
     async def approve_remediation(
         self,
@@ -1682,6 +2025,9 @@ class AIOpsOrchestrator:
         tampered_direct_err: PlanHashMismatchError | None = None
         blackboard_copy: dict[str, Any] | None = None
 
+        direct_exec_task_id: UUID | None = None
+        direct_owner = f"api-direct-{actor_id}"
+
         with bind_log_context(
             incident_id=str(incident_id),
             actor_id=actor_id,
@@ -1704,102 +2050,130 @@ class AIOpsOrchestrator:
                         else ""
                     )
 
-                    try:
-                        await assert_writes_allowed(session, entrypoint="api_direct_execute")
-                        self.policy_guard.authorize_tool_call(
-                            agent_role="EXECUTOR",
-                            tool_name=tool_name,
-                            incident=incident,
-                            approval=approval,
-                        )
-                    except (ApprovalRequiredError, PolicyViolationError) as exc:
-                        blocked_exc = exc
-                        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="APPROVAL_REQUIRED_FAIL_CLOSED").inc()
-                        blocked_trace = await append_trace_event(
+                    if approval is not None and approval.status == "EXECUTING_INTENT":
+                        exec_task = (
+                            await session.execute(
+                                select(AgentTask)
+                                .where(AgentTask.id == approval.task_id)
+                                .with_for_update()
+                            )
+                        ).scalar_one()
+                        await self._escalate_executing_intent_unknown(
                             session,
-                            incident_id=incident.id,
-                            agent_role="POLICY_GATE",
-                            event_type="EXECUTION_BLOCKED_FAIL_CLOSED",
-                            risk_tier="HIGH_RISK_WRITE",
-                            summary=str(exc),
-                            payload={
-                                "incident_status": incident.status,
-                                "approval_status": approval.status if approval else "NONE",
-                                "actor_id": actor_id,
-                                "actor_role": actor_role,
-                                "code": "APPROVAL_REQUIRED_FAIL_CLOSED",
-                            },
+                            incident,
+                            exec_task,
+                            approval,
+                            pending_events,
+                            summary="Direct /execute refused re-execution of EXECUTING_INTENT write; escalated to NEEDS_HUMAN_REVIEW.",
                         )
-                        pending_events.append(blocked_trace)
+                        blocked_trace = pending_events[-1]
+                        blocked_exc = PolicyViolationError(
+                            "Fail-Closed: irreversible execution intent already persisted; human verification required."
+                        )
                         blackboard_copy = dict(incident.blackboard or {})
-                        logger.warning("Direct /execute blocked Fail-Closed for actor=%s", actor_id)
                     else:
-                        assert approval is not None
-                        now = datetime.now(timezone.utc)
-                        if approval.expires_at is not None and now > approval.expires_at:
-                            approval.status = "EXPIRED"
-                            incident.status = "EXPIRED"
-                            bb = dict(incident.blackboard or {})
-                            bb["stage"] = "EXPIRED"
-                            incident.blackboard = bb
-                            flag_modified(incident, "blackboard")
-                            incident.version += 1
-                            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="APPROVAL_EXPIRED").inc()
-                            pending_events.append(
-                                await append_trace_event(
-                                    session,
-                                    incident_id=incident.id,
-                                    agent_role="POLICY_GATE",
-                                    event_type="APPROVAL_EXPIRED",
-                                    risk_tier="HIGH_RISK_WRITE",
-                                    summary="Approval TTL expired before /execute; transitioned to EXPIRED.",
-                                    payload={"approval_id": str(approval.id)},
-                                )
+                        try:
+                            await assert_writes_allowed(session, entrypoint="api_direct_execute")
+                            self.policy_guard.authorize_tool_call(
+                                agent_role="EXECUTOR",
+                                tool_name=tool_name,
+                                incident=incident,
+                                approval=approval,
                             )
+                        except (ApprovalRequiredError, PolicyViolationError) as exc:
+                            blocked_exc = exc
+                            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="APPROVAL_REQUIRED_FAIL_CLOSED").inc()
+                            blocked_trace = await append_trace_event(
+                                session,
+                                incident_id=incident.id,
+                                agent_role="POLICY_GATE",
+                                event_type="EXECUTION_BLOCKED_FAIL_CLOSED",
+                                risk_tier="HIGH_RISK_WRITE",
+                                summary=str(exc),
+                                payload={
+                                    "incident_status": incident.status,
+                                    "approval_status": approval.status if approval else "NONE",
+                                    "actor_id": actor_id,
+                                    "actor_role": actor_role,
+                                    "code": "APPROVAL_REQUIRED_FAIL_CLOSED",
+                                },
+                            )
+                            pending_events.append(blocked_trace)
                             blackboard_copy = dict(incident.blackboard or {})
-                            expired_direct_err = ApprovalExpiredError(
-                                f"Approval {approval.id} expired at {approval.expires_at.isoformat()}."
-                            )
+                            logger.warning("Direct /execute blocked Fail-Closed for actor=%s", actor_id)
                         else:
-                            recomputed_hash = compute_execution_plan_hash(
-                                tool_name, approval.action_plan or {}
-                            )
-                            if approval.execution_plan_hash and not hmac.compare_digest(
-                                recomputed_hash, approval.execution_plan_hash
-                            ):
-                                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PLAN_HASH_MISMATCH").inc()
+                            assert approval is not None
+                            now = datetime.now(timezone.utc)
+                            if approval.expires_at is not None and now > approval.expires_at:
+                                approval.status = "EXPIRED"
+                                incident.status = "EXPIRED"
+                                bb = dict(incident.blackboard or {})
+                                bb["stage"] = "EXPIRED"
+                                incident.blackboard = bb
+                                flag_modified(incident, "blackboard")
+                                incident.version += 1
+                                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="APPROVAL_EXPIRED").inc()
                                 pending_events.append(
                                     await append_trace_event(
                                         session,
                                         incident_id=incident.id,
                                         agent_role="POLICY_GATE",
-                                        event_type="PLAN_HASH_MISMATCH",
+                                        event_type="APPROVAL_EXPIRED",
                                         risk_tier="HIGH_RISK_WRITE",
-                                        summary="Fail-Closed: execution_plan_hash mismatch detected on /execute.",
-                                        payload={
-                                            "approval_id": str(approval.id),
-                                            "expected_hash": approval.execution_plan_hash,
-                                            "actual_hash": recomputed_hash,
-                                        },
+                                        summary="Approval TTL expired before /execute; transitioned to EXPIRED.",
+                                        payload={"approval_id": str(approval.id)},
                                     )
                                 )
                                 blackboard_copy = dict(incident.blackboard or {})
-                                tampered_direct_err = PlanHashMismatchError(
-                                    "Approval execution_plan_hash mismatch: action_plan was tampered."
+                                expired_direct_err = ApprovalExpiredError(
+                                    f"Approval {approval.id} expired at {approval.expires_at.isoformat()}."
                                 )
                             else:
-                                exec_task = (
-                                    await session.execute(
-                                        select(AgentTask)
-                                        .where(AgentTask.id == approval.task_id)
-                                        .with_for_update()
+                                recomputed_hash = compute_execution_plan_hash(
+                                    tool_name, approval.action_plan or {}
+                                )
+                                if approval.execution_plan_hash and not hmac.compare_digest(
+                                    recomputed_hash, approval.execution_plan_hash
+                                ):
+                                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PLAN_HASH_MISMATCH").inc()
+                                    pending_events.append(
+                                        await append_trace_event(
+                                            session,
+                                            incident_id=incident.id,
+                                            agent_role="POLICY_GATE",
+                                            event_type="PLAN_HASH_MISMATCH",
+                                            risk_tier="HIGH_RISK_WRITE",
+                                            summary="Fail-Closed: execution_plan_hash mismatch detected on /execute.",
+                                            payload={
+                                                "approval_id": str(approval.id),
+                                                "expected_hash": approval.execution_plan_hash,
+                                                "actual_hash": recomputed_hash,
+                                            },
+                                        )
                                     )
-                                ).scalar_one()
-                                if exec_task.status != "COMPLETED":
-                                    await self._execute_approved_remediation(
-                                        session, incident, exec_task, approval, pending_events
+                                    blackboard_copy = dict(incident.blackboard or {})
+                                    tampered_direct_err = PlanHashMismatchError(
+                                        "Approval execution_plan_hash mismatch: action_plan was tampered."
                                     )
-                                blackboard_copy = dict(incident.blackboard or {})
+                                else:
+                                    exec_task = (
+                                        await session.execute(
+                                            select(AgentTask)
+                                            .where(AgentTask.id == approval.task_id)
+                                            .with_for_update()
+                                        )
+                                    ).scalar_one()
+                                    if exec_task.status not in {"COMPLETED", "RUNNING"}:
+                                        exec_task.status = "RUNNING"
+                                        exec_task.worker_id = direct_owner
+                                        exec_task.lease_owner = direct_owner
+                                        exec_task.locked_at = now
+                                        exec_task.lease_expires_at = now + timedelta(
+                                            seconds=self.lease_seconds
+                                        )
+                                        exec_task.attempt_count += 1
+                                        direct_exec_task_id = exec_task.id
+                                    blackboard_copy = dict(incident.blackboard or {})
 
         await self._publish_pending(incident_id, pending_events, blackboard_copy)
         if expired_direct_err is not None:
@@ -1809,6 +2183,13 @@ class AIOpsOrchestrator:
         if blocked_exc is not None:
             assert blocked_trace is not None
             raise FailClosedBlockedError(str(blocked_exc), blocked_trace)
+
+        if direct_exec_task_id is not None:
+            await self._execute_claimed_executor_task(
+                task_id=direct_exec_task_id,
+                worker_id=direct_owner,
+                exec_started=time.perf_counter(),
+            )
 
         await self.outbox_relay.drain()
         if self.trajectory_consumer is not None:

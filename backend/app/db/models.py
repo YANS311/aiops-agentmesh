@@ -335,3 +335,21 @@ class EvalCaseResult(Base):
     __table_args__ = (
         Index("ix_eval_case_results_run_created_id", "run_id", "created_at", "id"),
     )
+
+
+class SafetyWriteControl(Base):
+    """Authoritative multi-replica Fail-Closed emergency write-stop state in PostgreSQL 16."""
+
+    __tablename__ = "safety_write_controls"
+
+    control_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default=text("''"))
+    updated_by: Mapped[str] = mapped_column(
+        Text, nullable=False, default="system", server_default=text("'system'")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )

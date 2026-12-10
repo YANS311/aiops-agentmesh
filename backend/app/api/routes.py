@@ -20,7 +20,8 @@ from sqlalchemy import or_, select, text
 from app.a2a.client import A2AClientError
 from app.a2a.models import AgentCard, AgentCapabilities, AgentSkillCard
 from app.agents.reconciliation import reconcile_post_restore_state
-from app.agents.write_gate import get_write_stop_state, set_write_stop_state
+from app.agents.tools import PolicyViolationError
+from app.agents.write_gate import assert_writes_allowed, get_write_stop_state, set_write_stop_state
 from app.api.pagination import PaginatedResponse, paginate_query
 from app.agents.orchestrator import (
     TERMINAL_INCIDENT_STATUSES,
@@ -1400,7 +1401,7 @@ async def replay_dlq_item(
                     else ""
                 )
                 has_side_effect = (
-                    (approval is not None and approval.status == "EXECUTED")
+                    (approval is not None and approval.status in {"EXECUTED", "EXECUTING_INTENT"})
                     or bb_outcome in _SIDE_EFFECT_OUTCOMES
                     or exec_outcome in _SIDE_EFFECT_OUTCOMES
                 )
@@ -1489,7 +1490,7 @@ async def replay_dlq_item(
                     else ""
                 )
                 has_side_effect = (
-                    (approval is not None and approval.status == "EXECUTED")
+                    (approval is not None and approval.status in {"EXECUTED", "EXECUTING_INTENT"})
                     or bb_outcome in _SIDE_EFFECT_OUTCOMES
                     or exec_outcome in _SIDE_EFFECT_OUTCOMES
                 )
@@ -1518,34 +1519,59 @@ async def replay_dlq_item(
                         },
                     )
                 else:
-                    task_row.status = "QUEUED"
-                    task_row.attempt_count = 0
-                    task_row.error_message = None
-                    task_row.dead_letter_reason = None
-                    task_row.dead_lettered_at = None
-                    task_row.lease_owner = None
-                    task_row.lease_expires_at = None
-                    task_row.locked_at = None
-                    task_row.completed_at = None
-                    if incident.status == "FAILED":
-                        incident.status = "DIAGNOSING"
-                        incident.version += 1
-                    new_status = "QUEUED"
-                    await append_trace_event(
-                        session,
-                        incident_id=incident_id,
-                        agent_role="HUMAN_OPERATOR",
-                        event_type="DLQ_REPLAY_TRIGGERED",
-                        risk_tier="NONE",
-                        summary=f"SRE {actor.actor_id} replayed dead-lettered {task_row.agent_role} task {item_id}.",
-                        payload={
-                            "item_type": "task",
-                            "item_id": item_id,
-                            "agent_role": task_row.agent_role,
-                            "actor_id": actor.actor_id,
-                            "actor_role": actor.role.value,
-                        },
-                    )
+                    if task_row.agent_role == "EXECUTOR" or task_row.action_type == "HIGH_RISK_WRITE":
+                        try:
+                            await assert_writes_allowed(session, entrypoint="dlq_task_replay")
+                        except PolicyViolationError as exc:
+                            blocked_reason = str(exc)
+                            await append_trace_event(
+                                session,
+                                incident_id=incident_id,
+                                agent_role="POLICY_GATE",
+                                event_type="EXECUTION_BLOCKED_FAIL_CLOSED",
+                                risk_tier="HIGH_RISK_WRITE",
+                                summary=blocked_reason,
+                                payload={
+                                    "item_type": "task",
+                                    "item_id": item_id,
+                                    "agent_role": task_row.agent_role,
+                                    "actor_id": actor.actor_id,
+                                    "actor_role": actor.role.value,
+                                },
+                            )
+                    if blocked_reason is None:
+                        task_row.status = "QUEUED"
+                        task_row.attempt_count = 0
+                        task_row.error_message = None
+                        task_row.dead_letter_reason = None
+                        task_row.dead_lettered_at = None
+                        task_row.lease_owner = None
+                        task_row.lease_expires_at = None
+                        task_row.locked_at = None
+                        task_row.completed_at = None
+                        if incident.status == "FAILED":
+                            incident.status = (
+                                "EXECUTING_REMEDIATION"
+                                if task_row.agent_role == "EXECUTOR"
+                                else "DIAGNOSING"
+                            )
+                            incident.version += 1
+                        new_status = "QUEUED"
+                        await append_trace_event(
+                            session,
+                            incident_id=incident_id,
+                            agent_role="HUMAN_OPERATOR",
+                            event_type="DLQ_REPLAY_TRIGGERED",
+                            risk_tier="NONE",
+                            summary=f"SRE {actor.actor_id} replayed dead-lettered {task_row.agent_role} task {item_id}.",
+                            payload={
+                                "item_type": "task",
+                                "item_id": item_id,
+                                "agent_role": task_row.agent_role,
+                                "actor_id": actor.actor_id,
+                                "actor_role": actor.role.value,
+                            },
+                        )
 
     if blocked_reason is not None:
         orch.outbox_relay.notify()

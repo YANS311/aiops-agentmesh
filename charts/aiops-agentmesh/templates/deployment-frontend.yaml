@@ -1,3 +1,4 @@
+{{- include "aiops-agentmesh.validateRequiredConfig" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -16,7 +17,11 @@ spec:
     metadata:
       labels:
         {{- include "aiops-agentmesh.selectorLabels" (dict "root" . "component" "frontend") | nindent 8 }}
+      annotations:
+        checksum/nginx-config: {{ include (print $.Template.BasePath "/configmap-frontend-nginx.yaml") . | sha256sum }}
     spec:
+      serviceAccountName: {{ include "aiops-agentmesh.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ .Values.frontend.terminationGracePeriodSeconds }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
@@ -28,10 +33,18 @@ spec:
         - name: frontend
           image: {{ include "aiops-agentmesh.frontendImage" . }}
           imagePullPolicy: {{ .Values.image.frontend.pullPolicy }}
+          command: ["nginx", "-g", "daemon off;"]
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080
               protocol: TCP
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+            - name: nginx-tmp
+              mountPath: /tmp
           readinessProbe:
             httpGet:
               path: {{ .Values.frontend.probes.path }}
@@ -52,3 +65,9 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.frontend.resources | nindent 12 }}
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: {{ include "aiops-agentmesh.fullname" . }}-frontend-nginx
+        - name: nginx-tmp
+          emptyDir: {}

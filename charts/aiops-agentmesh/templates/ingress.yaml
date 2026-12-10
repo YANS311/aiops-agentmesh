@@ -1,16 +1,54 @@
+{{- include "aiops-agentmesh.validateRequiredConfig" . -}}
 {{- if .Values.ingress.enabled }}
+{{- $ctrl := .Values.ingress.controllerType | default "" -}}
+{{- if not (has $ctrl (list "traefik" "ingress-nginx-legacy" "custom")) -}}
+{{- fail (printf "NET-01 CONFIG GATE: Unsupported ingress.controllerType %q. Supported values: \"traefik\" (recommended maintained default), \"ingress-nginx-legacy\" (legacy compatibility for retired community ingress-nginx), or \"custom\"." $ctrl) -}}
+{{- end -}}
+{{- $apiPath := .Values.ingress.apiPath | default "/api" -}}
+{{- $fePath := .Values.ingress.frontendPath | default "/" -}}
+{{- if or (hasPrefix "/metrics" $apiPath) (hasPrefix "/metrics" $fePath) -}}
+{{- fail "NET-01 SECURITY GATE: Exposing /metrics on external Ingress is strictly prohibited. Scrape backend-api ClusterIP :8016 internally." -}}
+{{- end -}}
+{{- $mergedAnnotations := dict -}}
+{{- if eq $ctrl "traefik" -}}
+  {{- $_ := set $mergedAnnotations "traefik.ingress.kubernetes.io/router.entrypoints" "web,websecure" -}}
+{{- else if eq $ctrl "ingress-nginx-legacy" -}}
+  {{- $_ := set $mergedAnnotations "nginx.ingress.kubernetes.io/proxy-buffering" "off" -}}
+  {{- $_ := set $mergedAnnotations "nginx.ingress.kubernetes.io/proxy-read-timeout" "3600" -}}
+  {{- $_ := set $mergedAnnotations "nginx.ingress.kubernetes.io/proxy-send-timeout" "3600" -}}
+{{- end -}}
+{{- range $k, $v := (.Values.ingress.annotations | default dict) -}}
+  {{- $sv := toString $v -}}
+  {{- if eq $ctrl "traefik" -}}
+    {{- if hasPrefix "nginx.ingress.kubernetes.io/" $k -}}
+      {{- fail (printf "NET-01 CONFIG GATE: Annotation %q belongs to ingress-nginx and cannot be injected when ingress.controllerType=\"traefik\"." $k) -}}
+    {{- end -}}
+    {{- if and (eq $k "traefik.ingress.kubernetes.io/router.middlewares") (contains "buffering" (lower $sv)) -}}
+      {{- fail "NET-01 SSE GATE: Attaching a Traefik buffering middleware breaks real-time SSE streaming." -}}
+    {{- end -}}
+  {{- else if eq $ctrl "ingress-nginx-legacy" -}}
+    {{- if hasPrefix "traefik.ingress.kubernetes.io/" $k -}}
+      {{- fail (printf "NET-01 CONFIG GATE: Annotation %q belongs to Traefik and cannot be injected when ingress.controllerType=\"ingress-nginx-legacy\"." $k) -}}
+    {{- end -}}
+    {{- if and (eq $k "nginx.ingress.kubernetes.io/proxy-buffering") (ne (lower $sv) "off") -}}
+      {{- fail "NET-01 SSE GATE: nginx.ingress.kubernetes.io/proxy-buffering must remain \"off\" so SSE streams are not buffered." -}}
+    {{- end -}}
+    {{- if and (or (eq $k "nginx.ingress.kubernetes.io/proxy-read-timeout") (eq $k "nginx.ingress.kubernetes.io/proxy-send-timeout")) (lt (int $sv) 60) -}}
+      {{- fail (printf "NET-01 SSE GATE: %s=%q is too short (<60s) and prematurely drops SSE connections." $k $sv) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $mergedAnnotations $k $sv -}}
+{{- end -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ include "aiops-agentmesh.fullname" . }}
   labels:
     {{- include "aiops-agentmesh.labels" . | nindent 4 }}
+  {{- if gt (len $mergedAnnotations) 0 }}
   annotations:
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    {{- with .Values.ingress.annotations }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
+    {{- toYaml $mergedAnnotations | nindent 4 }}
+  {{- end }}
 spec:
   {{- if .Values.ingress.className }}
   ingressClassName: {{ .Values.ingress.className }}
@@ -30,16 +68,16 @@ spec:
     - host: {{ .host | quote }}
       http:
         paths:
-          - path: /api
+          - path: {{ $apiPath }}
             pathType: Prefix
             backend:
               service:
                 name: {{ include "aiops-agentmesh.fullname" $ }}-backend-api
                 port:
                   number: {{ $.Values.backendApi.service.port }}
-          # /metrics is intentionally NOT exposed on external Ingress;
-          # Prometheus scrapes internal backend-api ClusterIP service :8016/metrics directly.
-          - path: /
+          # Prometheus metrics endpoint is intentionally isolated from external Ingress;
+          # Prometheus scrapes internal backend-api ClusterIP service :8016 directly.
+          - path: {{ $fePath }}
             pathType: Prefix
             backend:
               service:

@@ -1,14 +1,18 @@
 # Kubernetes & Helm Deployment Guide
 
-This guide covers production deployment, zero-downtime rolling upgrades, and one-command rollbacks for **AgentMesh AIOps Control Plane** using the Helm Chart at [`charts/aiops-agentmesh/`](../charts/aiops-agentmesh).
+This guide covers production deployment, Ingress Controller selection, zero-downtime rolling upgrades, and schema-aware rollbacks for **AgentMesh AIOps Control Plane** using the Helm Chart at [`charts/aiops-agentmesh/`](../charts/aiops-agentmesh).
 
-## 1. Prerequisites
+## 1. Prerequisites & Architectural Boundaries
 - Kubernetes `>= 1.27` and Helm `>= 3.14`
-- Managed or in-cluster **PostgreSQL 16** and **Redis 7** (with AOF persistence enabled)
-- Recommended: ExternalSecrets Operator / SealedSecrets (or a pre-created Kubernetes `Secret`) so credentials never live in `values.yaml` or shell history
+- **External / Pre-Provisioned Stateful Dependencies**: This Chart intentionally deploys stateless control-plane workloads (`backend-api`, `backend-worker`, `backend-relay`, `frontend`) and expects a managed or pre-provisioned **PostgreSQL 16** and **Redis 7** (with AOF persistence enabled). Chart renders/installs fail closed if neither `secrets.existingSecret` nor `secrets.databaseUrl` + `secrets.redisUrl` is supplied.
+- **Ingress Controller Lifecycle Notice**:
+  - Kubernetes community `ingress-nginx` retired on **2026-03-24** and is **no longer recommended for new production deployments** (note: this retirement applies to the Kubernetes community `ingress-nginx` controller, NOT the Nginx web server used inside the `frontend` container).
+  - By default, `ingress.controllerType` is set to **`traefik`** (`ingress.className: traefik`), an actively maintained CNCF/cloud-native Ingress Controller with native HTTP/1.1 & SSE unbuffered streaming.
+  - Clusters still migrating away from community `ingress-nginx` must explicitly opt in via `--set ingress.controllerType=ingress-nginx-legacy --set ingress.className=nginx`. For Kubernetes Gateway API or enterprise gateways, set `ingress.controllerType=custom` or attach `HTTPRoute` directly to the internal `ClusterIP` Services.
+- **Prometheus `/metrics` Isolation**: External Ingress strictly forbids `/metrics` exposure and `backendApi.service.type` is locked to `ClusterIP`. Prometheus scrapes `backend-api:8016/metrics` strictly over the cluster-internal network.
 
 ## 2. Provision Production Secret (`existingSecret` Recommended)
-Create a Kubernetes `Secret` in the target namespace before running `helm install`:
+Create a Kubernetes `Secret` in the target namespace before running `helm install` so credentials never appear in `values.yaml` or shell history:
 
 ```bash
 kubectl create namespace aiops-prod
@@ -24,7 +28,7 @@ kubectl -n aiops-prod create secret generic aiops-prod-secrets \
 ```
 
 ## 3. Initial Install (`helm install`)
-The chart automatically runs a `pre-install,pre-upgrade` Helm Hook Job (`alembic upgrade head`) before starting or rolling application pods:
+The chart runs a `pre-install,pre-upgrade` Helm Hook Job (`alembic upgrade head`, serialized via PostgreSQL session advisory lock `pg_advisory_lock`) before starting application pods, while `RUN_DB_MIGRATIONS_ON_STARTUP="false"` prevents multi-replica API pods from racing schema migrations at container boot:
 
 ```bash
 helm install aiops charts/aiops-agentmesh \
@@ -35,6 +39,8 @@ helm install aiops charts/aiops-agentmesh \
   --set backendApi.pdb.enabled=true \
   --set backendWorker.pdb.enabled=true \
   --set ingress.enabled=true \
+  --set ingress.controllerType=traefik \
+  --set ingress.className=traefik \
   --set ingress.hosts[0].host=aiops.corp.internal \
   --atomic \
   --timeout 5m
@@ -51,9 +57,7 @@ kubectl -n aiops-prod get pods,svc,hpa,pdb,ingress
 ```
 
 ## 4. Zero-Downtime Rolling Upgrade (`helm upgrade --atomic`)
-`backend-api` and `frontend` enforce `maxUnavailable: 0, maxSurge: 1` with HTTP readiness/liveness probes, while `backend-worker` and `backend-relay` enforce `terminationGracePeriodSeconds: 30` so in-flight agent tasks drain gracefully on `SIGTERM`.
-
-Use `--atomic` so any failed Alembic migration Hook or unhealthy pod automatically rolls back to the previous healthy revision:
+`backend-api` and `frontend` enforce `maxUnavailable: 0, maxSurge: 1` with split HTTP `/api/v1/health/ready` and `/api/v1/health/live` probes, while `backend-worker` and `backend-relay` enforce `terminationGracePeriodSeconds: 30` so in-flight agent tasks drain gracefully on `SIGTERM`.
 
 ```bash
 helm upgrade aiops charts/aiops-agentmesh \
@@ -74,13 +78,13 @@ kubectl -n aiops-prod rollout status deployment/aiops-aiops-agentmesh-backend-re
 kubectl -n aiops-prod rollout status deployment/aiops-aiops-agentmesh-frontend --timeout=180s
 ```
 
-## 5. Fast Version Rollback (`helm rollback`)
-Inspect release history and roll back to a known-good revision:
+## 5. Application Rollback & Database Schema Compatibility (`helm rollback`)
+> **IMPORTANT — Schema Rollback Boundary**: `helm rollback` rolls back Kubernetes workload manifests and container image versions, **NOT PostgreSQL schema migrations** (it does NOT automatically run `alembic downgrade`). All Alembic migrations must follow the **Expand / Contract** forward-compatible pattern; if a breaking schema rollback is ever required, execute controlled database PITR or manual `alembic downgrade` per DBA runbook before rolling back workloads.
 
 ```bash
 helm -n aiops-prod history aiops
 
-# Roll back to revision 1 (or the previous stable revision)
+# Roll back application workloads to revision 1 (or the previous stable revision)
 helm -n aiops-prod rollback aiops 1 --wait --timeout 5m
 
 # Re-verify all Deployments converged cleanly
@@ -92,13 +96,14 @@ kubectl -n aiops-prod rollout status deployment/aiops-aiops-agentmesh-frontend
 
 ## 6. Local Chart Lint & Template Verification
 ```bash
-helm lint charts/aiops-agentmesh --strict
-helm template aiops charts/aiops-agentmesh
+helm lint charts/aiops-agentmesh --strict --set secrets.existingSecret=aiops-prod-secrets
+helm template aiops charts/aiops-agentmesh --set secrets.existingSecret=aiops-prod-secrets
 helm template aiops charts/aiops-agentmesh \
   --set secrets.existingSecret=aiops-prod-secrets \
   --set backendApi.hpa.enabled=true \
   --set backendWorker.hpa.enabled=true \
   --set backendApi.pdb.enabled=true \
   --set backendWorker.pdb.enabled=true \
-  --set ingress.enabled=true
+  --set ingress.enabled=true \
+  --set ingress.controllerType=traefik
 ```
