@@ -1,4 +1,4 @@
-FROM python:3.12-alpine3.21 AS builder
+FROM python:3.12-alpine3.24 AS builder
 
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
 
@@ -24,7 +24,7 @@ RUN python -m venv /opt/venv \
     && /opt/venv/bin/python -m pip uninstall -y pip setuptools wheel
 
 
-FROM python:3.12-alpine3.21 AS runtime
+FROM python:3.12-alpine3.24 AS runtime
 
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \

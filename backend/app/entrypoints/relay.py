@@ -16,6 +16,12 @@ from app.agents.reliability import OutboxRelay
 from app.agents.trajectory_consumer import TrajectoryStreamConsumer
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker
+from app.entrypoints.heartbeat import (
+    DEFAULT_HEARTBEAT_MAX_AGE_SECONDS,
+    DEFAULT_RELAY_HEARTBEAT_FILE,
+    check_heartbeat_freshness,
+    touch_heartbeat,
+)
 from app.observability.logging import configure_json_logging
 from app.observability.telemetry import init_telemetry, shutdown_telemetry
 from app.redis_bus.events import RedisEventBus
@@ -62,12 +68,14 @@ async def run_relay_service(
     redis_client = aioredis.from_url(resolved_redis, decode_responses=True)
     redis_bus = RedisEventBus(redis_client)
 
+    heartbeat_file = os.environ.get("RELAY_HEARTBEAT_FILE", DEFAULT_RELAY_HEARTBEAT_FILE)
     outbox_relay = OutboxRelay(
         session_factory=session_factory,
         redis_bus=redis_bus,
         batch_size=cfg.outbox_batch_size,
         poll_interval_seconds=cfg.outbox_poll_interval_seconds,
         max_retries=cfg.outbox_max_retries,
+        heartbeat_file=heartbeat_file,
     )
     trajectory_consumer = TrajectoryStreamConsumer(
         session_factory=session_factory,
@@ -86,6 +94,7 @@ async def run_relay_service(
             pass
 
     logger.info("Starting standalone relay & trajectory consumer=%s", resolved_consumer)
+    touch_heartbeat(heartbeat_file)
     outbox_relay.start()
     trajectory_consumer.start()
 
@@ -107,6 +116,10 @@ async def run_relay_service(
 
 
 def main() -> None:
+    if "--liveness" in sys.argv:
+        hb_path = os.environ.get("RELAY_HEARTBEAT_FILE", DEFAULT_RELAY_HEARTBEAT_FILE)
+        max_age = float(os.environ.get("HEARTBEAT_MAX_AGE_SECONDS", str(DEFAULT_HEARTBEAT_MAX_AGE_SECONDS)))
+        sys.exit(0 if check_heartbeat_freshness(hb_path, max_age_seconds=max_age) else 1)
     if "--healthcheck" in sys.argv:
         sys.exit(asyncio.run(run_healthcheck()))
     asyncio.run(run_relay_service())

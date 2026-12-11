@@ -49,12 +49,21 @@ spec:
             failureThreshold: {{ .Values.backendWorker.probes.readiness.failureThreshold }}
           livenessProbe:
             exec:
-              command: ["python", "-m", "app.entrypoints.worker", "--healthcheck"]
+              command:
+                - sh
+                - -c
+                - 'f={{ .Values.backendWorker.probes.liveness.heartbeatFile | default "/tmp/worker.heartbeat" }}; test -f "$f" && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -le {{ .Values.backendWorker.probes.liveness.heartbeatMaxAgeSeconds | default 60 }} ]'
             initialDelaySeconds: {{ .Values.backendWorker.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.backendWorker.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.backendWorker.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.backendWorker.probes.liveness.failureThreshold }}
+          volumeMounts:
+            - name: worker-tmp
+              mountPath: /tmp
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.backendWorker.resources | nindent 12 }}
+      volumes:
+        - name: worker-tmp
+          emptyDir: {}
