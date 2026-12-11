@@ -7,6 +7,7 @@ import hmac
 import inspect
 import json
 import logging
+from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -90,6 +91,21 @@ class ApprovalExpiredError(ConflictStateError):
 
 class PlanHashMismatchError(PermissionError):
     """Raised Fail-Closed when execution_plan_hash does not match the canonical plan."""
+
+
+class ExecutionInProgressError(ConflictStateError):
+    """Raised when an irreversible remediation is actively executing under a valid worker lease."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        lease_owner: str | None = None,
+        lease_expires_at: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.lease_owner = lease_owner
+        self.lease_expires_at = lease_expires_at
 
 
 def compute_execution_plan_hash(tool_name: str, action_plan: dict[str, Any]) -> str:
@@ -2058,17 +2074,35 @@ class AIOpsOrchestrator:
                                 .with_for_update()
                             )
                         ).scalar_one()
+                        now_exec_check = datetime.now(timezone.utc)
+                        lease_active = (
+                            exec_task.status == "RUNNING"
+                            and bool(exec_task.lease_owner)
+                            and exec_task.lease_expires_at is not None
+                            and exec_task.lease_expires_at > now_exec_check
+                        )
+                        if lease_active:
+                            raise ExecutionInProgressError(
+                                "Remediation execution is already in progress under an active worker lease; "
+                                "wait for the running worker to complete writeback.",
+                                lease_owner=exec_task.lease_owner,
+                                lease_expires_at=(
+                                    exec_task.lease_expires_at.isoformat()
+                                    if exec_task.lease_expires_at is not None
+                                    else None
+                                ),
+                            )
                         await self._escalate_executing_intent_unknown(
                             session,
                             incident,
                             exec_task,
                             approval,
                             pending_events,
-                            summary="Direct /execute refused re-execution of EXECUTING_INTENT write; escalated to NEEDS_HUMAN_REVIEW.",
+                            summary="Direct /execute refused re-execution of stale/expired EXECUTING_INTENT write; escalated to NEEDS_HUMAN_REVIEW.",
                         )
                         blocked_trace = pending_events[-1]
                         blocked_exc = PolicyViolationError(
-                            "Fail-Closed: irreversible execution intent already persisted; human verification required."
+                            "Fail-Closed: irreversible execution intent already persisted and worker lease expired; human verification required."
                         )
                         blackboard_copy = dict(incident.blackboard or {})
                     else:
@@ -2210,10 +2244,12 @@ class AgentWorker:
         orchestrator: AIOpsOrchestrator,
         worker_id: str = "worker-main",
         trajectory_consumer: "TrajectoryStreamConsumer | None" = None,
+        heartbeat_file: str | Path | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.worker_id = worker_id
         self.trajectory_consumer = trajectory_consumer
+        self.heartbeat_file = Path(heartbeat_file) if heartbeat_file is not None else None
         self._stop_event = asyncio.Event()
         self._wakeup_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -2241,6 +2277,8 @@ class AgentWorker:
         return processed
 
     async def _loop(self) -> None:
+        from app.entrypoints.heartbeat import touch_heartbeat
+
         self.orchestrator.register_worker_wakeup(self._wakeup_event)
         try:
             while not self._stop_event.is_set():
@@ -2248,6 +2286,8 @@ class AgentWorker:
                 try:
                     did_work = await self.orchestrator.process_one_task(self.worker_id)
                     if did_work:
+                        if self.heartbeat_file is not None:
+                            touch_heartbeat(self.heartbeat_file)
                         continue
                     from app.eval.engine import process_one_eval_run
 
@@ -2255,6 +2295,8 @@ class AgentWorker:
                         self.orchestrator.session_factory,
                         llm_provider=self.orchestrator.llm,
                     )
+                    if self.heartbeat_file is not None:
+                        touch_heartbeat(self.heartbeat_file)
                     if did_eval is not None:
                         continue
                 except Exception:

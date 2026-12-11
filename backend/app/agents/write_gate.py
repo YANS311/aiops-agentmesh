@@ -1,4 +1,8 @@
-"""Multi-replica Fail-Closed Emergency Write Stop control backed by PostgreSQL 16."""
+"""Multi-replica Fail-Closed Emergency Write Stop control backed by PostgreSQL 16.
+
+Schema creation and initial row seeding are managed exclusively by Alembic migration
+`0008_safety_write_controls` — runtime read/write paths MUST NEVER issue DDL.
+"""
 
 from __future__ import annotations
 
@@ -14,29 +18,29 @@ from app.observability.metrics import FAIL_CLOSED_BLOCKS_TOTAL
 
 logger = logging.getLogger(__name__)
 
-_ENSURE_TABLE_SQL = text(
-    """
-    CREATE TABLE IF NOT EXISTS safety_write_controls (
-        control_key TEXT PRIMARY KEY,
-        enabled BOOLEAN NOT NULL DEFAULT FALSE,
-        reason TEXT NOT NULL DEFAULT '',
-        updated_by TEXT NOT NULL DEFAULT 'system',
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-    )
-    """
-)
-
-
-async def ensure_write_stop_table(session: AsyncSession) -> None:
-    await session.execute(_ENSURE_TABLE_SQL)
-
 
 async def get_write_stop_state(session_factory: async_sessionmaker[AsyncSession]) -> dict[str, Any]:
-    """Read authoritative emergency write-stop flag from PG16. Fail-Closed on DB error."""
+    """Pure read-only lookup of authoritative emergency write-stop flag from PG16.
+
+    Fail-Closed whenever the control table is missing, unreadable, or lacks the
+    authoritative `'emergency_write_stop'` record.
+    """
     try:
         async with session_factory() as session:
-            await ensure_write_stop_table(session)
-            await session.commit()
+            exists = (
+                await session.execute(text("SELECT to_regclass('public.safety_write_controls')"))
+            ).scalar_one_or_none()
+            if exists is None:
+                logger.error(
+                    "Fail-Closed: safety_write_controls table is missing; treating write-stop as ACTIVE"
+                )
+                return {
+                    "enabled": True,
+                    "reason": "Fail-Closed fallback: authoritative safety_write_controls table is missing",
+                    "updated_by": "system",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "fail_closed_fallback": True,
+                }
             row = (
                 await session.execute(
                     text(
@@ -46,12 +50,15 @@ async def get_write_stop_state(session_factory: async_sessionmaker[AsyncSession]
                 )
             ).one_or_none()
             if row is None:
+                logger.error(
+                    "Fail-Closed: no authoritative emergency_write_stop row found; treating write-stop as ACTIVE"
+                )
                 return {
-                    "enabled": False,
-                    "reason": "",
+                    "enabled": True,
+                    "reason": "Fail-Closed fallback: authoritative emergency_write_stop record is missing",
                     "updated_by": "system",
-                    "updated_at": None,
-                    "fail_closed_fallback": False,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "fail_closed_fallback": True,
                 }
             return {
                 "enabled": bool(row.enabled),
@@ -78,10 +85,10 @@ async def set_write_stop_state(
     actor_id: str,
     reason: str = "",
 ) -> dict[str, Any]:
+    """Update authoritative emergency write-stop flag (requires Alembic-managed table)."""
     now = datetime.now(timezone.utc)
     async with session_factory() as session:
         async with session.begin():
-            await ensure_write_stop_table(session)
             await session.execute(
                 text(
                     """
@@ -148,7 +155,13 @@ async def assert_writes_allowed(session: AsyncSession, *, entrypoint: str) -> No
             f"Fail-Closed ({entrypoint}): unable to verify emergency write-stop state ({type(exc).__name__}); write blocked."
         ) from exc
 
-    if row is not None and bool(row.enabled):
+    if row is None:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EMERGENCY_WRITE_STOP_STORE_UNAVAILABLE").inc()
+        raise PolicyViolationError(
+            f"Fail-Closed ({entrypoint}): authoritative emergency_write_stop record is missing; write blocked."
+        )
+
+    if bool(row.enabled):
         FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EMERGENCY_WRITE_STOP_ACTIVE").inc()
         raise PolicyViolationError(
             f"Fail-Closed ({entrypoint}): Emergency Write Stop is ACTIVE "

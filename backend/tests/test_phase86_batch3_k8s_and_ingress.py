@@ -375,10 +375,9 @@ async def test_sre01_alembic_advisory_lock_and_dockerfile_startup_migration_togg
     assert "release_migration_advisory_lock_sync" in alembic_env_text
 
     # Real PostgreSQL concurrency proof: second connection blocks on pg_advisory_lock until first releases
-    db_url = os.environ.get(
-        "TEST_DATABASE_URL",
-        "postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/aiops_agentmesh_test",
-    )
+    from app.config import get_settings
+
+    db_url = os.environ.get("TEST_DATABASE_URL", get_settings().test_database_url)
     engine = create_async_engine(db_url)
     try:
         try:

@@ -27,6 +27,13 @@ def upgrade() -> None:
         )
         """
     )
+    op.execute(
+        """
+        INSERT INTO safety_write_controls (control_key, enabled, reason, updated_by)
+        VALUES ('emergency_write_stop', FALSE, 'initialized by migration 0008', 'system')
+        ON CONFLICT (control_key) DO NOTHING
+        """
+    )
 
 
 def downgrade() -> None:
