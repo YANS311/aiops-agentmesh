@@ -19,6 +19,12 @@ from app.agents.reliability import LeaseWatchdog, OutboxRelay
 from app.agents.tools import ToolRegistry
 from app.config import Settings, get_settings
 from app.db.base import create_engine_and_sessionmaker
+from app.entrypoints.heartbeat import (
+    DEFAULT_HEARTBEAT_MAX_AGE_SECONDS,
+    DEFAULT_WORKER_HEARTBEAT_FILE,
+    check_heartbeat_freshness,
+    touch_heartbeat,
+)
 from app.observability.clients import LokiClient, TempoClient
 from app.observability.logging import configure_json_logging
 from app.observability.telemetry import init_telemetry, shutdown_telemetry
@@ -104,7 +110,13 @@ async def run_worker_service(
         a2a_client=a2a_client,
         a2a_peer_urls=cfg.parsed_a2a_peer_urls(),
     )
-    worker = AgentWorker(orchestrator, worker_id=resolved_worker_id, trajectory_consumer=None)
+    heartbeat_file = os.environ.get("WORKER_HEARTBEAT_FILE", DEFAULT_WORKER_HEARTBEAT_FILE)
+    worker = AgentWorker(
+        orchestrator,
+        worker_id=resolved_worker_id,
+        trajectory_consumer=None,
+        heartbeat_file=heartbeat_file,
+    )
     watchdog = LeaseWatchdog(orchestrator, interval_seconds=cfg.watchdog_interval_seconds)
 
     shutdown_trigger = stop_event or asyncio.Event()
@@ -121,6 +133,7 @@ async def run_worker_service(
         cfg.tool_execution_mode,
         cfg.llm_provider,
     )
+    touch_heartbeat(heartbeat_file)
     watchdog.start()
     worker.start()
 
@@ -139,6 +152,10 @@ async def run_worker_service(
 
 
 def main() -> None:
+    if "--liveness" in sys.argv:
+        hb_path = os.environ.get("WORKER_HEARTBEAT_FILE", DEFAULT_WORKER_HEARTBEAT_FILE)
+        max_age = float(os.environ.get("HEARTBEAT_MAX_AGE_SECONDS", str(DEFAULT_HEARTBEAT_MAX_AGE_SECONDS)))
+        sys.exit(0 if check_heartbeat_freshness(hb_path, max_age_seconds=max_age) else 1)
     if "--healthcheck" in sys.argv:
         sys.exit(asyncio.run(run_healthcheck()))
     asyncio.run(run_worker_service())

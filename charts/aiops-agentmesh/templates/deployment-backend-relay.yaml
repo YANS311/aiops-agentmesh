@@ -47,12 +47,21 @@ spec:
             failureThreshold: {{ .Values.backendRelay.probes.readiness.failureThreshold }}
           livenessProbe:
             exec:
-              command: ["python", "-m", "app.entrypoints.relay", "--healthcheck"]
+              command:
+                - sh
+                - -c
+                - 'f={{ .Values.backendRelay.probes.liveness.heartbeatFile | default "/tmp/relay.heartbeat" }}; test -f "$f" && [ $(( $(date +%s) - $(stat -c %Y "$f") )) -le {{ .Values.backendRelay.probes.liveness.heartbeatMaxAgeSeconds | default 60 }} ]'
             initialDelaySeconds: {{ .Values.backendRelay.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.backendRelay.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.backendRelay.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.backendRelay.probes.liveness.failureThreshold }}
+          volumeMounts:
+            - name: relay-tmp
+              mountPath: /tmp
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
             {{- toYaml .Values.backendRelay.resources | nindent 12 }}
+      volumes:
+        - name: relay-tmp
+          emptyDir: {}

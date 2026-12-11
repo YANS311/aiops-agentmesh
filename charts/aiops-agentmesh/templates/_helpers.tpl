@@ -96,12 +96,15 @@ Secret name (prefers externally managed Secret)
 
 {{/*
 Secret name used by pre-install/pre-upgrade Migration Job Hook:
-- When secrets.existingSecret is provided, reuses that pre-provisioned Secret.
+- Prefers dedicated `secrets.migrationExistingSecret` (DDL/runtime privilege separation).
+- Falls back to `secrets.existingSecret` when provided.
 - Otherwise references the pre-install hook Secret (<fullname>-migration-secret, hook-weight -10)
   so DATABASE_URL is never exposed as plaintext in the Job Pod spec.
 */}}
 {{- define "aiops-agentmesh.migrationSecretName" -}}
-{{- if .Values.secrets.existingSecret -}}
+{{- if .Values.secrets.migrationExistingSecret -}}
+{{- .Values.secrets.migrationExistingSecret -}}
+{{- else if .Values.secrets.existingSecret -}}
 {{- .Values.secrets.existingSecret -}}
 {{- else -}}
 {{- printf "%s-migration-secret" (include "aiops-agentmesh.fullname" .) -}}
