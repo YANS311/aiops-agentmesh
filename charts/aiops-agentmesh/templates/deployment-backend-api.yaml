@@ -1,3 +1,4 @@
+{{- include "aiops-agentmesh.validateRequiredConfig" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,6 +22,8 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
+      serviceAccountName: {{ include "aiops-agentmesh.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
       terminationGracePeriodSeconds: {{ .Values.backendApi.terminationGracePeriodSeconds }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
@@ -44,7 +47,7 @@ spec:
                 name: {{ include "aiops-agentmesh.secretName" . }}
           readinessProbe:
             httpGet:
-              path: /api/v1/health/ready
+              path: {{ .Values.backendApi.probes.readiness.path | default "/api/v1/health/ready" }}
               port: http
             initialDelaySeconds: {{ .Values.backendApi.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.backendApi.probes.readiness.periodSeconds }}
@@ -52,7 +55,7 @@ spec:
             failureThreshold: {{ .Values.backendApi.probes.readiness.failureThreshold }}
           livenessProbe:
             httpGet:
-              path: /api/v1/health/live
+              path: {{ .Values.backendApi.probes.liveness.path | default "/api/v1/health/live" }}
               port: http
             initialDelaySeconds: {{ .Values.backendApi.probes.liveness.initialDelaySeconds }}
             periodSeconds: {{ .Values.backendApi.probes.liveness.periodSeconds }}

@@ -73,6 +73,17 @@ ConfigMap name
 {{- end }}
 
 {{/*
+ServiceAccount name
+*/}}
+{{- define "aiops-agentmesh.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "aiops-agentmesh.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Secret name (prefers externally managed Secret)
 */}}
 {{- define "aiops-agentmesh.secretName" -}}
@@ -80,5 +91,31 @@ Secret name (prefers externally managed Secret)
 {{- .Values.secrets.existingSecret -}}
 {{- else -}}
 {{- printf "%s-secrets" (include "aiops-agentmesh.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Secret name used by pre-install/pre-upgrade Migration Job Hook:
+- When secrets.existingSecret is provided, reuses that pre-provisioned Secret.
+- Otherwise references the pre-install hook Secret (<fullname>-migration-secret, hook-weight -10)
+  so DATABASE_URL is never exposed as plaintext in the Job Pod spec.
+*/}}
+{{- define "aiops-agentmesh.migrationSecretName" -}}
+{{- if .Values.secrets.existingSecret -}}
+{{- .Values.secrets.existingSecret -}}
+{{- else -}}
+{{- printf "%s-migration-secret" (include "aiops-agentmesh.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail-Closed deployment & security configuration validator (SRE-01 & NET-01).
+*/}}
+{{- define "aiops-agentmesh.validateRequiredConfig" -}}
+{{- if ne (.Values.backendApi.service.type | default "ClusterIP") "ClusterIP" -}}
+{{- fail "NET-01 SECURITY GATE: backendApi.service.type must remain ClusterIP so internal /metrics cannot be bypassed via NodePort or LoadBalancer." -}}
+{{- end -}}
+{{- if and (not .Values.secrets.existingSecret) (or (not .Values.secrets.databaseUrl) (not .Values.secrets.redisUrl)) -}}
+{{- fail "SRE-01 CONFIG GATE: Database/Redis secret configuration missing. Set 'secrets.existingSecret' (recommended) or pass both 'secrets.databaseUrl' and 'secrets.redisUrl'. Refusing to render silent empty DATABASE_URL." -}}
 {{- end -}}
 {{- end }}

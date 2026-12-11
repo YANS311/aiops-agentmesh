@@ -905,6 +905,58 @@ export default function App() {
                     </pre>
                   </div>
 
+                  {Array.isArray(detail.approval.action_plan?.approved_targets) && (
+                    <div
+                      data-testid="approved-targets-panel"
+                      className="rounded-lg bg-slate-950 border border-amber-500/30 p-3 mb-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-amber-300 font-medium mb-1.5">
+                        <span>
+                          授权目标绑定清单（共{' '}
+                          {String(
+                            detail.approval.action_plan?.approved_target_count ??
+                              detail.approval.action_plan.approved_targets.length
+                          )}{' '}
+                          个目标）
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          实例: {String(detail.approval.action_plan?.database_instance ?? 'N/A')} · 库:{' '}
+                          {String(detail.approval.action_plan?.database_name ?? 'N/A')}
+                        </span>
+                      </div>
+                      {detail.approval.action_plan.approved_targets.length === 0 ? (
+                        <div className="text-rose-300">
+                          当前未锁定任何可信授权目标（Fail-Closed：高危真实写操作将被拒绝）
+                        </div>
+                      ) : (
+                        <div className="space-y-1 font-mono text-[11px] text-slate-200">
+                          {(
+                            detail.approval.action_plan.approved_targets as Array<
+                              Record<string, unknown>
+                            >
+                          ).map((tgt, idx) => (
+                            <div
+                              key={idx}
+                              className="rounded bg-slate-900/80 border border-slate-800 px-2.5 py-1 flex flex-wrap gap-x-3 gap-y-0.5"
+                            >
+                              {tgt.pid !== undefined && <span>PID={String(tgt.pid)}</span>}
+                              {tgt.backend_start !== undefined && (
+                                <span>backend_start={String(tgt.backend_start)}</span>
+                              )}
+                              {tgt.application_name !== undefined && (
+                                <span>app={String(tgt.application_name)}</span>
+                              )}
+                              {tgt.usename !== undefined && <span>user={String(tgt.usename)}</span>}
+                              {tgt.target_resource !== undefined && (
+                                <span>resource={String(tgt.target_resource)}</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
                     <div>
                       <label className="block text-xs text-slate-400 mb-1">审批人</label>

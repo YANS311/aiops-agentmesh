@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from app.config import get_settings
 from app.db.base import Base
+from app.db.migration_lock import (
+    acquire_migration_advisory_lock_sync,
+    release_migration_advisory_lock_sync,
+)
 from app.db import models  # noqa: F401
 
 config = context.config
@@ -41,9 +45,21 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
-    with context.begin_transaction():
-        context.run_migrations()
+    acquire_migration_advisory_lock_sync(connection)
+    if connection.in_transaction():
+        connection.commit()
+    try:
+        context.configure(connection=connection, target_metadata=target_metadata)
+        with context.begin_transaction():
+            context.run_migrations()
+        if connection.in_transaction():
+            connection.commit()
+    finally:
+        if connection.in_transaction():
+            connection.rollback()
+        release_migration_advisory_lock_sync(connection)
+        if connection.in_transaction():
+            connection.commit()
 
 
 async def run_async_migrations() -> None:

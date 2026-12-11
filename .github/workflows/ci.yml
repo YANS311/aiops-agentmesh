@@ -141,8 +141,8 @@ jobs:
 
       - name: Lint and render Helm Chart (default + full HA/Ingress matrix)
         run: |
-          helm lint charts/aiops-agentmesh --strict
-          helm template aiops charts/aiops-agentmesh > /dev/null
+          helm lint charts/aiops-agentmesh --strict --set secrets.existingSecret=aiops-ci-secrets
+          helm template aiops charts/aiops-agentmesh --set secrets.existingSecret=aiops-ci-secrets > /dev/null
           helm template aiops charts/aiops-agentmesh \
             --set secrets.existingSecret=aiops-prod-secrets \
             --set backendApi.hpa.enabled=true \
@@ -205,7 +205,7 @@ jobs:
           format: "json"
           output: "trivy-backend.json"
           severity: "CRITICAL,HIGH"
-          ignore-unfixed: true
+          ignore-unfixed: false
           exit-code: "1"
 
       - name: Run Trivy scan on frontend Docker image
@@ -215,7 +215,7 @@ jobs:
           format: "json"
           output: "trivy-frontend.json"
           severity: "CRITICAL,HIGH"
-          ignore-unfixed: true
+          ignore-unfixed: false
           exit-code: "1"
 
       - name: Upload security scan report artifacts

@@ -117,13 +117,21 @@ async def set_write_stop_state(
 
 
 async def assert_writes_allowed(session: AsyncSession, *, entrypoint: str) -> None:
-    """Fail-Closed check invoked by ALL high-risk write entrypoints (API, Worker, Replay)."""
+    """Fail-Closed check invoked by ALL high-risk write entrypoints (PolicyGuard, API, Worker, Replay)."""
+    if session is None:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EMERGENCY_WRITE_STOP_STORE_UNAVAILABLE").inc()
+        raise PolicyViolationError(
+            f"Fail-Closed ({entrypoint}): missing DB session to verify emergency write-stop state; write blocked."
+        )
     try:
         exists = (
             await session.execute(text("SELECT to_regclass('public.safety_write_controls')"))
         ).scalar_one_or_none()
         if exists is None:
-            return
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EMERGENCY_WRITE_STOP_STORE_UNAVAILABLE").inc()
+            raise PolicyViolationError(
+                f"Fail-Closed ({entrypoint}): authoritative safety_write_controls table is missing; write blocked."
+            )
         row = (
             await session.execute(
                 text(
@@ -132,6 +140,8 @@ async def assert_writes_allowed(session: AsyncSession, *, entrypoint: str) -> No
                 )
             )
         ).one_or_none()
+    except PolicyViolationError:
+        raise
     except Exception as exc:
         FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="EMERGENCY_WRITE_STOP_STORE_UNAVAILABLE").inc()
         raise PolicyViolationError(

@@ -1,12 +1,18 @@
 # Default values for aiops-agentmesh.
 # Production deployments MUST supply real secrets via `secrets.existingSecret`
-# (recommended: ExternalSecrets Operator / SealedSecrets) or `--set` at deploy time.
+# (recommended: ExternalSecrets Operator / SealedSecrets) or explicit `secrets.databaseUrl`
+# and `secrets.redisUrl` at deploy time.
 
 nameOverride: ""
 fullnameOverride: ""
 
 global:
   imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  automountServiceAccountToken: false
 
 image:
   backend:
@@ -35,6 +41,7 @@ securityContext:
 config:
   APP_ENV: "production"
   AUTO_INIT_DB: "false"
+  RUN_DB_MIGRATIONS_ON_STARTUP: "false"
   EMBEDDED_WORKERS: "false"
   ENABLE_FAULT_INJECTION: "false"
   TOOL_EXECUTION_MODE: "live"
@@ -53,9 +60,9 @@ config:
   A2A_TIMEOUT_SECONDS: "5.0"
 
 # Sensitive configuration — NEVER hardcode production credentials in values.yaml.
-# Recommended: set `secrets.existingSecret` to a pre-provisioned Kubernetes Secret
-# containing keys: DATABASE_URL, REDIS_URL, RBAC_VIEWER_TOKEN, RBAC_APPROVER_TOKEN,
-# ALERTMANAGER_WEBHOOK_SECRET, LLM_API_KEY, A2A_AUTH_TOKEN.
+# Required at deploy/render time: set `secrets.existingSecret` to a pre-provisioned Kubernetes Secret
+# (keys: DATABASE_URL, REDIS_URL, RBAC_VIEWER_TOKEN, RBAC_APPROVER_TOKEN, ALERTMANAGER_WEBHOOK_SECRET,
+# LLM_API_KEY, A2A_AUTH_TOKEN), OR pass `secrets.databaseUrl` and `secrets.redisUrl` explicitly.
 secrets:
   existingSecret: ""
   databaseUrl: ""
@@ -91,13 +98,14 @@ backendApi:
     type: ClusterIP
     port: 8016
   probes:
-    path: /api/v1/health
     readiness:
+      path: /api/v1/health/ready
       initialDelaySeconds: 5
       periodSeconds: 10
       timeoutSeconds: 3
       failureThreshold: 3
     liveness:
+      path: /api/v1/health/live
       initialDelaySeconds: 15
       periodSeconds: 15
       timeoutSeconds: 3
@@ -131,12 +139,12 @@ backendWorker:
     readiness:
       initialDelaySeconds: 10
       periodSeconds: 15
-      timeoutSeconds: 5
+      timeoutSeconds: 10
       failureThreshold: 3
     liveness:
       initialDelaySeconds: 20
       periodSeconds: 20
-      timeoutSeconds: 5
+      timeoutSeconds: 10
       failureThreshold: 3
   resources:
     requests:
@@ -155,6 +163,8 @@ backendWorker:
     enabled: false
     minAvailable: 1
 
+# NOTE: exec-based `--healthcheck` boots a full Python interpreter; measured ~9s in a 500m-CPU-limited
+# kind pod (Phase 8.6 Batch 3 L3), so probe timeouts must exceed that or kubelet restart-loops the pod.
 backendRelay:
   replicaCount: 1
   terminationGracePeriodSeconds: 30
@@ -167,12 +177,12 @@ backendRelay:
     readiness:
       initialDelaySeconds: 10
       periodSeconds: 15
-      timeoutSeconds: 5
+      timeoutSeconds: 15
       failureThreshold: 3
     liveness:
       initialDelaySeconds: 20
       periodSeconds: 20
-      timeoutSeconds: 5
+      timeoutSeconds: 15
       failureThreshold: 3
   resources:
     requests:
@@ -213,12 +223,17 @@ frontend:
       cpu: 250m
       memory: 256Mi
 
+# Ingress configuration:
+# Defaults to actively maintained Traefik Ingress Controller ("traefik").
+# Kubernetes community ingress-nginx retired on 2026-03-24; clusters not yet migrated
+# must explicitly set `controllerType: ingress-nginx-legacy` and `className: nginx`.
 ingress:
   enabled: false
-  className: nginx
-  annotations:
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  controllerType: traefik
+  className: traefik
+  apiPath: /api
+  frontendPath: /
+  annotations: {}
   hosts:
     - host: aiops.example.internal
   tls: []

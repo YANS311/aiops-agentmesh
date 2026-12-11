@@ -12,10 +12,10 @@ permissions:
 
 jobs:
   build-and-push-images:
-    name: Build & Push Docker Images (GHCR)
+    name: Build Once, Scan & Promote Docker Images (GHCR)
     runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - component: backend
@@ -52,64 +52,101 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
 
-      - name: Build local candidate ${{ matrix.component }} image for pre-release scan
+      - name: Build single candidate ${{ matrix.component }} image with final OCI labels (no push)
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
           load: true
           push: false
+          provenance: false
           tags: aiops-candidate-${{ matrix.component }}:${{ github.sha }}
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: ${{ matrix.build_args }}
           cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
 
-      - name: Gate release with Trivy vulnerability scan on candidate ${{ matrix.component }} image
+      - name: Capture immutable Image Config Digest of built candidate
+        id: candidate
+        run: |
+          IMAGE_ID=$(docker image inspect --format '{{.Id}}' "aiops-candidate-${{ matrix.component }}:${{ github.sha }}")
+          echo "image_id=${IMAGE_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Gate release with strict Trivy scan on candidate ${{ matrix.component }} image
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: "aiops-candidate-${{ matrix.component }}:${{ github.sha }}"
           format: "json"
           output: "trivy-cd-${{ matrix.component }}.json"
           severity: "CRITICAL,HIGH"
-          ignore-unfixed: true
+          ignore-unfixed: false
           exit-code: "1"
 
-      - name: Push verified ${{ matrix.component }} image to GHCR
-        id: push
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: ${{ matrix.build_args }}
-          cache-from: type=gha,scope=${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
-
-      - name: Record immutable image digest and scan attestation
-        if: always()
-        run: |
-          cat <<EOF > "image-attestation-${{ matrix.component }}.json"
-          {
-            "component": "${{ matrix.component }}",
-            "git_sha": "${{ github.sha }}",
-            "run_id": "${{ github.run_id }}",
-            "image_digest": "${{ steps.push.outputs.digest }}",
-            "scanner": "aquasecurity/trivy-action@v0.36.0",
-            "scan_report": "trivy-cd-${{ matrix.component }}.json",
-            "timestamp_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          }
-          EOF
-
-      - name: Upload CD scan report and digest attestation
+      - name: Archive diagnostic Trivy scan report (runs even on blocked build)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cd-security-attestation-${{ matrix.component }}
+          name: cd-trivy-diagnostic-${{ matrix.component }}
+          path: trivy-cd-${{ matrix.component }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Verify Trivy report & candidate Image Config Digest integrity before promotion
+        run: |
+          CURRENT_ID=$(docker image inspect --format '{{.Id}}' "aiops-candidate-${{ matrix.component }}:${{ github.sha }}")
+          python3 scripts/verify_cd_release_gate.py \
+            --mode pre-push \
+            --component "${{ matrix.component }}" \
+            --trivy-report "trivy-cd-${{ matrix.component }}.json" \
+            --expected-image-id "${{ steps.candidate.outputs.image_id }}" \
+            --current-image-id "${CURRENT_ID}"
+
+      - name: Promote and push the exact scanned ${{ matrix.component }} artifact (zero rebuild)
+        id: promote
+        env:
+          CANDIDATE_REF: aiops-candidate-${{ matrix.component }}:${{ github.sha }}
+          TARGET_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          FIRST_TAG=""
+          while IFS= read -r TAG; do
+            [ -z "$TAG" ] && continue
+            docker tag "$CANDIDATE_REF" "$TAG"
+            docker push "$TAG"
+            if [ -z "$FIRST_TAG" ]; then
+              FIRST_TAG="$TAG"
+            fi
+          done <<< "$TARGET_TAGS"
+
+          if [ -z "$FIRST_TAG" ]; then
+            echo "No target tags produced by metadata-action" >&2
+            exit 1
+          fi
+
+          PUSHED_CONFIG_ID=$(docker image inspect --format '{{.Id}}' "$FIRST_TAG")
+          MANIFEST_DIGEST=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$FIRST_TAG" | grep '^ghcr.io/' | head -n1)
+
+          python3 scripts/verify_cd_release_gate.py \
+            --mode write-attestation \
+            --component "${{ matrix.component }}" \
+            --git-sha "${{ github.sha }}" \
+            --run-id "${{ github.run_id }}" \
+            --platforms "linux/amd64" \
+            --trivy-report "trivy-cd-${{ matrix.component }}.json" \
+            --image-config-digest "${PUSHED_CONFIG_ID}" \
+            --registry-manifest-digest "${MANIFEST_DIGEST}" \
+            --mutable-tags "${TARGET_TAGS}" \
+            --output "image-attestation-${{ matrix.component }}.json"
+
+      - name: Upload verified release attestation bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: cd-release-attestation-${{ matrix.component }}
           path: |
             trivy-cd-${{ matrix.component }}.json
             image-attestation-${{ matrix.component }}.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 90
 
   publish-release:
@@ -121,6 +158,21 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download verified backend & frontend release attestations
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cd-release-attestation-*
+          path: ./release-attestations
+          merge-multiple: true
+
+      - name: Verify immutable release attestations & scan reports before publishing Release
+        run: |
+          python3 scripts/verify_cd_release_gate.py \
+            --mode verify-release \
+            --attestations-dir ./release-attestations \
+            --required-components backend,frontend \
+            --expected-git-sha "${{ github.sha }}"
 
       - name: Validate production & observability compose manifests
         env:
@@ -136,20 +188,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
-          OWNER_LOWER: ${{ github.repository_owner }}
         run: |
-          OWNER_LC=$(echo "$OWNER_LOWER" | tr '[:upper:]' '[:lower:]')
+          BE_DIGEST=$(python3 -c "import json; print(json.load(open('release-attestations/image-attestation-backend.json'))['registry_manifest_digest'])")
+          FE_DIGEST=$(python3 -c "import json; print(json.load(open('release-attestations/image-attestation-frontend.json'))['registry_manifest_digest'])")
           NOTES_FILE=$(mktemp)
           cat <<EOF > "$NOTES_FILE"
           ## AgentMesh AIOps Control Plane \`${TAG_NAME}\`
 
-          ### Container Images (GHCR)
-          - **Backend (API / Worker / Relay)**: \`ghcr.io/${OWNER_LC}/aiops-agentmesh-backend:${TAG_NAME#v}\`
-          - **Frontend (Nginx + React SPA)**: \`ghcr.io/${OWNER_LC}/aiops-agentmesh-frontend:${TAG_NAME#v}\`
+          ### Immutable Container Artifacts (GHCR Manifest Digests)
+          - **Backend (API / Worker / Relay)**: \`${BE_DIGEST}\`
+          - **Frontend (Nginx + React SPA)**: \`${FE_DIGEST}\`
 
-          ### Verification Summary
-          - Full CI verified against real **PostgreSQL 16** + **Redis 7** + **Node 20** (54/54 pytest, Alembic \`0001 -> 0004\`, \`tsc -b && vite build\`, Gitleaks scan).
-          - Production & Observability overlay manifests attached: \`docker-compose.prod.yml\` and \`docker-compose.observability.yml\` (OTel Collector + Loki + Tempo + Prometheus + Alertmanager + Grafana).
+          ### Supply-Chain & Verification Summary
+          - Enforced **Build Once, Scan Once, Promote the Same Artifact** with Trivy (\`CRITICAL,HIGH\`, \`ignore-unfixed: false\`, \`exit-code: 1\`).
+          - Production & Observability overlay manifests attached: \`docker-compose.prod.yml\` and \`docker-compose.observability.yml\`.
           EOF
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then

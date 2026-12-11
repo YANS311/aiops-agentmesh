@@ -89,7 +89,20 @@ async def test_whitelist_guard_rejects_non_whitelisted_and_control_plane_pids(
     )
     try:
         bystander_pid = int(await bystander.fetchval("SELECT pg_backend_pid()"))
+        bystander_start = await bystander.fetchval(
+            "SELECT backend_start FROM pg_stat_activity WHERE pid = $1", bystander_pid
+        )
         self_pid = int((await db_session.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+        self_meta = (
+            await db_session.execute(
+                text(
+                    "SELECT current_database() AS db_name, backend_start "
+                    "FROM pg_stat_activity WHERE pid = :pid"
+                ),
+                {"pid": self_pid},
+            )
+        ).one()
+        db_name = str(self_meta.db_name)
 
         registry = ToolRegistry(
             execution_mode="live",
@@ -127,7 +140,14 @@ async def test_whitelist_guard_rejects_non_whitelisted_and_control_plane_pids(
                     "db_session": db_session,
                     "enable_live_remediation": True,
                     "live_remediation_allowed_app_name": TARGET_APP_NAME,
-                    "target_pids": [bystander_pid],
+                    "approved_targets": [
+                        {
+                            "database_name": db_name,
+                            "pid": bystander_pid,
+                            "backend_start": bystander_start.isoformat(),
+                        }
+                    ],
+                    "approved_target_count": 1,
                 },
                 approval=approval,
             )
@@ -142,7 +162,14 @@ async def test_whitelist_guard_rejects_non_whitelisted_and_control_plane_pids(
                     "db_session": db_session,
                     "enable_live_remediation": True,
                     "live_remediation_allowed_app_name": TARGET_APP_NAME,
-                    "target_pids": [self_pid],
+                    "approved_targets": [
+                        {
+                            "database_name": db_name,
+                            "pid": self_pid,
+                            "backend_start": self_meta.backend_start.isoformat(),
+                        }
+                    ],
+                    "approved_target_count": 1,
                 },
                 approval=approval,
             )

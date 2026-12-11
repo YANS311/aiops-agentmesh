@@ -9,6 +9,7 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.a2a.client import A2AClient, A2AClientError
 from app.a2a.models import A2ATaskRequest
@@ -62,14 +63,30 @@ def _query_service_error_logs(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def _inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
+    pids = [31042, 31088, 31109]
     return {
         "evidence_source": EvidenceSource.MOCK.value,
         "source": "pg16-mock",
+        "database_instance": "mock-pg16:5432",
+        "database_name": "aiops_mesh",
         "total_connections": 200,
         "max_connections": 200,
         "idle_in_transaction_count": 14,
         "oldest_idle_tx_seconds": 384,
-        "suspect_pids": [31042, 31088, 31109],
+        "suspect_pids": pids,
+        "candidate_targets": [
+            {
+                "instance_id": "mock-pg16:5432",
+                "database_name": "aiops_mesh",
+                "pid": pid,
+                "backend_start": "2026-12-07T00:00:00+00:00",
+                "application_name": str(
+                    ctx.get("live_remediation_allowed_app_name") or DEFAULT_LIVE_REMEDIATION_APP_NAME
+                ),
+                "usename": "target_order_user",
+            }
+            for pid in pids
+        ],
     }
 
 
@@ -85,13 +102,29 @@ def _query_slow_sql_logs(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 def _inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
+    pids = [41892, 41907]
     return {
         "evidence_source": EvidenceSource.MOCK.value,
         "source": "pg_locks-mock",
-        "blocking_pids": [41892, 41907],
+        "database_instance": "mock-pg16:5432",
+        "database_name": "aiops_mesh",
+        "blocking_pids": pids,
         "wait_event_type": "Lock",
         "lock_mode": "ExclusiveLock",
         "blocked_relation": "orders_ledger",
+        "candidate_targets": [
+            {
+                "instance_id": "mock-pg16:5432",
+                "database_name": "aiops_mesh",
+                "pid": pid,
+                "backend_start": "2026-12-07T00:00:00+00:00",
+                "application_name": str(
+                    ctx.get("live_remediation_allowed_app_name") or DEFAULT_LIVE_REMEDIATION_APP_NAME
+                ),
+                "usename": "target_order_user",
+            }
+            for pid in pids
+        ],
     }
 
 
@@ -121,6 +154,69 @@ def _inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+async def _collect_live_pg_remediation_targets(
+    session: AsyncSession,
+    allowed_app: str,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Read-only collector for trusted PG16 candidate remediation target identities."""
+    meta = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    current_database() AS db_name,
+                    COALESCE(host(inet_server_addr()), 'local') || ':' ||
+                        COALESCE(inet_server_port()::text, current_setting('port')) AS instance_id
+                """
+            )
+        )
+    ).one()
+    db_name = str(meta.db_name)
+    instance_id = str(meta.instance_id)
+
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    a.pid AS pid,
+                    a.backend_start AS backend_start,
+                    COALESCE(a.application_name, '') AS application_name,
+                    COALESCE(a.usename, '') AS usename
+                FROM pg_stat_activity a
+                LEFT JOIN pg_roles r ON r.rolname = a.usename
+                WHERE a.application_name = :app_name
+                  AND a.pid <> pg_backend_pid()
+                  AND COALESCE(r.rolsuper, true) = false
+                  AND (
+                      a.state = 'idle in transaction'
+                      OR EXISTS (
+                          SELECT 1 FROM pg_stat_activity w
+                          WHERE a.pid = ANY(pg_blocking_pids(w.pid))
+                      )
+                  )
+                ORDER BY a.pid ASC
+                LIMIT 20
+                """
+            ),
+            {"app_name": allowed_app},
+        )
+    ).all()
+
+    targets = [
+        {
+            "instance_id": instance_id,
+            "database_name": db_name,
+            "pid": int(r.pid),
+            "backend_start": r.backend_start.isoformat() if r.backend_start else "",
+            "application_name": str(r.application_name),
+            "usename": str(r.usename),
+        }
+        for r in rows
+    ]
+    return instance_id, db_name, targets
+
+
 async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
     session = ctx.get("db_session")
     if session is None:
@@ -138,9 +234,13 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
             "idle_in_transaction_count": None,
             "oldest_idle_tx_seconds": None,
             "suspect_pids": [],
+            "candidate_targets": [],
             "degraded_reason": "No live PG16 session provided; returning empty telemetry without mock fabrication.",
         }
 
+    allowed_app = str(
+        ctx.get("live_remediation_allowed_app_name") or DEFAULT_LIVE_REMEDIATION_APP_NAME
+    ).strip()
     try:
         max_conn_raw = (await session.execute(text("SHOW max_connections"))).scalar_one()
         row = (
@@ -176,6 +276,9 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
                 )
             )
         ).scalars().all()
+        instance_id, db_name, candidate_targets = await _collect_live_pg_remediation_targets(
+            session, allowed_app
+        )
     except Exception as exc:
         logger.warning("Live PG16 pg_stat_activity probe failed: %s", exc)
         return {
@@ -192,6 +295,7 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
             "idle_in_transaction_count": None,
             "oldest_idle_tx_seconds": None,
             "suspect_pids": [],
+            "candidate_targets": [],
             "degraded_reason": f"PG16 probe error: {type(exc).__name__}",
         }
 
@@ -203,12 +307,15 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
         "evidence_source": EvidenceSource.LIVE.value,
         "probe_available": True,
         "source": "pg16-live:pg_stat_activity",
+        "database_instance": instance_id,
+        "database_name": db_name,
         "total_connections": int(row.total_connections),
         "active_connections": int(row.active_connections),
         "max_connections": int(str(max_conn_raw)),
         "idle_in_transaction_count": int(row.idle_in_tx),
         "oldest_idle_tx_seconds": round(float(row.oldest_idle_tx_seconds), 2),
         "suspect_pids": [int(p) for p in pids],
+        "candidate_targets": candidate_targets,
     }
 
 
@@ -226,6 +333,7 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             "total_locks": None,
             "waiting_locks": None,
             "blocking_pids": [],
+            "candidate_targets": [],
             "wait_event_type": "Unknown",
             "lock_mode": None,
             "lock_modes": {},
@@ -233,6 +341,9 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             "degraded_reason": "No live PG16 session provided; returning empty telemetry without mock fabrication.",
         }
 
+    allowed_app = str(
+        ctx.get("live_remediation_allowed_app_name") or DEFAULT_LIVE_REMEDIATION_APP_NAME
+    ).strip()
     try:
         row = (
             await session.execute(
@@ -271,6 +382,9 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
                 )
             )
         ).all()
+        instance_id, db_name, candidate_targets = await _collect_live_pg_remediation_targets(
+            session, allowed_app
+        )
     except Exception as exc:
         logger.warning("Live PG16 pg_locks probe failed: %s", exc)
         return {
@@ -284,6 +398,7 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             "total_locks": None,
             "waiting_locks": None,
             "blocking_pids": [],
+            "candidate_targets": [],
             "wait_event_type": "Unknown",
             "lock_mode": None,
             "lock_modes": {},
@@ -299,9 +414,12 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
         "evidence_source": EvidenceSource.LIVE.value,
         "probe_available": True,
         "source": "pg16-live:pg_locks",
+        "database_instance": instance_id,
+        "database_name": db_name,
         "total_locks": int(row.total_locks),
         "waiting_locks": int(row.waiting_locks),
         "blocking_pids": [int(p) for p in blocking_rows],
+        "candidate_targets": candidate_targets,
         "wait_event_type": "Lock" if int(row.waiting_locks) > 0 else "None",
         "lock_mode": modes[0][0] if modes else "AccessShareLock",
         "lock_modes": {str(m): int(c) for m, c in modes},
@@ -635,14 +753,15 @@ async def _live_pg_terminate_whitelisted_backends(
     tool_name: str,
     fallback_sync_fn: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
-    """Controlled real PG16 `pg_terminate_backend(pid)` with strict Fail-Closed whitelist guard.
+    """Controlled real PG16 `pg_terminate_backend(pid)` with strict Fail-Closed target & whitelist guard.
 
-    Requires ENABLE_LIVE_REMEDIATION=true. Before terminating ANY PID, queries `pg_stat_activity`
-    + `pg_roles` and enforces ALL 4 invariants:
-      1. `application_name == allowed_app_name` (default `'target_order_svc'`)
-      2. `pid != pg_backend_pid()` (never terminate own control-plane session)
-      3. `rolsuper IS FALSE` (never terminate superuser / admin connections)
-      4. `state == 'idle in transaction'` OR session is actively blocking another query
+    Requires ENABLE_LIVE_REMEDIATION=true AND non-empty hash-bound `approved_targets` +
+    `approved_target_count`. Dynamic target discovery or untrusted `target_pids` fallback is
+    strictly forbidden (SEC-01).
+
+    Residual TOCTOU boundary: PostgreSQL `pg_terminate_backend(pid)` accepts only an integer PID,
+    so a microsecond-scale TOCTOU window remains between querying `pg_stat_activity` (`pid` +
+    `backend_start`) and calling `pg_terminate_backend(pid)` within PostgreSQL.
     """
     if not bool(ctx.get("enable_live_remediation", False)):
         return fallback_sync_fn(ctx)
@@ -657,95 +776,78 @@ async def _live_pg_terminate_whitelisted_backends(
         ctx.get("live_remediation_allowed_app_name") or DEFAULT_LIVE_REMEDIATION_APP_NAME
     ).strip()
 
-    # 0. SEC-01 Strict Approved Target Binding (db_name, pid, backend_start, target_count)
+    # 1. SEC-01 Mandatory Approved Target Binding (NO fallback to target_pids/blackboard/auto-discovery)
     approved_targets = ctx.get("approved_targets")
     approved_target_count = ctx.get("approved_target_count")
+    if not isinstance(approved_targets, list) or not approved_targets:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="MISSING_APPROVED_TARGETS").inc()
+        raise PolicyViolationError(
+            f"Fail-Closed: `{tool_name}` requires non-empty hash-bound `approved_targets`; "
+            "dynamic target discovery is forbidden."
+        )
+    if approved_target_count is None or int(approved_target_count) != len(approved_targets):
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_COUNT_MISMATCH").inc()
+        raise PolicyViolationError(
+            f"Fail-Closed: approved target_count={approved_target_count} does not match "
+            f"provided approved_targets length={len(approved_targets)}; re-approval required."
+        )
+
+    ctx_allowed_op = str(ctx.get("allowed_operation") or "").strip()
+    if ctx_allowed_op and ctx_allowed_op != tool_name:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_OPERATION_MISMATCH").inc()
+        raise PolicyViolationError(
+            f"Fail-Closed: approved allowed_operation={ctx_allowed_op!r} does not permit `{tool_name}`."
+        )
+
+    live_instance_id, current_db, live_candidates = await _collect_live_pg_remediation_targets(
+        session, allowed_app
+    )
+
+    candidate_pids: list[int] = []
     expected_backend_starts: dict[int, str] = {}
-    if isinstance(approved_targets, list) and approved_targets:
-        if approved_target_count is not None and len(approved_targets) != int(approved_target_count):
-            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_COUNT_MISMATCH").inc()
+    expected_usenames: dict[int, str] = {}
+    expected_apps: dict[int, str] = {}
+
+    for item in approved_targets:
+        if not isinstance(item, dict):
+            raise PolicyViolationError("Fail-Closed: malformed approved_targets entry.")
+        t_op = str(item.get("allowed_operation") or "").strip()
+        if t_op and t_op != tool_name:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_OPERATION_MISMATCH").inc()
             raise PolicyViolationError(
-                f"Fail-Closed: approved target_count={approved_target_count} does not match "
-                f"provided approved_targets length={len(approved_targets)}; re-approval required."
+                f"Fail-Closed: target allowed_operation={t_op!r} does not match `{tool_name}`."
             )
-        current_db = str((await session.execute(text("SELECT current_database()"))).scalar_one())
-        candidate_pids: list[int] = []
-        for item in approved_targets:
-            if not isinstance(item, dict):
-                raise PolicyViolationError("Fail-Closed: malformed approved_targets entry.")
-            t_db = str(item.get("database_name") or "").strip()
-            if t_db and t_db != current_db:
-                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_DATABASE_MISMATCH").inc()
-                raise PolicyViolationError(
-                    f"Fail-Closed: approved database {t_db!r} does not match live database {current_db!r}; re-approval required."
-                )
-            raw_pid = item.get("pid")
-            if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
-                raise PolicyViolationError(f"Fail-Closed: invalid approved target PID {raw_pid!r}.")
-            candidate_pids.append(raw_pid)
-            if item.get("backend_start"):
-                expected_backend_starts[raw_pid] = str(item["backend_start"])
-    else:
-        # 1. Gather candidate PIDs (explicit target_pids > blackboard evidence > live auto-discovery)
-        explicit_pids = ctx.get("target_pids") or (ctx.get("alert_payload") or {}).get("target_pids")
-        candidate_pids = []
-        if explicit_pids is not None:
-            if not isinstance(explicit_pids, list):
-                raise PolicyViolationError(
-                    f"Fail-Closed: `{tool_name}` requires `target_pids` to be a list of positive integers."
-                )
-            if explicit_pids:
-                for raw_pid in explicit_pids:
-                    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
-                        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_INVALID_PARAM").inc()
-                        raise PolicyViolationError(
-                            f"Fail-Closed: `{tool_name}` rejected invalid target PID {raw_pid!r} (must be positive int)."
-                        )
-                    candidate_pids.append(raw_pid)
-        if not candidate_pids:
-            bb = ctx.get("blackboard") if isinstance(ctx.get("blackboard"), dict) else {}
-            db_ev = (bb.get("evidence") or {}).get("db_diagnostics") if isinstance(bb.get("evidence"), dict) else {}
-            if isinstance(db_ev, dict):
-                raw_pids = db_ev.get("blocking_pids") or db_ev.get("suspect_pids") or []
-                candidate_pids = [int(p) for p in raw_pids if isinstance(p, int)]
+        t_inst = str(item.get("instance_id") or "").strip()
+        if t_inst and t_inst != live_instance_id:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_INSTANCE_MISMATCH").inc()
+            raise PolicyViolationError(
+                f"Fail-Closed: approved database instance {t_inst!r} does not match live instance "
+                f"{live_instance_id!r}; re-approval required."
+            )
+        t_db = str(item.get("database_name") or "").strip()
+        if not t_db or t_db != current_db:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="TARGET_DATABASE_MISMATCH").inc()
+            raise PolicyViolationError(
+                f"Fail-Closed: approved database {t_db!r} does not match live database "
+                f"{current_db!r}; re-approval required."
+            )
+        raw_pid = item.get("pid")
+        if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_INVALID_PARAM").inc()
+            raise PolicyViolationError(f"Fail-Closed: invalid approved target PID {raw_pid!r}.")
+        t_start = str(item.get("backend_start") or "").strip()
+        if not t_start:
+            raise PolicyViolationError(
+                f"Fail-Closed: approved target PID {raw_pid} missing mandatory `backend_start`."
+            )
+        candidate_pids.append(raw_pid)
+        expected_backend_starts[raw_pid] = t_start
+        if item.get("usename"):
+            expected_usenames[raw_pid] = str(item["usename"]).strip()
+        if item.get("application_name"):
+            expected_apps[raw_pid] = str(item["application_name"]).strip()
 
-            if not candidate_pids:
-                rows = (
-                    await session.execute(
-                        text(
-                            """
-                            SELECT DISTINCT a.pid
-                            FROM pg_stat_activity a
-                            LEFT JOIN pg_roles r ON r.rolname = a.usename
-                            WHERE a.application_name = :app_name
-                              AND a.pid <> pg_backend_pid()
-                              AND COALESCE(r.rolsuper, true) = false
-                              AND (
-                                  a.state = 'idle in transaction'
-                                  OR EXISTS (
-                                      SELECT 1 FROM pg_stat_activity w
-                                      WHERE a.pid = ANY(pg_blocking_pids(w.pid))
-                                  )
-                              )
-                            """
-                        ),
-                        {"app_name": allowed_app},
-                    )
-                ).scalars().all()
-                candidate_pids = [int(p) for p in rows]
-
-    if not candidate_pids:
-        return {
-            "executed_tool": tool_name,
-            "simulated": False,
-            "evidence_source": EvidenceSource.LIVE.value,
-            "allowed_application_name": allowed_app,
-            "terminated_pids": [],
-            "status": "NO_MATCHING_TARGET",
-            "note": f"No active blocking/idle-in-tx sessions matched whitelist application_name={allowed_app!r}.",
-        }
-
-    # 2. Strict Fail-Closed 4-part whitelist audit on EVERY candidate PID
+    # 2. Strict Fail-Closed 4-part whitelist + session identity audit on EVERY approved PID
     verified_pids: list[int] = []
     for pid in candidate_pids:
         info = (
@@ -775,19 +877,26 @@ async def _live_pg_terminate_whitelisted_backends(
 
         rejection_reason: str | None = None
         if info is None:
-            rejection_reason = f"PID {pid} not found in pg_stat_activity."
-        elif pid in expected_backend_starts and (
-            info.backend_start is None or info.backend_start.isoformat() != expected_backend_starts[pid]
-        ):
-            rejection_reason = (
-                f"PID {pid} backend_start changed (possible PID reuse); re-approval required."
-            )
+            rejection_reason = f"PID {pid} not found in pg_stat_activity (target vanished; re-approval required)."
         elif bool(info.is_self):
             rejection_reason = f"PID {pid} is the current control-plane session (pg_backend_pid())."
         elif str(info.application_name) != allowed_app:
             rejection_reason = (
                 f"PID {pid} application_name={info.application_name!r} does not match "
                 f"whitelist {allowed_app!r}."
+            )
+        elif pid in expected_apps and str(info.application_name) != expected_apps[pid]:
+            rejection_reason = (
+                f"PID {pid} session identity application_name changed; re-approval required."
+            )
+        elif info.backend_start is None or info.backend_start.isoformat() != expected_backend_starts[pid]:
+            rejection_reason = (
+                f"PID {pid} backend_start changed (possible PID reuse); re-approval required."
+            )
+        elif pid in expected_usenames and str(info.usename) != expected_usenames[pid]:
+            rejection_reason = (
+                f"PID {pid} session identity usename={info.usename!r} does not match approved "
+                f"usename={expected_usenames[pid]!r}; re-approval required."
             )
         elif bool(info.is_superuser):
             rejection_reason = f"PID {pid} belongs to PostgreSQL superuser role {info.usename!r}."
@@ -810,7 +919,17 @@ async def _live_pg_terminate_whitelisted_backends(
             )
         verified_pids.append(pid)
 
-    # 3. Execute real pg_terminate_backend on verified non-superuser target PIDs
+    # 3. Reject unapproved new target expansion (target set changed after approval -> re-approve!)
+    live_candidate_pid_set = {int(t["pid"]) for t in live_candidates}
+    unapproved_new_pids = sorted(live_candidate_pid_set - set(verified_pids))
+    if unapproved_new_pids:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="UNAPPROVED_TARGET_EXPANSION").inc()
+        raise PolicyViolationError(
+            f"Fail-Closed: unapproved new target session(s) {unapproved_new_pids} appeared after "
+            "approval (target_count expanded); re-approval required."
+        )
+
+    # 4. Execute real pg_terminate_backend ONLY after ALL target identity & expansion checks pass
     terminated: list[int] = []
     for pid in verified_pids:
         ok = (
@@ -1303,6 +1422,7 @@ class PolicyGuard:
         tool_name: str,
         incident: Incident,
         approval: RemediationApproval | None = None,
+        allow_executing_intent: bool = False,
     ) -> ToolSpec:
         spec = self.registry.get(tool_name)
         if spec is None:
@@ -1320,7 +1440,8 @@ class PolicyGuard:
             raise PolicyViolationError(
                 f"Fail-Closed block: role {agent_role!r} attempted HIGH_RISK_WRITE tool {tool_name!r}."
             )
-        if approval is None or approval.status != "APPROVED":
+        allowed_statuses = {"APPROVED", "EXECUTING_INTENT"} if allow_executing_intent else {"APPROVED"}
+        if approval is None or approval.status not in allowed_statuses:
             current_approval = approval.status if approval is not None else "NONE"
             raise ApprovalRequiredError(
                 f"Fail-Closed block: tool {tool_name!r} requires APPROVED human gate "
@@ -1348,6 +1469,11 @@ class PolicyGuard:
             incident=incident,
             approval=approval,
         )
+        if spec.permission == ToolPermission.HIGH_RISK_WRITE:
+            raise PolicyViolationError(
+                f"Fail-Closed (policy_guard): HIGH_RISK_WRITE tool {tool_name!r} cannot execute via "
+                "synchronous path without async PostgreSQL write_gate verification."
+            )
         return spec, spec.handler(context)
 
     async def execute_authorized_async(
@@ -1358,14 +1484,21 @@ class PolicyGuard:
         incident: Incident,
         context: dict[str, Any],
         approval: RemediationApproval | None = None,
+        _intent_committed: bool = False,
     ) -> tuple[ToolSpec, dict[str, Any]]:
-        """Authorize via Fail-Closed policy, then invoke live async probe (if live mode) or mock handler."""
+        """Authorize via Fail-Closed policy + unified write_gate, then invoke live or mock handler."""
         spec = self.authorize_tool_call(
             agent_role=agent_role,
             tool_name=tool_name,
             incident=incident,
             approval=approval,
+            allow_executing_intent=_intent_committed,
         )
+        if spec.permission == ToolPermission.HIGH_RISK_WRITE:
+            from app.agents.write_gate import assert_writes_allowed
+
+            await assert_writes_allowed(context.get("db_session"), entrypoint="policy_guard")
+
         use_live_read = (
             (self.registry.execution_mode == "live" or spec.name == "delegate_a2a_diagnosis")
             and spec.permission == ToolPermission.READ_ONLY
