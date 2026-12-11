@@ -1171,6 +1171,7 @@ class AIOpsOrchestrator:
             approved_targets = [
                 {
                     "instance_id": str(t.get("instance_id") or db_instance),
+                    "datid": int(t["datid"]) if t.get("datid") is not None and not isinstance(t.get("datid"), bool) else 0,
                     "database_name": str(t.get("database_name") or db_name),
                     "pid": int(t["pid"]),
                     "backend_start": str(t.get("backend_start") or ""),

@@ -556,3 +556,220 @@ def test_sre_helm_migration_existing_secret_ddl_runtime_separation() -> None:
         e for e in job_fb["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"] == "DATABASE_URL"
     )
     assert db_env_fb["valueFrom"]["secretKeyRef"]["name"] == "aiops-runtime-sec"
+
+
+# ---------------------------------------------------------------------------
+# Phase 8.7 Review Follow-up (fa4d51f):
+#   1. Orchestrator action_plan preserves `datid` in approved_targets
+#   2. Read-only PG16 diagnostics scoped to current_database() on shared instance
+#   3. Immutable 0008 + forward 0009 migration preserving existing write-stop decisions
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_sec_orchestrator_action_plan_preserves_datid_in_approved_targets(
+    pg_engine_and_factory,
+) -> None:
+    """Real orchestrator path must carry `datid` into action_plan['approved_targets'] so OID check runs."""
+    _, session_factory = pg_engine_and_factory
+    base_cfg = get_settings()
+    auth_db_url = os.environ.get("TEST_DATABASE_URL", base_cfg.test_database_url)
+    app_name = "target_order_svc"
+    role_name = "p87_nonsuper_tester"
+
+    admin_engine = create_async_engine(auth_db_url, isolation_level="AUTOCOMMIT")
+    idle_engine = None
+    try:
+        async with admin_engine.connect() as admin_conn:
+            auth_db_name = str((await admin_conn.execute(text("SELECT current_database()"))).scalar_one())
+            auth_datid = int(
+                (
+                    await admin_conn.execute(
+                        text("SELECT oid FROM pg_database WHERE datname = current_database()")
+                    )
+                ).scalar_one()
+            )
+            role_exists = (
+                await admin_conn.execute(text("SELECT 1 FROM pg_roles WHERE rolname = :r"), {"r": role_name})
+            ).scalar_one_or_none()
+            if not role_exists:
+                await admin_conn.execute(
+                    text(f"CREATE ROLE {role_name} LOGIN PASSWORD 'p87_test_pass' NOSUPERUSER")
+                )
+            await admin_conn.execute(text(f'GRANT CONNECT ON DATABASE "{auth_db_name}" TO {role_name}'))
+
+        parsed_auth = urlparse(auth_db_url)
+        host_port = parsed_auth.hostname + (f":{parsed_auth.port}" if parsed_auth.port else "")
+        nonsuper_url = urlunparse(parsed_auth._replace(netloc=f"{role_name}:p87_test_pass@{host_port}"))
+        idle_engine = create_async_engine(
+            nonsuper_url, connect_args={"server_settings": {"application_name": app_name}}
+        )
+
+        settings = Settings(
+            _env_file=None,
+            database_url=auth_db_url,
+            redis_url=os.environ.get("TEST_REDIS_URL", base_cfg.test_redis_url),
+            llm_provider="mock",
+            tool_execution_mode="live",
+            auto_init_db=False,
+            embedded_workers=False,
+            enable_fault_injection=True,
+            enable_live_remediation=False,
+            live_remediation_allowed_app_name=app_name,
+            rbac_viewer_token="p87-viewer-token",
+            rbac_approver_token="p87-approver-token",
+            alertmanager_webhook_secret="p87-webhook-secret",
+        )
+        app = create_app(settings=settings, start_worker=False, auto_init_db=False)
+        approver_h = {"Authorization": f"Bearer {settings.rbac_approver_token}"}
+
+        async with idle_engine.connect() as idle_conn:
+            await idle_conn.execute(text("SELECT 1"))
+            idle_pid = int((await idle_conn.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+
+            async with LifespanManager(app):
+                orch: AIOpsOrchestrator = app.state.orchestrator
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                    r_inj = await client.post(
+                        "/api/v1/incidents/inject",
+                        headers=approver_h,
+                        json={"scenario": "db_connection_pool_exhaustion", "service_name": app_name},
+                    )
+                    assert r_inj.status_code == 201
+                    inc_id = r_inj.json()["id"]
+                    while await orch.process_one_task("worker-datid"):
+                        pass
+
+                    r_det = await client.get(f"/api/v1/incidents/{inc_id}", headers=approver_h)
+                    assert r_det.status_code == 200
+                    targets = r_det.json()["approval"]["action_plan"]["approved_targets"]
+                    matched = [t for t in targets if t["pid"] == idle_pid]
+                    assert len(matched) == 1
+                    assert matched[0].get("datid") == auth_datid, (
+                        f"Orchestrator action_plan dropped `datid`: {matched[0]}"
+                    )
+                    assert matched[0]["database_name"] == auth_db_name
+    finally:
+        if idle_engine is not None:
+            await idle_engine.dispose()
+        await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sec_readonly_diagnostics_scoped_to_current_database_on_shared_instance(
+    pg_engine_and_factory,
+) -> None:
+    """Read-only pg_stat_activity & pg_locks diagnostics must NOT leak sessions from other databases."""
+    from app.agents.tools import _live_inspect_pg_locks, _live_inspect_pg_stat_activity
+
+    _, session_factory = pg_engine_and_factory
+    base_cfg = get_settings()
+    auth_db_url = os.environ.get("TEST_DATABASE_URL", base_cfg.test_database_url)
+    other_db_name = "aiops_p87_shared_other_db"
+    other_db_url = _replace_db_name(auth_db_url, other_db_name)
+
+    admin_engine = create_async_engine(auth_db_url, isolation_level="AUTOCOMMIT")
+    other_engine = None
+    try:
+        async with admin_engine.connect() as admin_conn:
+            exists = (
+                await admin_conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :d"), {"d": other_db_name}
+                )
+            ).scalar_one_or_none()
+            if not exists:
+                await admin_conn.execute(text(f'CREATE DATABASE "{other_db_name}"'))
+
+        other_engine = create_async_engine(
+            other_db_url, connect_args={"server_settings": {"application_name": "other_tenant_svc"}}
+        )
+        async with other_engine.connect() as other_conn:
+            await other_conn.execute(text("SELECT 1"))  # opens idle-in-transaction in other DB
+            other_pid = int((await other_conn.execute(text("SELECT pg_backend_pid()"))).scalar_one())
+
+            async with session_factory() as probe_session:
+                stat_res = await _live_inspect_pg_stat_activity({"db_session": probe_session})
+                assert stat_res["probe_available"] is True
+                assert other_pid not in stat_res["suspect_pids"], (
+                    f"Shared-instance leak: other DB PID {other_pid} appeared in suspect_pids={stat_res['suspect_pids']}"
+                )
+                assert stat_res["idle_in_transaction_count"] == 0, (
+                    f"Shared-instance leak: other DB idle_in_tx counted in current DB: {stat_res}"
+                )
+
+                lock_res = await _live_inspect_pg_locks({"db_session": probe_session})
+                assert lock_res["probe_available"] is True
+                assert other_pid not in lock_res["blocking_pids"]
+    finally:
+        if other_engine is not None:
+            await other_engine.dispose()
+        async with admin_engine.connect() as admin_conn:
+            await admin_conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :d AND pid <> pg_backend_pid()"
+                ),
+                {"d": other_db_name},
+            )
+            await admin_conn.execute(text(f'DROP DATABASE IF EXISTS "{other_db_name}"'))
+        await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_sre_migration_0009_seeds_default_row_and_preserves_existing_write_stop(
+    pg_engine_and_factory,
+) -> None:
+    """Released migration 0008 stays immutable; 0009 seeds empty table and preserves active write-stop."""
+    mig_0008 = (
+        REPO_ROOT / "backend" / "alembic" / "versions" / "0008_safety_write_controls.py"
+    ).read_text(encoding="utf-8")
+    assert "INSERT INTO" not in mig_0008, (
+        "Already-released migration 0008 must remain immutable; seed row belongs in forward migration 0009!"
+    )
+
+    mig_0009_path = (
+        REPO_ROOT / "backend" / "alembic" / "versions" / "0009_seed_safety_write_controls.py"
+    )
+    assert mig_0009_path.is_file(), "Missing forward migration 0009_seed_safety_write_controls.py"
+    mig_0009_text = mig_0009_path.read_text(encoding="utf-8")
+    assert 'down_revision = "0008_safety_write_controls"' in mig_0009_text
+    assert "ON CONFLICT (control_key) DO NOTHING" in mig_0009_text
+
+    # Execute 0009 seed SQL against real PG16 in both empty-table and existing-write-stop states
+    engine, session_factory = pg_engine_and_factory
+    seed_sql = text(
+        "INSERT INTO safety_write_controls (control_key, enabled, reason, updated_by) "
+        "VALUES ('emergency_write_stop', FALSE, 'initialized by migration 0009', 'system') "
+        "ON CONFLICT (control_key) DO NOTHING"
+    )
+    try:
+        # Scenario A: environment upgraded from old 0008 with empty table -> seeds FALSE
+        async with engine.begin() as conn:
+            await conn.execute(text("DELETE FROM safety_write_controls"))
+            await conn.execute(seed_sql)
+        state_a = await get_write_stop_state(session_factory)
+        assert state_a["enabled"] is False
+        assert state_a["fail_closed_fallback"] is False
+
+        # Scenario B: environment already enabled emergency_write_stop -> 0009 preserves TRUE decision
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE safety_write_controls "
+                    "SET enabled = TRUE, reason = 'incident freeze', updated_by = 'sec-oncall' "
+                    "WHERE control_key = 'emergency_write_stop'"
+                )
+            )
+            await conn.execute(seed_sql)
+        state_b = await get_write_stop_state(session_factory)
+        assert state_b["enabled"] is True
+        assert state_b["reason"] == "incident freeze"
+        assert state_b["updated_by"] == "sec-oncall"
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE safety_write_controls "
+                    "SET enabled = FALSE, reason = 'restored', updated_by = 'system' "
+                    "WHERE control_key = 'emergency_write_stop'"
+                )
+            )

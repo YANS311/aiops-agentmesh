@@ -263,6 +263,7 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
                             0
                         )::float AS oldest_idle_tx_seconds
                     FROM pg_stat_activity
+                    WHERE datname = current_database()
                     """
                 )
             )
@@ -273,7 +274,8 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
                     """
                     SELECT pid
                     FROM pg_stat_activity
-                    WHERE state = 'idle in transaction'
+                    WHERE datname = current_database()
+                      AND state = 'idle in transaction'
                     ORDER BY state_change ASC
                     LIMIT 5
                     """
@@ -355,8 +357,10 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
                     """
                     SELECT
                         count(*)::int AS total_locks,
-                        count(*) FILTER (WHERE NOT granted)::int AS waiting_locks
-                    FROM pg_locks
+                        count(*) FILTER (WHERE NOT l.granted)::int AS waiting_locks
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database()
                     """
                 )
             )
@@ -367,7 +371,8 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
                     """
                     SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS blocker_pid
                     FROM pg_stat_activity
-                    WHERE wait_event_type = 'Lock'
+                    WHERE datname = current_database()
+                      AND wait_event_type = 'Lock'
                     LIMIT 10
                     """
                 )
@@ -377,9 +382,11 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             await session.execute(
                 text(
                     """
-                    SELECT mode, count(*)::int AS cnt
-                    FROM pg_locks
-                    GROUP BY mode
+                    SELECT l.mode, count(*)::int AS cnt
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database()
+                    GROUP BY l.mode
                     ORDER BY cnt DESC
                     LIMIT 5
                     """
@@ -1084,7 +1091,10 @@ async def run_remediation_post_check(
                 int(p)
                 for p in (
                     await session.execute(
-                        text("SELECT pid FROM pg_stat_activity WHERE pid = ANY(:pids)"),
+                        text(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND pid = ANY(:pids)"
+                        ),
                         {"pids": [int(p) for p in terminated_pids]},
                     )
                 )
@@ -1100,6 +1110,7 @@ async def run_remediation_post_check(
                             FROM pg_locks l
                             JOIN pg_stat_activity a ON a.pid = l.pid
                             WHERE NOT l.granted
+                              AND a.datname = current_database()
                               AND a.application_name = :app_name
                             """
                         ),
