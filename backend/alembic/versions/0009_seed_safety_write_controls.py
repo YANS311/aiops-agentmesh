@@ -1,4 +1,8 @@
-"""Seed authoritative default emergency_write_stop row without overwriting existing operator decisions.
+"""Seed authoritative default emergency_write_stop row as Fail-Closed (enabled=TRUE).
+
+Preserves any existing operator decision (`enabled=TRUE` or `enabled=FALSE`, `reason`, `updated_by`)
+via `ON CONFLICT (control_key) DO NOTHING`. Missing records are initialized to `enabled=TRUE` so
+running migrations never silently opens high-risk writes on an uninitialized/empty control table.
 
 Revision ID: 0009_seed_safety_write_controls
 Revises: 0008_safety_write_controls
@@ -19,7 +23,12 @@ def upgrade() -> None:
     op.execute(
         """
         INSERT INTO safety_write_controls (control_key, enabled, reason, updated_by)
-        VALUES ('emergency_write_stop', FALSE, 'initialized by migration 0009', 'system')
+        VALUES (
+            'emergency_write_stop',
+            TRUE,
+            'fail-closed default write-stop initialized by migration 0009',
+            'system'
+        )
         ON CONFLICT (control_key) DO NOTHING
         """
     )

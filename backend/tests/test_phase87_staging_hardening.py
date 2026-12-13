@@ -718,7 +718,14 @@ async def test_sec_readonly_diagnostics_scoped_to_current_database_on_shared_ins
 async def test_sre_migration_0009_seeds_default_row_and_preserves_existing_write_stop(
     pg_engine_and_factory,
 ) -> None:
-    """Released migration 0008 stays immutable; 0009 seeds empty table and preserves active write-stop."""
+    """Real Alembic 0008 -> 0009 upgrade on an isolated PG16 database:
+    1. Missing authoritative record -> seeds Fail-Closed enabled=True (blocks writes).
+    2. Existing enabled=True -> preserved with original reason & updated_by.
+    3. Existing enabled=False -> preserved with original reason & updated_by.
+    """
+    import sys
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
     mig_0008 = (
         REPO_ROOT / "backend" / "alembic" / "versions" / "0008_safety_write_controls.py"
     ).read_text(encoding="utf-8")
@@ -734,24 +741,61 @@ async def test_sre_migration_0009_seeds_default_row_and_preserves_existing_write
     assert 'down_revision = "0008_safety_write_controls"' in mig_0009_text
     assert "ON CONFLICT (control_key) DO NOTHING" in mig_0009_text
 
-    # Execute 0009 seed SQL against real PG16 in both empty-table and existing-write-stop states
-    engine, session_factory = pg_engine_and_factory
-    seed_sql = text(
-        "INSERT INTO safety_write_controls (control_key, enabled, reason, updated_by) "
-        "VALUES ('emergency_write_stop', FALSE, 'initialized by migration 0009', 'system') "
-        "ON CONFLICT (control_key) DO NOTHING"
-    )
-    try:
-        # Scenario A: environment upgraded from old 0008 with empty table -> seeds FALSE
-        async with engine.begin() as conn:
-            await conn.execute(text("DELETE FROM safety_write_controls"))
-            await conn.execute(seed_sql)
-        state_a = await get_write_stop_state(session_factory)
-        assert state_a["enabled"] is False
-        assert state_a["fail_closed_fallback"] is False
+    base_cfg = get_settings()
+    auth_db_url = os.environ.get("TEST_DATABASE_URL", base_cfg.test_database_url)
+    iso_db_name = "aiops_p87_mig0009_test"
+    iso_db_url = _replace_db_name(auth_db_url, iso_db_name)
 
-        # Scenario B: environment already enabled emergency_write_stop -> 0009 preserves TRUE decision
-        async with engine.begin() as conn:
+    def _run_alembic(*alembic_args: str) -> None:
+        env = os.environ.copy()
+        env["DATABASE_URL"] = iso_db_url
+        proc = subprocess.run(
+            [sys.executable, "-m", "alembic", *alembic_args],
+            cwd=str(REPO_ROOT / "backend"),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"alembic {' '.join(alembic_args)} failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+
+    admin_engine = create_async_engine(auth_db_url, isolation_level="AUTOCOMMIT")
+    iso_engine = None
+    try:
+        async with admin_engine.connect() as admin_conn:
+            await admin_conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :d AND pid <> pg_backend_pid()"
+                ),
+                {"d": iso_db_name},
+            )
+            await admin_conn.execute(text(f'DROP DATABASE IF EXISTS "{iso_db_name}"'))
+            await admin_conn.execute(text(f'CREATE DATABASE "{iso_db_name}"'))
+
+        iso_engine = create_async_engine(iso_db_url)
+        iso_session_factory = async_sessionmaker(iso_engine, expire_on_commit=False)
+
+        # Bring isolated DB to revision 0008 (released schema before 0009)
+        _run_alembic("upgrade", "0008_safety_write_controls")
+
+        # Scenario 1: Missing authoritative record -> 0009 seeds Fail-Closed enabled=True
+        async with iso_engine.begin() as conn:
+            await conn.execute(text("DELETE FROM safety_write_controls"))
+        _run_alembic("upgrade", "0009_seed_safety_write_controls")
+        state_1 = await get_write_stop_state(iso_session_factory)
+        assert state_1["enabled"] is True
+        assert state_1["fail_closed_fallback"] is False
+        assert "0009" in state_1["reason"]
+        async with iso_session_factory() as s1:
+            with pytest.raises(PolicyViolationError, match="ACTIVE"):
+                await assert_writes_allowed(s1, entrypoint="p87_0009_default_fail_closed")
+
+        # Scenario 2: Existing explicit write-stop enabled=True -> 0009 preserves True, reason, updated_by
+        _run_alembic("downgrade", "0008_safety_write_controls")
+        async with iso_engine.begin() as conn:
             await conn.execute(
                 text(
                     "UPDATE safety_write_controls "
@@ -759,17 +803,41 @@ async def test_sre_migration_0009_seeds_default_row_and_preserves_existing_write
                     "WHERE control_key = 'emergency_write_stop'"
                 )
             )
-            await conn.execute(seed_sql)
-        state_b = await get_write_stop_state(session_factory)
-        assert state_b["enabled"] is True
-        assert state_b["reason"] == "incident freeze"
-        assert state_b["updated_by"] == "sec-oncall"
-    finally:
-        async with engine.begin() as conn:
+        _run_alembic("upgrade", "0009_seed_safety_write_controls")
+        state_2 = await get_write_stop_state(iso_session_factory)
+        assert state_2["enabled"] is True
+        assert state_2["fail_closed_fallback"] is False
+        assert state_2["reason"] == "incident freeze"
+        assert state_2["updated_by"] == "sec-oncall"
+
+        # Scenario 3: Existing explicit write-allow enabled=False -> 0009 preserves False, reason, updated_by
+        _run_alembic("downgrade", "0008_safety_write_controls")
+        async with iso_engine.begin() as conn:
             await conn.execute(
                 text(
                     "UPDATE safety_write_controls "
-                    "SET enabled = FALSE, reason = 'restored', updated_by = 'system' "
+                    "SET enabled = FALSE, reason = 'approved staging window', updated_by = 'sre-lead-01' "
                     "WHERE control_key = 'emergency_write_stop'"
                 )
             )
+        _run_alembic("upgrade", "0009_seed_safety_write_controls")
+        state_3 = await get_write_stop_state(iso_session_factory)
+        assert state_3["enabled"] is False
+        assert state_3["fail_closed_fallback"] is False
+        assert state_3["reason"] == "approved staging window"
+        assert state_3["updated_by"] == "sre-lead-01"
+        async with iso_session_factory() as s3:
+            await assert_writes_allowed(s3, entrypoint="p87_0009_preserved_false")
+    finally:
+        if iso_engine is not None:
+            await iso_engine.dispose()
+        async with admin_engine.connect() as admin_conn:
+            await admin_conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :d AND pid <> pg_backend_pid()"
+                ),
+                {"d": iso_db_name},
+            )
+            await admin_conn.execute(text(f'DROP DATABASE IF EXISTS "{iso_db_name}"'))
+        await admin_engine.dispose()
