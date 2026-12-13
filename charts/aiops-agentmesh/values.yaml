@@ -65,6 +65,7 @@ config:
 # LLM_API_KEY, A2A_AUTH_TOKEN), OR pass `secrets.databaseUrl` and `secrets.redisUrl` explicitly.
 secrets:
   existingSecret: ""
+  migrationExistingSecret: ""
   databaseUrl: ""
   redisUrl: ""
   rbacViewerToken: ""
@@ -142,9 +143,11 @@ backendWorker:
       timeoutSeconds: 10
       failureThreshold: 3
     liveness:
-      initialDelaySeconds: 20
-      periodSeconds: 20
-      timeoutSeconds: 10
+      heartbeatFile: /tmp/worker.heartbeat
+      heartbeatMaxAgeSeconds: 60
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 3
       failureThreshold: 3
   resources:
     requests:
@@ -163,8 +166,8 @@ backendWorker:
     enabled: false
     minAvailable: 1
 
-# NOTE: exec-based `--healthcheck` boots a full Python interpreter; measured ~9s in a 500m-CPU-limited
-# kind pod (Phase 8.6 Batch 3 L3), so probe timeouts must exceed that or kubelet restart-loops the pod.
+# NOTE: livenessProbe checks lightweight `/tmp/relay.heartbeat` mtime (no Python boot or PG/Redis connect);
+# readinessProbe uses `--healthcheck` (measured ~9s in 500m-CPU kind pod) with 15s timeout.
 backendRelay:
   replicaCount: 1
   terminationGracePeriodSeconds: 30
@@ -180,9 +183,11 @@ backendRelay:
       timeoutSeconds: 15
       failureThreshold: 3
     liveness:
-      initialDelaySeconds: 20
-      periodSeconds: 20
-      timeoutSeconds: 15
+      heartbeatFile: /tmp/relay.heartbeat
+      heartbeatMaxAgeSeconds: 60
+      initialDelaySeconds: 15
+      periodSeconds: 15
+      timeoutSeconds: 3
       failureThreshold: 3
   resources:
     requests:

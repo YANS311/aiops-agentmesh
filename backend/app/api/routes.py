@@ -28,6 +28,7 @@ from app.agents.orchestrator import (
     AIOpsOrchestrator,
     ApprovalExpiredError,
     ConflictStateError,
+    ExecutionInProgressError,
     FailClosedBlockedError,
     IncidentNotFoundError,
     PlanHashMismatchError,
@@ -1096,6 +1097,16 @@ async def approve_incident(
         )
     except IncidentNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ExecutionInProgressError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "EXECUTION_IN_PROGRESS",
+                "message": str(exc),
+                "lease_owner": exc.lease_owner,
+                "lease_expires_at": exc.lease_expires_at,
+            },
+        ) from exc
     except ApprovalExpiredError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1128,6 +1139,16 @@ async def reject_incident(
         )
     except IncidentNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ExecutionInProgressError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "EXECUTION_IN_PROGRESS",
+                "message": str(exc),
+                "lease_owner": exc.lease_owner,
+                "lease_expires_at": exc.lease_expires_at,
+            },
+        ) from exc
     except ApprovalExpiredError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -1158,6 +1179,16 @@ async def execute_incident_remediation(
         )
     except IncidentNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ExecutionInProgressError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "EXECUTION_IN_PROGRESS",
+                "message": str(exc),
+                "lease_owner": exc.lease_owner,
+                "lease_expires_at": exc.lease_expires_at,
+            },
+        ) from exc
     except ApprovalExpiredError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

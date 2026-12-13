@@ -9,6 +9,9 @@
 {{- if or (hasPrefix "/metrics" $apiPath) (hasPrefix "/metrics" $fePath) -}}
 {{- fail "NET-01 SECURITY GATE: Exposing /metrics on external Ingress is strictly prohibited. Scrape backend-api ClusterIP :8016 internally." -}}
 {{- end -}}
+{{- if not (or (eq $apiPath "/api") (hasPrefix "/api/" $apiPath)) -}}
+{{- fail (printf "NET-01 SECURITY GATE: ingress.apiPath %q must be \"/api\" or start with \"/api/\" so internal /metrics or unrelated backend paths cannot be routed externally." $apiPath) -}}
+{{- end -}}
 {{- $mergedAnnotations := dict -}}
 {{- if eq $ctrl "traefik" -}}
   {{- $_ := set $mergedAnnotations "traefik.ingress.kubernetes.io/router.entrypoints" "web,websecure" -}}

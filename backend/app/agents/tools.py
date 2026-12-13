@@ -180,12 +180,15 @@ async def _collect_live_pg_remediation_targets(
                 """
                 SELECT
                     a.pid AS pid,
+                    a.datid AS datid,
+                    COALESCE(a.datname, '') AS datname,
                     a.backend_start AS backend_start,
                     COALESCE(a.application_name, '') AS application_name,
                     COALESCE(a.usename, '') AS usename
                 FROM pg_stat_activity a
                 LEFT JOIN pg_roles r ON r.rolname = a.usename
-                WHERE a.application_name = :app_name
+                WHERE a.datname = current_database()
+                  AND a.application_name = :app_name
                   AND a.pid <> pg_backend_pid()
                   AND COALESCE(r.rolsuper, true) = false
                   AND (
@@ -206,7 +209,8 @@ async def _collect_live_pg_remediation_targets(
     targets = [
         {
             "instance_id": instance_id,
-            "database_name": db_name,
+            "datid": int(r.datid) if r.datid is not None else 0,
+            "database_name": str(r.datname),
             "pid": int(r.pid),
             "backend_start": r.backend_start.isoformat() if r.backend_start else "",
             "application_name": str(r.application_name),
@@ -259,6 +263,7 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
                             0
                         )::float AS oldest_idle_tx_seconds
                     FROM pg_stat_activity
+                    WHERE datname = current_database()
                     """
                 )
             )
@@ -269,7 +274,8 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
                     """
                     SELECT pid
                     FROM pg_stat_activity
-                    WHERE state = 'idle in transaction'
+                    WHERE datname = current_database()
+                      AND state = 'idle in transaction'
                     ORDER BY state_change ASC
                     LIMIT 5
                     """
@@ -351,8 +357,10 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
                     """
                     SELECT
                         count(*)::int AS total_locks,
-                        count(*) FILTER (WHERE NOT granted)::int AS waiting_locks
-                    FROM pg_locks
+                        count(*) FILTER (WHERE NOT l.granted)::int AS waiting_locks
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database()
                     """
                 )
             )
@@ -363,7 +371,8 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
                     """
                     SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS blocker_pid
                     FROM pg_stat_activity
-                    WHERE wait_event_type = 'Lock'
+                    WHERE datname = current_database()
+                      AND wait_event_type = 'Lock'
                     LIMIT 10
                     """
                 )
@@ -373,9 +382,11 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             await session.execute(
                 text(
                     """
-                    SELECT mode, count(*)::int AS cnt
-                    FROM pg_locks
-                    GROUP BY mode
+                    SELECT l.mode, count(*)::int AS cnt
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE a.datname = current_database()
+                    GROUP BY l.mode
                     ORDER BY cnt DESC
                     LIMIT 5
                     """
@@ -807,6 +818,8 @@ async def _live_pg_terminate_whitelisted_backends(
     expected_backend_starts: dict[int, str] = {}
     expected_usenames: dict[int, str] = {}
     expected_apps: dict[int, str] = {}
+    expected_dbs: dict[int, str] = {}
+    expected_datids: dict[int, int] = {}
 
     for item in approved_targets:
         if not isinstance(item, dict):
@@ -842,12 +855,15 @@ async def _live_pg_terminate_whitelisted_backends(
             )
         candidate_pids.append(raw_pid)
         expected_backend_starts[raw_pid] = t_start
+        expected_dbs[raw_pid] = t_db
+        if item.get("datid") is not None and not isinstance(item.get("datid"), bool):
+            expected_datids[raw_pid] = int(item["datid"])
         if item.get("usename"):
             expected_usenames[raw_pid] = str(item["usename"]).strip()
         if item.get("application_name"):
             expected_apps[raw_pid] = str(item["application_name"]).strip()
 
-    # 2. Strict Fail-Closed 4-part whitelist + session identity audit on EVERY approved PID
+    # 2. Strict Fail-Closed 5-part whitelist + session & database identity audit on EVERY approved PID
     verified_pids: list[int] = []
     for pid in candidate_pids:
         info = (
@@ -856,6 +872,8 @@ async def _live_pg_terminate_whitelisted_backends(
                     """
                     SELECT
                         a.pid,
+                        a.datid,
+                        COALESCE(a.datname, '') AS datname,
                         COALESCE(a.application_name, '') AS application_name,
                         COALESCE(a.usename, '') AS usename,
                         a.backend_start AS backend_start,
@@ -880,6 +898,16 @@ async def _live_pg_terminate_whitelisted_backends(
             rejection_reason = f"PID {pid} not found in pg_stat_activity (target vanished; re-approval required)."
         elif bool(info.is_self):
             rejection_reason = f"PID {pid} is the current control-plane session (pg_backend_pid())."
+        elif str(info.datname) != current_db or str(info.datname) != expected_dbs[pid]:
+            rejection_reason = (
+                f"PID {pid} belongs to database datname={info.datname!r} (datid={info.datid}), "
+                f"which does not match authorized database {current_db!r}; cross-database termination blocked."
+            )
+        elif pid in expected_datids and (info.datid is None or int(info.datid) != expected_datids[pid]):
+            rejection_reason = (
+                f"PID {pid} database OID datid={info.datid!r} does not match approved "
+                f"datid={expected_datids[pid]!r}; re-approval required."
+            )
         elif str(info.application_name) != allowed_app:
             rejection_reason = (
                 f"PID {pid} application_name={info.application_name!r} does not match "
@@ -1063,7 +1091,10 @@ async def run_remediation_post_check(
                 int(p)
                 for p in (
                     await session.execute(
-                        text("SELECT pid FROM pg_stat_activity WHERE pid = ANY(:pids)"),
+                        text(
+                            "SELECT pid FROM pg_stat_activity "
+                            "WHERE datname = current_database() AND pid = ANY(:pids)"
+                        ),
                         {"pids": [int(p) for p in terminated_pids]},
                     )
                 )
@@ -1079,6 +1110,7 @@ async def run_remediation_post_check(
                             FROM pg_locks l
                             JOIN pg_stat_activity a ON a.pid = l.pid
                             WHERE NOT l.granted
+                              AND a.datname = current_database()
                               AND a.application_name = :app_name
                             """
                         ),

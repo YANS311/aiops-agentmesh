@@ -37,6 +37,13 @@ async def pg_engine_and_factory() -> AsyncIterator[
                 "RESTART IDENTITY CASCADE"
             )
         )
+        await conn.execute(
+            text(
+                "INSERT INTO safety_write_controls (control_key, enabled, reason, updated_by) "
+                "VALUES ('emergency_write_stop', FALSE, 'test baseline', 'system') "
+                "ON CONFLICT (control_key) DO NOTHING"
+            )
+        )
 
     try:
         yield engine, session_factory

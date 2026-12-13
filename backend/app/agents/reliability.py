@@ -6,6 +6,7 @@ import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import logging
+from pathlib import Path
 import time
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import AgentTask, Incident, OutboxEvent, RemediationApproval
 from app.db.repositories import append_trace_event
+from app.entrypoints.heartbeat import touch_heartbeat
 from app.observability.metrics import DLQ_EVENTS_TOTAL
 from app.observability.telemetry import (
     extract_trace_context,
@@ -46,6 +48,7 @@ class OutboxRelay:
         base_backoff_seconds: float = 0.2,
         max_backoff_seconds: float = 5.0,
         max_retries: int = 5,
+        heartbeat_file: str | Path | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.redis_bus = redis_bus
@@ -54,6 +57,7 @@ class OutboxRelay:
         self.base_backoff_seconds = base_backoff_seconds
         self.max_backoff_seconds = max_backoff_seconds
         self.max_retries = max(1, int(max_retries))
+        self.heartbeat_file = Path(heartbeat_file) if heartbeat_file is not None else None
         self.published_total = 0
         self.failed_attempts_total = 0
         self.dead_lettered_total = 0
@@ -195,7 +199,10 @@ class OutboxRelay:
         while not self._stop_event.is_set():
             self._wakeup.clear()
             try:
-                if await self.relay_once() >= self.batch_size:
+                published = await self.relay_once()
+                if self.heartbeat_file is not None:
+                    touch_heartbeat(self.heartbeat_file)
+                if published >= self.batch_size:
                     continue
             except asyncio.CancelledError:
                 raise
