@@ -369,10 +369,14 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             await session.execute(
                 text(
                     """
-                    SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS blocker_pid
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND wait_event_type = 'Lock'
+                    SELECT DISTINCT b.pid AS blocker_pid
+                    FROM pg_stat_activity w
+                    CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS bp(pid)
+                    JOIN pg_stat_activity b ON b.pid = bp.pid
+                    WHERE w.datname = current_database()
+                      AND w.wait_event_type = 'Lock'
+                      AND b.datname = current_database()
+                      AND b.datid = w.datid
                     LIMIT 10
                     """
                 )

@@ -179,71 +179,215 @@ export async function fetchIncidentDetail(
   return parseJsonOrThrow<IncidentDetail>(resp);
 }
 
+export interface SubscribeIncidentEventsOptions {
+  fetchFn?: typeof fetch;
+  maxRetries?: number;
+  baseRetryDelayMs?: number;
+  pollIntervalMs?: number;
+  initialLastEventId?: number;
+}
+
+const TERMINAL_INCIDENT_STATUSES = new Set(['RESOLVED', 'FAILED', 'REJECTED']);
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve(false);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function subscribeIncidentEvents(
   incidentId: string,
   token: string,
   onTrace: (ev: TraceEvent) => void,
   onComplete: () => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  options?: SubscribeIncidentEventsOptions
 ): () => void {
   const controller = new AbortController();
+  const fetchImpl = options?.fetchFn ?? fetch;
+  const maxRetries = options?.maxRetries ?? 3;
+  const baseRetryDelayMs = options?.baseRetryDelayMs ?? 1000;
+  const pollIntervalMs = options?.pollIntervalMs ?? 2500;
 
-  (async () => {
-    try {
-      const resp = await fetch(`/api/v1/incidents/${incidentId}/events`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: 'text/event-stream',
-        },
-        signal: controller.signal,
-      });
-      if (!resp.ok || !resp.body) {
-        throw new Error(`SSE HTTP ${resp.status}`);
+  let lastEventId = options?.initialLastEventId ?? 0;
+  const seenIds = new Set<number>();
+  let completed = false;
+  let errorNotified = false;
+
+  const emitTrace = (ev: TraceEvent) => {
+    if (controller.signal.aborted) return;
+    if (typeof ev.id === 'number') {
+      if (seenIds.has(ev.id)) {
+        if (ev.id > lastEventId) lastEventId = ev.id;
+        return;
       }
+      seenIds.add(ev.id);
+      if (ev.id > lastEventId) lastEventId = ev.id;
+    }
+    onTrace(ev);
+  };
 
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
+  const emitComplete = () => {
+    if (controller.signal.aborted || completed) return;
+    completed = true;
+    onComplete();
+  };
 
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        let boundary = buffer.indexOf('\n\n');
-        while (boundary !== -1) {
-          const frame = buffer.slice(0, boundary);
-          buffer = buffer.slice(boundary + 2);
-
-          let eventName = 'message';
-          const dataLines: string[] = [];
-          for (const rawLine of frame.split(/\r?\n/)) {
-            if (!rawLine || rawLine.startsWith(':')) continue;
-            if (rawLine.startsWith('event:')) {
-              eventName = rawLine.slice(6).trim();
-            } else if (rawLine.startsWith('data:')) {
-              dataLines.push(rawLine.slice(5).trim());
-            }
-          }
-
-          if (dataLines.length > 0) {
-            const payloadStr = dataLines.join('\n');
-            if (eventName === 'trace') {
-              onTrace(JSON.parse(payloadStr) as TraceEvent);
-            } else if (eventName === 'complete') {
-              onComplete();
-              return;
-            }
-          }
-          boundary = buffer.indexOf('\n\n');
+  const processFrame = (frame: string): boolean => {
+    let eventName = 'message';
+    let frameId: number | null = null;
+    const dataLines: string[] = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      if (!rawLine || rawLine.startsWith(':')) continue;
+      if (rawLine.startsWith('id:')) {
+        const parsedId = Number(rawLine.slice(3).trim());
+        if (Number.isFinite(parsedId) && parsedId > 0) {
+          frameId = parsedId;
         }
-      }
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      if (onError) {
-        onError(err instanceof Error ? err : new Error(String(err)));
+      } else if (rawLine.startsWith('event:')) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith('data:')) {
+        dataLines.push(rawLine.slice(5).trim());
       }
     }
+
+    if (frameId !== null && frameId > lastEventId) {
+      lastEventId = frameId;
+    }
+
+    if (dataLines.length > 0) {
+      const payloadStr = dataLines.join('\n');
+      if (eventName === 'trace') {
+        const parsed = JSON.parse(payloadStr) as TraceEvent;
+        emitTrace(parsed);
+      } else if (eventName === 'complete') {
+        emitComplete();
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const runRestPollingFallback = async () => {
+    while (!controller.signal.aborted && !completed) {
+      try {
+        const tracesUrl = `/api/v1/incidents/${incidentId}/traces?after_id=${lastEventId}`;
+        const tracesResp = await fetchImpl(tracesUrl, {
+          headers: authHeaders(token, false),
+          signal: controller.signal,
+        });
+        if (tracesResp.ok) {
+          const batch = (await tracesResp.json()) as TraceEvent[];
+          if (Array.isArray(batch)) {
+            batch
+              .slice()
+              .sort((a, b) => a.id - b.id)
+              .forEach((ev) => emitTrace(ev));
+          }
+        }
+
+        const detailResp = await fetchImpl(`/api/v1/incidents/${incidentId}`, {
+          headers: authHeaders(token, false),
+          signal: controller.signal,
+        });
+        if (detailResp.ok) {
+          const detail = (await detailResp.json()) as { status?: string };
+          if (detail?.status && TERMINAL_INCIDENT_STATUSES.has(detail.status)) {
+            emitComplete();
+            return;
+          }
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+
+      const ok = await abortableSleep(pollIntervalMs, controller.signal);
+      if (!ok) return;
+    }
+  };
+
+  (async () => {
+    let attempt = 0;
+    let lastError: Error = new Error('SSE stream disconnected');
+
+    while (!controller.signal.aborted && !completed && attempt <= maxRetries) {
+      attempt += 1;
+      try {
+        const qs = lastEventId > 0 ? `?after_id=${lastEventId}` : '';
+        const headers: Record<string, string> = {
+          Authorization: `Bearer ${token}`,
+          Accept: 'text/event-stream',
+        };
+        if (lastEventId > 0) {
+          headers['Last-Event-ID'] = String(lastEventId);
+        }
+
+        const resp = await fetchImpl(`/api/v1/incidents/${incidentId}/events${qs}`, {
+          headers,
+          signal: controller.signal,
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`SSE HTTP ${resp.status}`);
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        while (!controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (value) {
+            buffer += decoder.decode(value, { stream: !done });
+          }
+
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const frame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            if (processFrame(frame)) {
+              return;
+            }
+            boundary = buffer.indexOf('\n\n');
+          }
+
+          if (done) {
+            const trailing = buffer.trim();
+            if (trailing && processFrame(trailing)) {
+              return;
+            }
+            if (!completed) {
+              throw new Error('SSE stream closed prematurely before complete event');
+            }
+            return;
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted || completed) return;
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt <= maxRetries) {
+          const delayMs = baseRetryDelayMs * Math.min(2 ** (attempt - 1), 8);
+          const ok = await abortableSleep(delayMs, controller.signal);
+          if (!ok) return;
+        }
+      }
+    }
+
+    if (controller.signal.aborted || completed) return;
+    if (onError && !errorNotified) {
+      errorNotified = true;
+      onError(lastError);
+    }
+    await runRestPollingFallback();
   })();
 
   return () => controller.abort();

@@ -15,10 +15,10 @@ remediation:
   requires_human_approval: true
   command_template: >
     SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-    WHERE state = 'idle in transaction' AND now() - state_change > interval '120 seconds';
-    /* + recycle pool on {service_name} */
+    WHERE datname = current_database() AND pid = ANY(<approved_target_pids>);
+    /* + controlled pool recycle on {service_name} after human approval */
   blast_radius: >
-    Terminates 14 stalled idle-in-transaction database sessions and triggers graceful
-    rolling recycle of the service PgBouncer/SQLAlchemy connection pool.
+    Terminates only the hash-bound approved idle-in-transaction database session(s)
+    on the authorized database and triggers controlled pool recycle on {service_name}.
   rollback_command: >
     kubectl rollout undo deployment/{service_name} -n prod-core && pg_ctl reload

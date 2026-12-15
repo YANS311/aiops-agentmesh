@@ -24,7 +24,7 @@ class DiagnosticHypothesis(BaseModel):
     agent_id: str = Field(min_length=1)
     root_cause_label: str = Field(min_length=1)
     confidence: float = Field(ge=0.0, le=1.0)
-    weight: float = Field(default=1.0, gt=0.0)
+    weight: float = Field(default=1.0, ge=0.0)
     evidence_summary: str = Field(min_length=1)
     evidence_source: str = Field(default="MOCK")
     evidence_citations: list[EvidenceCitation] = Field(default_factory=list)

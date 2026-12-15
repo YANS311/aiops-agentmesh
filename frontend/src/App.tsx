@@ -315,7 +315,7 @@ export default function App() {
           if (prev.some((item) => item.id === parsed.id)) {
             return prev;
           }
-          return [...prev, parsed];
+          return [...prev, parsed].sort((a, b) => a.id - b.id);
         });
         if (REFRESH_TRIGGER_EVENTS.has(parsed.event_type)) {
           void refreshListAndDetail(selectedId);
@@ -323,6 +323,10 @@ export default function App() {
       },
       () => {
         if (!cancelled) {
+          if (pollTimer !== null) {
+            window.clearInterval(pollTimer);
+            pollTimer = null;
+          }
           void refreshListAndDetail(selectedId);
         }
       },

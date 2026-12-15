@@ -120,7 +120,15 @@ async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -
         waiting_locks = int(
             (
                 await session.execute(
-                    text("SELECT count(*)::int FROM pg_locks WHERE NOT granted")
+                    text(
+                        """
+                        SELECT count(*)::int
+                        FROM pg_locks l
+                        JOIN pg_stat_activity a ON a.pid = l.pid
+                        WHERE NOT l.granted
+                          AND a.datname = current_database()
+                        """
+                    )
                 )
             ).scalar_one()
         )

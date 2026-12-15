@@ -71,9 +71,33 @@ class ConsensusArbiter:
                 hypotheses=[],
             )
 
+        voting_items = [
+            hyp
+            for hyp in items
+            if float(hyp.weight) > 0.0 and str(hyp.evidence_source).upper() != "UNAVAILABLE"
+        ]
+        unavailable_agents = [hyp.agent_id for hyp in items if hyp not in voting_items]
+        if not voting_items:
+            return ConsensusReport(
+                status="CONFLICT_FAIL_CLOSED",
+                agreed_root_cause=None,
+                top_candidate_root_cause="evidence_unavailable",
+                consensus_confidence=0.0,
+                agreement_ratio=0.0,
+                disagreement_score=1.0,
+                confidence_threshold=self.confidence_threshold,
+                max_disagreement=self.max_disagreement,
+                reason=(
+                    f"所有诊断遥测源均 UNAVAILABLE（{', '.join(unavailable_agents)}），"
+                    "缺乏可验证事实证据，触发 Fail-Closed 挂起等待人工研判。"
+                ),
+                label_scores={},
+                hypotheses=items,
+            )
+
         label_scores: dict[str, float] = {}
         total_weight = 0.0
-        for hyp in items:
+        for hyp in voting_items:
             weighted_conf = float(hyp.weight) * float(hyp.confidence)
             label_scores[hyp.root_cause_label] = (
                 label_scores.get(hyp.root_cause_label, 0.0) + weighted_conf
@@ -92,6 +116,11 @@ class ConsensusArbiter:
 
         has_conflict = disagreement_score > self.max_disagreement
         below_threshold = consensus_confidence < self.confidence_threshold
+        unavail_suffix = (
+            f"（不可用数据源：{', '.join(unavailable_agents)} 已标记 UNAVAILABLE 且未参与正向投票，当前结论基于部分证据，需人工确认）"
+            if unavailable_agents
+            else ""
+        )
 
         if has_conflict or below_threshold:
             reasons: list[str] = []
@@ -112,7 +141,7 @@ class ConsensusArbiter:
                 disagreement_score=round(disagreement_score, 4),
                 confidence_threshold=self.confidence_threshold,
                 max_disagreement=self.max_disagreement,
-                reason="；".join(reasons) + "。已触发 Fail-Closed 共识冲突告警，强制挂起等待人工研判，严禁盲目生成高危修复。",
+                reason="；".join(reasons) + f"。{unavail_suffix}已触发 Fail-Closed 共识冲突告警，强制挂起等待人工研判，严禁盲目生成高危修复。",
                 label_scores=rounded_scores,
                 hypotheses=items,
             )
@@ -128,7 +157,7 @@ class ConsensusArbiter:
             max_disagreement=self.max_disagreement,
             reason=(
                 f"多智能体达成共识：确认根因为 `{top_label}`"
-                f"（加权共识置信度 {consensus_confidence:.2f}，一致率 {agreement_ratio * 100:.1f}%）。"
+                f"（加权共识置信度 {consensus_confidence:.2f}，一致率 {agreement_ratio * 100:.1f}%）。{unavail_suffix}"
             ),
             label_scores=rounded_scores,
             hypotheses=items,
@@ -263,19 +292,34 @@ def _extract_agent_citations(
                 ),
             )
         if not citations:
+            is_live_context = (
+                str(db_ev.get("evidence_source", "")).upper() == "LIVE"
+                or str(log_ev.get("evidence_source", "")).upper() == "LIVE"
+                or str(db_ev.get("mode", "")).lower() == "live"
+                or str(log_ev.get("mode", "")).lower() == "live"
+            )
+            if is_live_context:
+                _add(
+                    "cache_telemetry",
+                    "UNAVAILABLE（未采集到 Redis 命中率/延迟遥测数据，不得推断缓存正常）",
+                    "cache_cross_check",
+                    "UNAVAILABLE",
+                )
+                return citations[:4], "UNAVAILABLE"
             src = str(db_ev.get("evidence_source") or a2a_ev.get("evidence_source") or "MOCK")
-            _add("cache_status", "未检测到 Redis 热点/击穿异常（排除缓存瓶颈）", "cache_cross_check", src)
+            _add("cache_status", "模拟交叉校验：未触发缓存击穿预设规则", "cache_cross_check", src)
     elif agent_id == "LOG_AGENT":
         if log_ev:
             src = str(log_ev.get("evidence_source", "MOCK"))
             tool = str(log_ev.get("source") or "log_diagnostics")
-            if log_ev.get("log_source_available") is False:
+            if log_ev.get("log_source_available") is False or log_ev.get("probe_available") is False:
                 _add(
                     "log_source_available",
-                    "false（当前环境未接入实时日志后端，无合成日志）",
+                    "UNAVAILABLE（日志遥测源不可达，无真实日志证据）",
                     tool,
-                    src,
+                    "UNAVAILABLE",
                 )
+                return citations[:4], "UNAVAILABLE"
             else:
                 _mine_dict(
                     log_ev,
@@ -291,6 +335,9 @@ def _extract_agent_citations(
                         "entries",
                     ),
                 )
+
+    if agent_id == "DB_AGENT" and db_ev.get("probe_available") is False:
+        return citations[:4], "UNAVAILABLE"
 
     resolved_source = (
         "LIVE"
