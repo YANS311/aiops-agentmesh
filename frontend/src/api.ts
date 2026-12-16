@@ -187,7 +187,12 @@ export interface SubscribeIncidentEventsOptions {
   initialLastEventId?: number;
 }
 
-const TERMINAL_INCIDENT_STATUSES = new Set(['RESOLVED', 'FAILED', 'REJECTED']);
+const TERMINAL_INCIDENT_STATUSES = new Set([
+  'RESOLVED',
+  'FAILED',
+  'REJECTED',
+  'NEEDS_HUMAN_REVIEW',
+]);
 
 function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
@@ -245,24 +250,16 @@ export function subscribeIncidentEvents(
 
   const processFrame = (frame: string): boolean => {
     let eventName = 'message';
-    let frameId: number | null = null;
     const dataLines: string[] = [];
-    for (const rawLine of frame.split(/\r?\n/)) {
+    for (const rawLine of frame.split('\n')) {
       if (!rawLine || rawLine.startsWith(':')) continue;
-      if (rawLine.startsWith('id:')) {
-        const parsedId = Number(rawLine.slice(3).trim());
-        if (Number.isFinite(parsedId) && parsedId > 0) {
-          frameId = parsedId;
-        }
-      } else if (rawLine.startsWith('event:')) {
+      if (rawLine.startsWith('event:')) {
         eventName = rawLine.slice(6).trim();
       } else if (rawLine.startsWith('data:')) {
         dataLines.push(rawLine.slice(5).trim());
       }
-    }
-
-    if (frameId !== null && frameId > lastEventId) {
-      lastEventId = frameId;
+      // NOTE: Intentionally do NOT advance lastEventId from `id:` here;
+      // lastEventId MUST only advance inside emitTrace() after full frame parsing & delivery.
     }
 
     if (dataLines.length > 0) {
@@ -278,33 +275,45 @@ export function subscribeIncidentEvents(
     return false;
   };
 
+  const fetchIncrementalTraces = async (): Promise<boolean> => {
+    const tracesUrl = `/api/v1/incidents/${incidentId}/traces?after_id=${lastEventId}`;
+    const tracesResp = await fetchImpl(tracesUrl, {
+      headers: authHeaders(token, false),
+      signal: controller.signal,
+    });
+    if (!tracesResp.ok) {
+      return false;
+    }
+    const batch = (await tracesResp.json()) as TraceEvent[];
+    if (Array.isArray(batch)) {
+      batch
+        .slice()
+        .sort((a, b) => a.id - b.id)
+        .forEach((ev) => emitTrace(ev));
+    }
+    return true;
+  };
+
   const runRestPollingFallback = async () => {
     while (!controller.signal.aborted && !completed) {
       try {
-        const tracesUrl = `/api/v1/incidents/${incidentId}/traces?after_id=${lastEventId}`;
-        const tracesResp = await fetchImpl(tracesUrl, {
-          headers: authHeaders(token, false),
-          signal: controller.signal,
-        });
-        if (tracesResp.ok) {
-          const batch = (await tracesResp.json()) as TraceEvent[];
-          if (Array.isArray(batch)) {
-            batch
-              .slice()
-              .sort((a, b) => a.id - b.id)
-              .forEach((ev) => emitTrace(ev));
-          }
-        }
-
-        const detailResp = await fetchImpl(`/api/v1/incidents/${incidentId}`, {
-          headers: authHeaders(token, false),
-          signal: controller.signal,
-        });
-        if (detailResp.ok) {
-          const detail = (await detailResp.json()) as { status?: string };
-          if (detail?.status && TERMINAL_INCIDENT_STATUSES.has(detail.status)) {
-            emitComplete();
-            return;
+        const tracesOk = await fetchIncrementalTraces();
+        if (tracesOk) {
+          const detailResp = await fetchImpl(`/api/v1/incidents/${incidentId}`, {
+            headers: authHeaders(token, false),
+            signal: controller.signal,
+          });
+          if (detailResp.ok) {
+            const detail = (await detailResp.json()) as { status?: string };
+            if (detail?.status && TERMINAL_INCIDENT_STATUSES.has(detail.status)) {
+              // Run one final incremental trace backfill AFTER observing terminal status
+              // so events written between the first trace query and terminal transition are never missed.
+              const finalBackfillOk = await fetchIncrementalTraces();
+              if (finalBackfillOk) {
+                emitComplete();
+                return;
+              }
+            }
           }
         }
       } catch {
@@ -343,11 +352,25 @@ export function subscribeIncidentEvents(
         const reader = resp.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
+        let pendingCR = false;
 
         while (!controller.signal.aborted) {
           const { value, done } = await reader.read();
           if (value) {
-            buffer += decoder.decode(value, { stream: !done });
+            let chunk = decoder.decode(value, { stream: !done });
+            if (pendingCR) {
+              chunk = '\r' + chunk;
+              pendingCR = false;
+            }
+            if (!done && chunk.endsWith('\r')) {
+              pendingCR = true;
+              chunk = chunk.slice(0, -1);
+            }
+            // Normalize CRLF and lone CR line endings per WHATWG SSE specification
+            buffer += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+          } else if (done && pendingCR) {
+            pendingCR = false;
+            buffer += '\n';
           }
 
           let boundary = buffer.indexOf('\n\n');
@@ -361,10 +384,8 @@ export function subscribeIncidentEvents(
           }
 
           if (done) {
-            const trailing = buffer.trim();
-            if (trailing && processFrame(trailing)) {
-              return;
-            }
+            // Per WHATWG SSE spec, any trailing bytes without a blank-line frame delimiter
+            // represent a truncated/incomplete frame and MUST be discarded without advancing lastEventId.
             if (!completed) {
               throw new Error('SSE stream closed prematurely before complete event');
             }

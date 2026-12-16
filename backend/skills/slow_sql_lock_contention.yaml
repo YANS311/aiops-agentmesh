@@ -15,9 +15,9 @@ remediation:
   requires_human_approval: true
   command_template: >
     SELECT pg_cancel_backend(pid) FROM pg_stat_activity
-    WHERE pid IN (41892, 41907) AND wait_event_type = 'Lock';
+    WHERE datname = current_database() AND pid = ANY(:approved_pids);
   blast_radius: >
-    Cancels 2 long-running batch settlement queries holding row locks on orders_ledger;
-    caller batch job will retry cleanly at next checkpoint.
+    Cancels approved blocking session(s) observed in pg_locks on the target database;
+    caller transactions may need to retry cleanly at next checkpoint.
   rollback_command: >
     POST /internal/jobs/settlement/requeue --batch-id=latest

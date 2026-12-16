@@ -195,7 +195,9 @@ async def _collect_live_pg_remediation_targets(
                       a.state = 'idle in transaction'
                       OR EXISTS (
                           SELECT 1 FROM pg_stat_activity w
-                          WHERE a.pid = ANY(pg_blocking_pids(w.pid))
+                          WHERE w.datname = current_database()
+                            AND w.datid = a.datid
+                            AND a.pid = ANY(pg_blocking_pids(w.pid))
                       )
                   )
                 ORDER BY a.pid ASC
@@ -886,7 +888,9 @@ async def _live_pg_terminate_whitelisted_backends(
                         (a.pid = pg_backend_pid()) AS is_self,
                         EXISTS (
                             SELECT 1 FROM pg_stat_activity w
-                            WHERE a.pid = ANY(pg_blocking_pids(w.pid))
+                            WHERE w.datname = current_database()
+                              AND w.datid = a.datid
+                              AND a.pid = ANY(pg_blocking_pids(w.pid))
                         ) AS is_blocking
                     FROM pg_stat_activity a
                     LEFT JOIN pg_roles r ON r.rolname = a.usename

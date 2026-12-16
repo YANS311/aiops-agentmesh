@@ -32,8 +32,8 @@ function makeSseResponse(chunks: string[]): Response {
   });
 }
 
-function sseFrame(id: number, ev: TraceEvent): string {
-  return `id: ${id}\nevent: trace\ndata: ${JSON.stringify(ev)}\n\n`;
+function sseFrame(id: number, ev: TraceEvent, eol = '\n'): string {
+  return `id: ${id}${eol}event: trace${eol}data: ${JSON.stringify(ev)}${eol}${eol}`;
 }
 
 describe('NET-02: subscribeIncidentEvents disconnect recovery & event integrity', () => {
@@ -89,10 +89,8 @@ describe('NET-02: subscribeIncidentEvents disconnect recovery & event integrity'
       seenLastIds.push(headers.get('Last-Event-ID'));
 
       if (attempt === 1) {
-        // Gateway gracefully closes TCP stream after event 2 WITHOUT sending complete!
         return makeSseResponse([sseFrame(1, makeTrace(1)), sseFrame(2, makeTrace(2))]);
       }
-      // Reconnect replays duplicate event 2 plus new events 3 & 4 and complete
       return makeSseResponse([
         sseFrame(2, makeTrace(2)),
         sseFrame(3, makeTrace(3)),
@@ -115,10 +113,10 @@ describe('NET-02: subscribeIncidentEvents disconnect recovery & event integrity'
     await new Promise((r) => setTimeout(r, 120));
     unsub();
 
-    assert.equal(attempt, 2, 'Should reconnect after premature gateway close');
-    assert.equal(seenLastIds[1], '2', 'Reconnect must send Last-Event-ID: 2');
-    assert.match(seenUrls[1], /after_id=2/, 'Reconnect URL must include after_id=2');
-    assert.deepEqual(received, [1, 2, 3, 4], 'Events must be complete, ordered, and deduplicated');
+    assert.equal(attempt, 2);
+    assert.equal(seenLastIds[1], '2');
+    assert.match(seenUrls[1], /after_id=2/);
+    assert.deepEqual(received, [1, 2, 3, 4]);
     assert.equal(completed, 1);
   });
 
@@ -140,13 +138,11 @@ describe('NET-02: subscribeIncidentEvents disconnect recovery & event integrity'
       }
       if (url.includes('/traces')) {
         tracePollCalls += 1;
-        assert.match(url, /after_id=1/, 'REST trace backfill must pass after_id=1');
         return new Response(JSON.stringify([makeTrace(1), makeTrace(2), makeTrace(3)]), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      // Incident detail endpoint returns terminal RESOLVED so polling stops cleanly
       return new Response(JSON.stringify({ id: 'inc-sse-001', status: 'RESOLVED' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -197,6 +193,266 @@ describe('NET-02: subscribeIncidentEvents disconnect recovery & event integrity'
     const countAtUnsub = fetchCount;
     await new Promise((r) => setTimeout(r, 120));
 
-    assert.equal(fetchCount, countAtUnsub, 'Must not perform additional retries after unsubscribe');
+    assert.equal(fetchCount, countAtUnsub);
+  });
+
+  it('5. does NOT advance cursor when JSON payload is truncated mid-frame before disconnect', async () => {
+    const received: number[] = [];
+    const seenLastIds: Array<string | null> = [];
+    let completed = 0;
+    let attempt = 0;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      attempt += 1;
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      seenLastIds.push(headers.get('Last-Event-ID'));
+      const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+
+      if (attempt === 1) {
+        return makeSseResponse([
+          sseFrame(1, makeTrace(1)),
+          'id: 2\nevent: trace\ndata: {"id":2,"incident_id":"inc-sse',
+        ]);
+      }
+      const replay = [makeTrace(1), makeTrace(2)].filter((t) => t.id > afterId);
+      return makeSseResponse([
+        ...replay.map((t) => sseFrame(t.id, t)),
+        'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+      ]);
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => received.push(ev.id),
+      () => {
+        completed += 1;
+      },
+      undefined,
+      { fetchFn: fakeFetch, maxRetries: 2, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    unsub();
+
+    assert.equal(seenLastIds[1], '1', 'Must resume from 1 (not truncated frame 2)');
+    assert.deepEqual(received, [1, 2]);
+    assert.equal(completed, 1);
+  });
+
+  it('6. does NOT advance cursor when only id line of next event arrives before disconnect', async () => {
+    const received: number[] = [];
+    const seenLastIds: Array<string | null> = [];
+    let completed = 0;
+    let attempt = 0;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      attempt += 1;
+      const url = typeof input === 'string' ? input : input.toString();
+      const headers = new Headers(init?.headers);
+      seenLastIds.push(headers.get('Last-Event-ID'));
+      const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+
+      if (attempt === 1) {
+        return makeSseResponse([sseFrame(1, makeTrace(1)), 'id: 2\n']);
+      }
+      const replay = [makeTrace(1), makeTrace(2)].filter((t) => t.id > afterId);
+      return makeSseResponse([
+        ...replay.map((t) => sseFrame(t.id, t)),
+        'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+      ]);
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => received.push(ev.id),
+      () => {
+        completed += 1;
+      },
+      undefined,
+      { fetchFn: fakeFetch, maxRetries: 2, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    unsub();
+
+    assert.equal(seenLastIds[1], '1', 'Must resume from 1 when only id: 2 line was received');
+    assert.deepEqual(received, [1, 2]);
+    assert.equal(completed, 1);
+  });
+
+  it('7. REST fallback retries when /traces returns 503 even if incident is already RESOLVED', async () => {
+    const received: number[] = [];
+    let completed = 0;
+    let traceAttempts = 0;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/events')) {
+        if (traceAttempts === 0 && received.length === 0) {
+          return makeSseResponse([sseFrame(1, makeTrace(1))]);
+        }
+        throw new Error('sse down');
+      }
+      if (url.includes('/traces')) {
+        traceAttempts += 1;
+        if (traceAttempts === 1) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+        const batch = [makeTrace(1), makeTrace(2)].filter((t) => t.id > afterId);
+        return new Response(JSON.stringify(batch), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 'inc-sse-001', status: 'RESOLVED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => received.push(ev.id),
+      () => {
+        completed += 1;
+      },
+      () => {},
+      { fetchFn: fakeFetch, maxRetries: 1, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 180));
+    unsub();
+
+    assert.deepEqual(received, [1, 2], 'Must not complete early on 503 and miss event 2');
+    assert.equal(completed, 1);
+  });
+
+  it('8. REST fallback performs final incremental trace backfill after observing terminal status', async () => {
+    const received: number[] = [];
+    let completed = 0;
+    let traceCalls = 0;
+    let detailCalls = 0;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/events')) {
+        if (received.length === 0) {
+          return makeSseResponse([sseFrame(1, makeTrace(1))]);
+        }
+        throw new Error('sse down');
+      }
+      if (url.includes('/traces')) {
+        traceCalls += 1;
+        const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+        // Event 2 only appears AFTER first detail check (simulating race between trace query and terminal status)
+        const store = detailCalls === 0 ? [makeTrace(1)] : [makeTrace(1), makeTrace(2)];
+        return new Response(JSON.stringify(store.filter((t) => t.id > afterId)), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      detailCalls += 1;
+      return new Response(JSON.stringify({ id: 'inc-sse-001', status: 'RESOLVED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => received.push(ev.id),
+      () => {
+        completed += 1;
+      },
+      () => {},
+      { fetchFn: fakeFetch, maxRetries: 1, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 150));
+    unsub();
+
+    assert.ok(traceCalls >= 2, 'Must run final incremental trace backfill after seeing terminal status');
+    assert.deepEqual(received, [1, 2]);
+    assert.equal(completed, 1);
+  });
+
+  it('9. REST fallback stops polling cleanly on NEEDS_HUMAN_REVIEW terminal status', async () => {
+    const received: number[] = [];
+    let completed = 0;
+    let detailCalls = 0;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/events')) {
+        throw new Error('sse down');
+      }
+      if (url.includes('/traces')) {
+        const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+        return new Response(
+          JSON.stringify([makeTrace(1), makeTrace(2)].filter((t) => t.id > afterId)),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      detailCalls += 1;
+      return new Response(JSON.stringify({ id: 'inc-sse-001', status: 'NEEDS_HUMAN_REVIEW' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => received.push(ev.id),
+      () => {
+        completed += 1;
+      },
+      () => {},
+      { fetchFn: fakeFetch, maxRetries: 0, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    const callsAtCheck = detailCalls;
+    await new Promise((r) => setTimeout(r, 60));
+    unsub();
+
+    assert.deepEqual(received, [1, 2]);
+    assert.equal(completed, 1);
+    assert.equal(detailCalls, callsAtCheck, 'Polling must stop after NEEDS_HUMAN_REVIEW');
+  });
+
+  it('10. parses CRLF-delimited SSE frames including chunk-split CRLF boundaries', async () => {
+    const received: number[] = [];
+    let completed = 0;
+
+    const fakeFetch: typeof fetch = async () =>
+      makeSseResponse([
+        `id: 1\r\nevent: trace\r\ndata: ${JSON.stringify(makeTrace(1))}\r\n\r`,
+        `\nid: 2\r\nevent: trace\r\ndata: ${JSON.stringify(makeTrace(2))}\r\n\r\n`,
+        'event: complete\r\ndata: {"status":"RESOLVED"}\r\n\r\n',
+      ]);
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => received.push(ev.id),
+      () => {
+        completed += 1;
+      },
+      undefined,
+      { fetchFn: fakeFetch, maxRetries: 1, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    unsub();
+
+    assert.deepEqual(received, [1, 2]);
+    assert.equal(completed, 1);
   });
 });

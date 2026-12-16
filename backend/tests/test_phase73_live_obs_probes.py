@@ -149,7 +149,10 @@ async def test_live_mode_loki_and_tempo_probes_populate_blackboard_with_zero_syn
         detail = await get_incident_full(sess, incident.id)
 
     assert detail is not None
-    assert detail.status == "PENDING_APPROVAL"
+    # Phase 8.8 evidence-sufficiency Fail-Closed: local test PG16 has low connection usage
+    # and 0 idle-in-transaction targets, so incident safely routes to NEEDS_HUMAN_REVIEW
+    # while still persisting full live Loki & Tempo blackboard evidence.
+    assert detail.status == "NEEDS_HUMAN_REVIEW"
     evidence = (detail.blackboard or {}).get("evidence", {})
 
     log_ev = evidence["log_diagnostics"]
@@ -211,7 +214,10 @@ async def test_live_mode_unreachable_loki_and_tempo_degrade_cleanly_without_mock
 
     # Worker must not crash or hang; incident still progresses safely.
     assert detail is not None
-    assert detail.status == "PENDING_APPROVAL"
+    # Phase 8.8 evidence-sufficiency Fail-Closed: local test PG16 has low connection usage
+    # and 0 idle-in-transaction targets, so incident safely routes to NEEDS_HUMAN_REVIEW
+    # while still persisting full live Loki & Tempo blackboard evidence.
+    assert detail.status == "NEEDS_HUMAN_REVIEW"
     evidence = (detail.blackboard or {}).get("evidence", {})
 
     log_ev = evidence["log_diagnostics"]

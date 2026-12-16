@@ -77,6 +77,8 @@ def coalition_confidence_gain(
         return 0.0
     complement = 1.0
     for hyp in subset:
+        if float(hyp.weight) <= 0.0 or str(hyp.evidence_source).upper() == "UNAVAILABLE":
+            continue
         if hyp.root_cause_label == target_root_cause:
             p = min(1.0, max(0.0, float(hyp.confidence)))
             complement *= 1.0 - p

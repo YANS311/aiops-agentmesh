@@ -1080,10 +1080,16 @@ export default function App() {
                                 className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
                                   evSrc === 'LIVE'
                                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                                    : 'bg-slate-800 text-amber-200 border-amber-500/30'
+                                    : evSrc === 'UNAVAILABLE'
+                                      ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                                      : 'bg-slate-800 text-amber-200 border-amber-500/30'
                                 }`}
                               >
-                                {evSrc === 'LIVE' ? 'LIVE 实测' : 'MOCK 仿真'}
+                                {evSrc === 'LIVE'
+                                  ? 'LIVE 实测'
+                                  : evSrc === 'UNAVAILABLE'
+                                    ? 'UNAVAILABLE 缺失'
+                                    : 'MOCK 仿真'}
                               </span>
                               <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300">
                                 {(hyp.confidence * 100).toFixed(0)}%

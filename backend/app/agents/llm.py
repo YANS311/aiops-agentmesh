@@ -526,9 +526,15 @@ class MockLLMProvider:
             "top_hotkeys",
             "expired_hotkey",
         )
-        has_redis_ev = any(k in db_ev for k in _redis_keys)
+        has_redis_ev = any(db_ev.get(k) is not None for k in _redis_keys)
         log_unavail = _is_unavailable(log_ev)
         db_unavail = _is_unavailable(db_ev)
+        is_live_context = (
+            str(db_ev.get("evidence_source", "")).upper() == "LIVE"
+            or str(log_ev.get("evidence_source", "")).upper() == "LIVE"
+            or str(db_ev.get("mode", "")).lower() == "live"
+            or str(log_ev.get("mode", "")).lower() == "live"
+        )
 
         if agent_id == "LOG_AGENT" and log_unavail:
             return DiagnosticHypothesis(
@@ -543,17 +549,10 @@ class MockLLMProvider:
                 ),
             )
 
-        if agent_id == "CACHE_AGENT" and not has_redis_ev and fault_type != "guidance_rag_retrieval_degradation":
-            # In pure MOCK unit-test mode without live probes, keep backward compatibility ONLY when
-            # neither db_ev nor log_ev is LIVE; whenever LIVE telemetry is active without Redis metrics,
-            # strictly declare UNAVAILABLE and never fabricate "Redis 状态正常".
-            is_live_context = (
-                str(db_ev.get("evidence_source", "")).upper() == "LIVE"
-                or str(log_ev.get("evidence_source", "")).upper() == "LIVE"
-                or str(db_ev.get("mode", "")).lower() == "live"
-                or str(log_ev.get("mode", "")).lower() == "live"
-            )
-            if is_live_context:
+        if agent_id == "CACHE_AGENT" and fault_type != "guidance_rag_retrieval_degradation":
+            if (db_unavail and fault_type not in {"db_connection_pool_exhausted", "slow_sql_lock_contention", "guidance_neo4j_slow_cypher"}) or (
+                not has_redis_ev and is_live_context
+            ):
                 return DiagnosticHypothesis(
                     agent_id=agent_id,
                     root_cause_label="evidence_unavailable",
@@ -561,13 +560,13 @@ class MockLLMProvider:
                     weight=0.0,
                     evidence_source="UNAVAILABLE",
                     evidence_summary=(
-                        "UNAVAILABLE: 未采集到 Redis 命中率或延迟遥测数据（数据缺失，无法确认缓存状态）。"
+                        "UNAVAILABLE: Redis 遥测探针不可达或未采集到有效缓存指标（数据缺失，严禁臆造缓存状态或回源倍数）。"
                     ),
                 )
 
-        if agent_id == "DB_AGENT" and db_unavail and fault_type in {
-            "db_connection_pool_exhausted",
-            "slow_sql_lock_contention",
+        if agent_id == "DB_AGENT" and db_unavail and fault_type not in {
+            "guidance_neo4j_slow_cypher",
+            "guidance_rag_retrieval_degradation",
         }:
             return DiagnosticHypothesis(
                 agent_id=agent_id,
@@ -576,7 +575,7 @@ class MockLLMProvider:
                 weight=0.0,
                 evidence_source="UNAVAILABLE",
                 evidence_summary=(
-                    f"UNAVAILABLE: 数据库遥测探针不可达（source={db_ev.get('source', 'unconfigured')}，数据缺失）。"
+                    f"UNAVAILABLE: 数据库/探针遥测不可达（source={db_ev.get('source', 'unconfigured')}，数据缺失）。"
                 ),
             )
 
@@ -591,6 +590,7 @@ class MockLLMProvider:
                 if (total_conn is not None and max_conn not in (None, 0))
                 else None
             )
+            db_label = fault_type
             if util is not None and util >= 0.80:
                 db_conf = 0.94
                 db_summary = (
@@ -600,34 +600,71 @@ class MockLLMProvider:
                 )
             elif total_conn is not None and max_conn is not None:
                 has_idle_signal = (int(idle_cnt or 0) > 0) or (len(cand_targets) > 0)
-                db_conf = 0.68 if has_idle_signal else 0.62
-                db_summary = (
-                    f"PG16 实测连接数 {total_conn}/{max_conn}（使用率 {util * 100:.1f}%，未达到连接池打满阈值），"
-                    f"观测到 {idle_cnt if idle_cnt is not None else 0} 个 idle-in-transaction 会话"
-                    f"（最长 {oldest_s if oldest_s is not None else 0}s，白名单候选目标 {len(cand_targets)} 个）；"
-                    "连接池耗尽为待确认假设。"
-                )
+                if has_idle_signal:
+                    db_conf = 0.45
+                    db_summary = (
+                        f"PG16 实测连接数 {total_conn}/{max_conn}（使用率 {util * 100:.1f}%，未达到连接池打满阈值），"
+                        f"观测到 {idle_cnt if idle_cnt is not None else 0} 个 idle-in-transaction 会话"
+                        f"（最长 {oldest_s if oldest_s is not None else 0}s，白名单候选目标 {len(cand_targets)} 个）；"
+                        "连接池耗尽为待确认假设。"
+                    )
+                else:
+                    db_conf = 0.20
+                    db_label = "insufficient_evidence"
+                    db_summary = (
+                        f"PG16 实测连接数 {total_conn}/{max_conn}（使用率 {util * 100:.1f}%），"
+                        "未观测到 idle-in-transaction 会话或白名单阻塞目标，缺乏连接池耗尽证据。"
+                    )
             else:
-                db_conf = 0.30
+                db_conf = 0.20
+                db_label = "insufficient_evidence"
                 db_summary = "UNAVAILABLE: 未采集到 PG16 连接数遥测数据（数据缺失）。"
 
             err_5m = log_ev.get("error_count_5m")
+            if err_5m is None:
+                err_5m = log_ev.get("error_count")
             log_entries = log_ev.get("entries") if isinstance(log_ev.get("entries"), list) else []
-            if err_5m is not None:
+            if err_5m is not None and int(err_5m) > 0:
                 log_conf = 0.86
                 log_summary = (
                     f"应用日志 5 分钟内出现 {err_5m} 次连接错误，与 {service_name} 连接池告警相关。"
                 )
             elif len(log_entries) > 0:
-                log_conf = 0.82
-                log_summary = (
-                    f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 相关错误日志，佐证数据库异常假设。"
+                joined_msgs = " ".join(
+                    str(e.get("message", "") if isinstance(e, dict) else e).lower()
+                    for e in log_entries
                 )
+                is_pool_specific = any(
+                    kw in joined_msgs
+                    for kw in ("pool", "connection", "too many clients", "idle in transaction", "pg.pool")
+                )
+                if is_pool_specific:
+                    log_conf = 0.82
+                    log_summary = (
+                        f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 数据库连接池相关错误日志。"
+                    )
+                else:
+                    log_conf = 0.45
+                    log_summary = (
+                        f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 普通错误/超时日志"
+                        "（未直接确认数据库连接池耗尽，需人工结合业务日志复核）。"
+                    )
+            elif log_ev.get("log_source_available") is True:
+                log_conf = 0.15
+                log_summary = f"Loki 查询成功，但未检索到 {service_name} 匹配错误日志。"
             else:
                 log_conf = 0.0
                 log_summary = f"UNAVAILABLE: 日志源未返回 {service_name} 错误计数或匹配日志（数据缺失）。"
+
+            if agent_id == "DB_AGENT":
+                return DiagnosticHypothesis(
+                    agent_id=agent_id,
+                    root_cause_label=db_label,
+                    confidence=db_conf,
+                    weight=1.0,
+                    evidence_summary=db_summary,
+                )
             mapping = {
-                "DB_AGENT": (db_conf, db_summary),
                 "LOG_AGENT": (log_conf, log_summary),
                 "CACHE_AGENT": (
                     0.35,
@@ -635,11 +672,23 @@ class MockLLMProvider:
                 ),
             }
         elif fault_type == "slow_sql_lock_contention":
+            waiting_locks = int(db_ev.get("waiting_locks") or 0)
+            blocking_pids = db_ev.get("blocking_pids") if isinstance(db_ev.get("blocking_pids"), list) else []
+            if agent_id == "DB_AGENT" and waiting_locks <= 0 and not blocking_pids:
+                return DiagnosticHypothesis(
+                    agent_id=agent_id,
+                    root_cause_label="insufficient_evidence",
+                    confidence=0.15,
+                    weight=1.0,
+                    evidence_summary=(
+                        "当前 pg_locks 未观测到等待锁（waiting_locks=0，blocking_pids=[]），缺乏锁争用支持证据。"
+                    ),
+                )
             mapping = {
                 "DB_AGENT": (
                     0.93,
-                    f"pg_locks 检测到 PID {db_ev.get('blocking_pids', [])} 持有 "
-                    f"{db_ev.get('blocked_relation', 'pg_locks')} 锁（waiting_locks={db_ev.get('waiting_locks', 0)}）。",
+                    f"pg_locks 检测到 PID {blocking_pids} 持有 "
+                    f"{db_ev.get('blocked_relation', 'pg_locks')} 锁（waiting_locks={waiting_locks}）。",
                 ),
                 "LOG_AGENT": (
                     0.84,
@@ -736,17 +785,23 @@ class MockLLMProvider:
             target_pids = [t["pid"] for t in cand_targets if isinstance(t, dict) and isinstance(t.get("pid"), int)]
             db_name = db_ev.get("database_name") or "unknown"
 
+            log_entries = log_ev.get("entries") if isinstance(log_ev.get("entries"), list) else []
+            err_5m = log_ev.get("error_count_5m")
+            if err_5m is None:
+                err_5m = log_ev.get("error_count")
             log_unavail = (
                 not log_ev
                 or log_ev.get("probe_available") is False
                 or log_ev.get("log_source_available") is False
-                or log_ev.get("error_count_5m") is None
             )
-            log_clause = (
-                "Loki 日志源 UNAVAILABLE（数据缺失，未采集到错误日志次数）"
-                if log_unavail
-                else f"日志采集到 5 分钟内 {log_ev.get('error_count_5m')} 次连接错误"
-            )
+            if log_unavail:
+                log_clause = "Loki 日志源 UNAVAILABLE（数据缺失，未采集到错误日志次数）"
+            elif err_5m is not None:
+                log_clause = f"日志采集到 5 分钟内 {err_5m} 次连接错误"
+            elif len(log_entries) > 0:
+                log_clause = f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 错误日志"
+            else:
+                log_clause = "Loki 查询成功但未检索到匹配错误日志"
             if total_conn is not None and max_conn not in (None, 0):
                 util = float(total_conn) / float(max_conn)
                 if util >= 0.80:
@@ -792,11 +847,30 @@ class MockLLMProvider:
                 if log_unavail
                 else f"blocking {log_ev.get('blocked_queries', 'N/A')} queries (p99={log_ev.get('p99_latency_ms', 'N/A')}ms)"
             )
-            root_cause = (
-                f"PG16 lock contention observed: blocking_pids={db_ev.get('blocking_pids', [])}, "
-                f"waiting_locks={db_ev.get('waiting_locks', 0)} on {db_ev.get('blocked_relation', 'pg_locks')}; "
-                f"{log_clause}."
-            )
+            waiting_locks = int(db_ev.get("waiting_locks") or 0)
+            blocking_pids = db_ev.get("blocking_pids") if isinstance(db_ev.get("blocking_pids"), list) else []
+            db_name = db_ev.get("database_name") or "current_database()"
+            if waiting_locks <= 0 and not blocking_pids:
+                root_cause = (
+                    f"PG16 当前未观测到等待锁（database={db_name}，waiting_locks=0，blocking_pids=[]）；"
+                    f"{log_clause}。"
+                )
+                blast_radius = f"Targets 0 blocking sessions on database {db_name} (no waiting locks observed)."
+                command = f"-- No blocking PIDs observed on database {db_name}; manual verification required."
+            else:
+                root_cause = (
+                    f"PG16 lock contention observed on {db_name}: blocking_pids={blocking_pids}, "
+                    f"waiting_locks={waiting_locks} on {db_ev.get('blocked_relation', 'pg_locks')}; "
+                    f"{log_clause}."
+                )
+                blast_radius = (
+                    f"Cancels {len(blocking_pids)} observed blocking session(s) on database {db_name} "
+                    f"(PIDs: {blocking_pids})."
+                )
+                command = (
+                    f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                    f"WHERE datname = '{db_name}' AND pid = ANY(ARRAY{blocking_pids});"
+                )
         elif fault_type == "guidance_neo4j_slow_cypher":
             a2a_ev = blackboard.get("a2a_diagnosis", {})
             root_cause = (
@@ -810,11 +884,33 @@ class MockLLMProvider:
                 f"空召回率 {a2a_ev.get('empty_recall_rate', 0.31)}，需下调 efSearch 并开启 BM25 降级。"
             )
         else:
-            root_cause = (
-                f"Hot key {db_ev.get('expired_hotkey', 'catalog:flash_sale:top100')} expired "
-                f"simultaneously (miss_rate={db_ev.get('miss_rate', 0.91)}), amplifying DB QPS by "
-                f"{db_ev.get('db_qps_amplification', '18.4x')} and triggering {log_ev.get('http_504_count_1m', 219)} 504s."
+            redis_unavail = (
+                not db_ev
+                or db_ev.get("probe_available") is False
+                or db_ev.get("execution_status") in {"EVIDENCE_UNAVAILABLE", "FAILED"}
+                or all(
+                    db_ev.get(k) is None
+                    for k in ("expired_hotkey", "miss_rate", "cache_hit_ratio", "db_qps_amplification")
+                )
             )
+            log_unavail = (
+                not log_ev
+                or log_ev.get("probe_available") is False
+                or log_ev.get("log_source_available") is False
+            )
+            if redis_unavail:
+                redis_clause = "Redis 探针 UNAVAILABLE（数据缺失，未采集到热点 Key 或回源倍数）"
+            else:
+                redis_clause = (
+                    f"Hot key {db_ev.get('expired_hotkey', 'N/A')} "
+                    f"(miss_rate={db_ev.get('miss_rate', 'N/A')}, "
+                    f"db_qps_amplification={db_ev.get('db_qps_amplification', 'N/A')})"
+                )
+            if log_unavail:
+                log_clause = "日志源 UNAVAILABLE（数据缺失，未采集到 504 统计）"
+            else:
+                log_clause = f"HTTP 504 count (1m): {log_ev.get('http_504_count_1m', 'N/A')}"
+            root_cause = f"{service_name} 缓存诊断：{redis_clause}；{log_clause}。"
 
         return RemediationProposal(
             root_cause_summary=root_cause,

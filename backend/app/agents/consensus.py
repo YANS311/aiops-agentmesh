@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.agents.llm import LLMProvider
 from app.agents.shapley import (
@@ -37,6 +37,8 @@ class ConsensusReport(BaseModel):
     reason: str
     label_scores: dict[str, float]
     hypotheses: list[DiagnosticHypothesis]
+    valid_voter_count: int = 0
+    unavailable_agents: list[str] = Field(default_factory=list)
 
     def to_json_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -93,6 +95,8 @@ class ConsensusArbiter:
                 ),
                 label_scores={},
                 hypotheses=items,
+                valid_voter_count=0,
+                unavailable_agents=unavailable_agents,
             )
 
         label_scores: dict[str, float] = {}
@@ -116,18 +120,31 @@ class ConsensusArbiter:
 
         has_conflict = disagreement_score > self.max_disagreement
         below_threshold = consensus_confidence < self.confidence_threshold
+        # Single remaining voter cannot self-confirm with weak/partial confidence;
+        # only strong direct primary-domain evidence (>= 0.85, e.g. real PG row-lock blocking
+        # or >= 80% pool saturation) may proceed when other telemetry sources are UNAVAILABLE.
+        insufficient_quorum = (
+            len(items) >= 2 and len(voting_items) < 2 and consensus_confidence < 0.85
+        )
+        insufficient_evidence = top_label in {"insufficient_evidence", "evidence_unavailable"}
         unavail_suffix = (
-            f"（不可用数据源：{', '.join(unavailable_agents)} 已标记 UNAVAILABLE 且未参与正向投票，当前结论基于部分证据，需人工确认）"
+            f"（有效投票智能体 {len(voting_items)}/{len(items)}，不可用数据源：{', '.join(unavailable_agents)} 已标记 UNAVAILABLE 且未参与正向投票）"
             if unavailable_agents
             else ""
         )
 
-        if has_conflict or below_threshold:
+        if has_conflict or below_threshold or insufficient_quorum or insufficient_evidence:
             reasons: list[str] = []
             if has_conflict:
                 reasons.append(
                     f"多智能体诊断意见存在严重分歧（分歧度 {disagreement_score:.2f} > 阈值 {self.max_disagreement:.2f}）"
                 )
+            if insufficient_quorum:
+                reasons.append(
+                    f"有效投票智能体不足（仅 {len(voting_items)}/{len(items)} 个），单一数据源无法形成多智能体共识"
+                )
+            if insufficient_evidence:
+                reasons.append("现有实测证据不足以确认根因（insufficient_evidence）")
             if below_threshold:
                 reasons.append(
                     f"最高候选根因 `{top_label}` 加权共识置信度不足（{consensus_confidence:.2f} < 阈值 {self.confidence_threshold:.2f}）"
@@ -141,9 +158,11 @@ class ConsensusArbiter:
                 disagreement_score=round(disagreement_score, 4),
                 confidence_threshold=self.confidence_threshold,
                 max_disagreement=self.max_disagreement,
-                reason="；".join(reasons) + f"。{unavail_suffix}已触发 Fail-Closed 共识冲突告警，强制挂起等待人工研判，严禁盲目生成高危修复。",
+                reason="；".join(reasons) + f"。{unavail_suffix}已触发 Fail-Closed 挂起等待人工研判，严禁盲目生成高危修复。",
                 label_scores=rounded_scores,
                 hypotheses=items,
+                valid_voter_count=len(voting_items),
+                unavailable_agents=unavailable_agents,
             )
 
         return ConsensusReport(
@@ -161,6 +180,8 @@ class ConsensusArbiter:
             ),
             label_scores=rounded_scores,
             hypotheses=items,
+            valid_voter_count=len(voting_items),
+            unavailable_agents=unavailable_agents,
         )
 
 
@@ -377,7 +398,12 @@ async def run_parallel_diagnosis_and_attribution(
         citations, ev_src = _extract_agent_citations(hyp.agent_id, evidence)
         if citations and not hyp.evidence_citations:
             hyp.evidence_citations = citations
-        hyp.evidence_source = ev_src
+        if str(hyp.evidence_source).upper() == "UNAVAILABLE" or str(ev_src).upper() == "UNAVAILABLE":
+            hyp.evidence_source = "UNAVAILABLE"
+            hyp.weight = 0.0
+            hyp.confidence = 0.0
+        else:
+            hyp.evidence_source = ev_src
 
     active_arbiter = arbiter or ConsensusArbiter()
     consensus = active_arbiter.arbitrate(hypotheses)

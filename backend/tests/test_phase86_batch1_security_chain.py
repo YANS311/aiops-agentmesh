@@ -408,11 +408,43 @@ async def test_sec01_blocks_missing_vanished_changed_tampered_and_expanded_targe
                 )
 
         # 6. Real Orchestrator flow: unapproved NEW target appears AFTER approval -> Fail-Closed!
+        # Supply a corroborating live Loki connection-pool log so 2/3 agents (DB + LOG) reach
+        # legitimate multi-agent consensus under Phase 8.8 evidence-sufficiency rules.
+        from app.observability.clients import LokiClient
+
+        def _loki_pool_transport(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "resultType": "streams",
+                        "result": [
+                            {
+                                "stream": {"service_name": "payment-core"},
+                                "values": [
+                                    ["1700000000000000000", "ERROR pg.pool.acquire: connection pool exhausted"]
+                                ],
+                            }
+                        ],
+                    },
+                },
+            )
+
+        corroborated_registry = ToolRegistry(
+            execution_mode="live",
+            enable_live_remediation=True,
+            live_remediation_allowed_app_name=TARGET_APP_NAME,
+            loki_client=LokiClient(
+                "http://loki.sec01.test",
+                transport=httpx.MockTransport(_loki_pool_transport),
+            ),
+        )
         orch = AIOpsOrchestrator(
             session_factory=session_factory,
             redis_bus=redis_bus,
             skill_registry=SkillRegistry(SKILLS_DIR),
-            tool_registry=registry,
+            tool_registry=corroborated_registry,
             llm_provider=MockLLMProvider(),
         )
         worker = AgentWorker(orch, worker_id="worker-sec01-expand")
