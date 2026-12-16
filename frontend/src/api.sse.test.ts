@@ -455,4 +455,262 @@ describe('NET-02: subscribeIncidentEvents disconnect recovery & event integrity'
     assert.deepEqual(received, [1, 2]);
     assert.equal(completed, 1);
   });
+
+  it('11. SSE: does NOT commit cursor or seenIds when onTrace throws on event 2; resumes from 1 and delivers [1, 2, 3]', async () => {
+    const delivered: number[] = [];
+    const seenLastIds: Array<string | null> = [];
+    const seenUrls: string[] = [];
+    let completed = 0;
+    let threwOnce = false;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      seenUrls.push(url);
+      const headers = new Headers(init?.headers);
+      seenLastIds.push(headers.get('Last-Event-ID'));
+      const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+      const replay = [makeTrace(1), makeTrace(2), makeTrace(3)].filter((t) => t.id > afterId);
+      return makeSseResponse([
+        ...replay.map((t) => sseFrame(t.id, t)),
+        'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+      ]);
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => {
+        if (ev.id === 2 && !threwOnce) {
+          threwOnce = true;
+          throw new Error('transient consumer render failure on 2');
+        }
+        delivered.push(ev.id);
+      },
+      () => {
+        completed += 1;
+      },
+      undefined,
+      { fetchFn: fakeFetch, maxRetries: 3, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 150));
+    unsub();
+
+    assert.equal(seenLastIds[1], '1', 'Reconnect after consumer failure on 2 must carry Last-Event-ID: 1');
+    assert.match(seenUrls[1], /after_id=1/, 'Reconnect URL must pass after_id=1');
+    assert.deepEqual(delivered, [1, 2, 3]);
+    assert.equal(completed, 1);
+  });
+
+  it('12. REST fallback: stops batch on consumer throw for event 2, retries from after_id=1, delivers [1, 2, 3]', async () => {
+    const delivered: number[] = [];
+    const traceAfterIds: number[] = [];
+    let completed = 0;
+    let threwOnce = false;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/events')) {
+        if (delivered.length === 0) {
+          return makeSseResponse([sseFrame(1, makeTrace(1))]);
+        }
+        throw new Error('sse down');
+      }
+      if (url.includes('/traces')) {
+        const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+        traceAfterIds.push(afterId);
+        const batch = [makeTrace(1), makeTrace(2), makeTrace(3)].filter((t) => t.id > afterId);
+        return new Response(JSON.stringify(batch), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 'inc-sse-001', status: 'RESOLVED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => {
+        if (ev.id === 2 && !threwOnce) {
+          threwOnce = true;
+          throw new Error('REST batch consumer failure on 2');
+        }
+        delivered.push(ev.id);
+      },
+      () => {
+        completed += 1;
+      },
+      () => {},
+      { fetchFn: fakeFetch, maxRetries: 1, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 180));
+    unsub();
+
+    assert.equal(traceAfterIds[0], 1);
+    assert.equal(traceAfterIds[1], 1, 'Retry after batch failure on 2 must still use after_id=1');
+    assert.deepEqual(delivered, [1, 2, 3]);
+    assert.equal(completed, 1);
+  });
+
+  it('13. persistent consumer failure on event 2 NEVER reports premature completion', async () => {
+    const delivered: number[] = [];
+    let completed = 0;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/events')) {
+        const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+        const batch = [makeTrace(1), makeTrace(2), makeTrace(3)].filter((t) => t.id > afterId);
+        return makeSseResponse([
+          ...batch.map((t) => sseFrame(t.id, t)),
+          'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+        ]);
+      }
+      if (url.includes('/traces')) {
+        const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+        return new Response(
+          JSON.stringify([makeTrace(1), makeTrace(2), makeTrace(3)].filter((t) => t.id > afterId)),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ id: 'inc-sse-001', status: 'RESOLVED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => {
+        if (ev.id === 2) {
+          throw new Error('permanent consumer failure on 2');
+        }
+        delivered.push(ev.id);
+      },
+      () => {
+        completed += 1;
+      },
+      () => {},
+      { fetchFn: fakeFetch, maxRetries: 1, baseRetryDelayMs: 5, pollIntervalMs: 15 }
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    unsub();
+
+    assert.deepEqual(delivered, [1]);
+    assert.equal(completed, 0, 'Must NEVER report completion when event 2 fails to be consumed');
+  });
+
+  it('14. awaits async onTrace rejection before committing cursor and recovers [1, 2, 3]', async () => {
+    const delivered: number[] = [];
+    let completed = 0;
+    let rejectedOnce = false;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+      const batch = [makeTrace(1), makeTrace(2), makeTrace(3)].filter((t) => t.id > afterId);
+      return makeSseResponse([
+        ...batch.map((t) => sseFrame(t.id, t)),
+        'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+      ]);
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      async (ev) => {
+        if (ev.id === 2 && !rejectedOnce) {
+          rejectedOnce = true;
+          throw new Error('async consumer rejection on 2');
+        }
+        delivered.push(ev.id);
+      },
+      () => {
+        completed += 1;
+      },
+      undefined,
+      { fetchFn: fakeFetch, maxRetries: 2, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 140));
+    unsub();
+
+    assert.deepEqual(delivered, [1, 2, 3]);
+    assert.equal(completed, 1);
+  });
+
+  it('15. validates frame/payload/incident_id consistency and supports non-consecutive global Trace IDs', async () => {
+    const delivered: number[] = [];
+    let completed = 0;
+
+    // Non-consecutive global IDs [10, 25, 42] MUST be delivered cleanly
+    const fakeFetchGood: typeof fetch = async () =>
+      makeSseResponse([
+        sseFrame(10, makeTrace(10)),
+        sseFrame(25, makeTrace(25)),
+        sseFrame(42, makeTrace(42)),
+        'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+      ]);
+
+    const unsub1 = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => delivered.push(ev.id),
+      () => {
+        completed += 1;
+      },
+      undefined,
+      { fetchFn: fakeFetchGood, maxRetries: 1, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    unsub1();
+    assert.deepEqual(delivered, [10, 25, 42]);
+    assert.equal(completed, 1);
+
+    // Mismatched incident_id MUST be rejected without premature completion
+    const badDelivered: number[] = [];
+    let badCompleted = 0;
+    const wrongInc = { ...makeTrace(1), incident_id: 'inc-other-999' };
+    const fakeFetchBad: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes('/events')) {
+        return makeSseResponse([
+          sseFrame(1, wrongInc),
+          'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+        ]);
+      }
+      if (url.includes('/traces')) {
+        return new Response(JSON.stringify([wrongInc]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 'inc-sse-001', status: 'RESOLVED' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const unsub2 = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => badDelivered.push(ev.id),
+      () => {
+        badCompleted += 1;
+      },
+      () => {},
+      { fetchFn: fakeFetchBad, maxRetries: 1, baseRetryDelayMs: 5, pollIntervalMs: 15 }
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    unsub2();
+    assert.deepEqual(badDelivered, []);
+    assert.equal(badCompleted, 0);
+  });
 });

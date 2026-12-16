@@ -213,7 +213,7 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<boolean> {
 export function subscribeIncidentEvents(
   incidentId: string,
   token: string,
-  onTrace: (ev: TraceEvent) => void,
+  onTrace: (ev: TraceEvent) => void | Promise<void>,
   onComplete: () => void,
   onError?: (err: Error) => void,
   options?: SubscribeIncidentEventsOptions
@@ -229,17 +229,36 @@ export function subscribeIncidentEvents(
   let completed = false;
   let errorNotified = false;
 
-  const emitTrace = (ev: TraceEvent) => {
+  // Strict consume-then-commit semantics:
+  // receive -> parse -> validate -> await onTrace(ev) -> commit seenIds & lastEventId.
+  // NOTE: At-least-once delivery; consumers must handle idempotent replay if throwing mid-processing.
+  const emitTrace = async (ev: TraceEvent, frameId?: number | null): Promise<void> => {
     if (controller.signal.aborted) return;
-    if (typeof ev.id === 'number') {
-      if (seenIds.has(ev.id)) {
-        if (ev.id > lastEventId) lastEventId = ev.id;
-        return;
-      }
-      seenIds.add(ev.id);
-      if (ev.id > lastEventId) lastEventId = ev.id;
+    if (!ev || typeof ev !== 'object') {
+      throw new Error('Invalid TraceEvent payload: expected object');
     }
-    onTrace(ev);
+    if (typeof ev.id !== 'number' || !Number.isInteger(ev.id) || ev.id <= 0) {
+      throw new Error(`Invalid TraceEvent id: ${String((ev as { id?: unknown }).id)}`);
+    }
+    if (frameId != null && frameId !== ev.id) {
+      throw new Error(`SSE frame id (${frameId}) does not match payload id (${ev.id})`);
+    }
+    if (typeof ev.incident_id !== 'string' || ev.incident_id !== incidentId) {
+      throw new Error(
+        `TraceEvent incident_id (${String(ev.incident_id)}) does not match subscribed incident (${incidentId})`
+      );
+    }
+    if (seenIds.has(ev.id)) {
+      return;
+    }
+
+    await onTrace(ev);
+
+    if (controller.signal.aborted) return;
+    seenIds.add(ev.id);
+    if (ev.id > lastEventId) {
+      lastEventId = ev.id;
+    }
   };
 
   const emitComplete = () => {
@@ -248,25 +267,32 @@ export function subscribeIncidentEvents(
     onComplete();
   };
 
-  const processFrame = (frame: string): boolean => {
+  const processFrame = async (frame: string): Promise<boolean> => {
     let eventName = 'message';
+    let frameId: number | null = null;
     const dataLines: string[] = [];
     for (const rawLine of frame.split('\n')) {
       if (!rawLine || rawLine.startsWith(':')) continue;
-      if (rawLine.startsWith('event:')) {
+      if (rawLine.startsWith('id:')) {
+        const rawId = rawLine.slice(3).trim();
+        const parsedId = Number(rawId);
+        if (!Number.isInteger(parsedId) || parsedId <= 0) {
+          throw new Error(`Invalid SSE frame id: ${rawId}`);
+        }
+        frameId = parsedId;
+      } else if (rawLine.startsWith('event:')) {
         eventName = rawLine.slice(6).trim();
       } else if (rawLine.startsWith('data:')) {
         dataLines.push(rawLine.slice(5).trim());
       }
-      // NOTE: Intentionally do NOT advance lastEventId from `id:` here;
-      // lastEventId MUST only advance inside emitTrace() after full frame parsing & delivery.
+      // lastEventId MUST NOT advance here; only inside emitTrace() after onTrace() succeeds.
     }
 
     if (dataLines.length > 0) {
       const payloadStr = dataLines.join('\n');
       if (eventName === 'trace') {
         const parsed = JSON.parse(payloadStr) as TraceEvent;
-        emitTrace(parsed);
+        await emitTrace(parsed, frameId);
       } else if (eventName === 'complete') {
         emitComplete();
         return true;
@@ -284,12 +310,13 @@ export function subscribeIncidentEvents(
     if (!tracesResp.ok) {
       return false;
     }
-    const batch = (await tracesResp.json()) as TraceEvent[];
-    if (Array.isArray(batch)) {
-      batch
-        .slice()
-        .sort((a, b) => a.id - b.id)
-        .forEach((ev) => emitTrace(ev));
+    const batch = (await tracesResp.json()) as unknown;
+    if (!Array.isArray(batch)) {
+      return false;
+    }
+    const sorted = (batch as TraceEvent[]).slice().sort((a, b) => (a?.id ?? 0) - (b?.id ?? 0));
+    for (const ev of sorted) {
+      await emitTrace(ev);
     }
     return true;
   };
@@ -377,7 +404,7 @@ export function subscribeIncidentEvents(
           while (boundary !== -1) {
             const frame = buffer.slice(0, boundary);
             buffer = buffer.slice(boundary + 2);
-            if (processFrame(frame)) {
+            if (await processFrame(frame)) {
               return;
             }
             boundary = buffer.indexOf('\n\n');
