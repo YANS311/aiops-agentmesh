@@ -23,6 +23,211 @@ DEFAULT_CONFIDENCE_THRESHOLD = 0.60
 DEFAULT_MAX_DISAGREEMENT = 0.40
 
 
+_POOL_LOG_KEYWORDS: tuple[str, ...] = (
+    "connection pool exhausted",
+    "pool exhausted",
+    "too many clients",
+    "remaining connection slots",
+    "pg.pool",
+    "idle in transaction",
+    "pool acquire timeout",
+    "connection pool",
+)
+
+
+class EvidenceSufficiencyVerdict(BaseModel):
+    """Deterministic verdict separating evidence availability from evidence sufficiency."""
+
+    sufficient: bool
+    available_sources: list[str] = Field(default_factory=list)
+    unavailable_sources: list[str] = Field(default_factory=list)
+    independent_supporting_sources: int = 0
+    reason: str = ""
+
+
+def _is_live_or_mixed_telemetry(evidence: dict[str, Any]) -> bool:
+    for key in ("db_diagnostics", "log_diagnostics", "a2a_diagnosis"):
+        ev = evidence.get(key)
+        if isinstance(ev, dict):
+            if (
+                str(ev.get("mode") or "").lower() == "live"
+                or str(ev.get("evidence_source") or "").upper() == "LIVE"
+            ):
+                return True
+    return False
+
+
+def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any]) -> bool:
+    if (
+        not log_ev
+        or log_ev.get("probe_available") is False
+        or log_ev.get("log_source_available") is False
+    ):
+        return False
+    entries = log_ev.get("entries")
+    if isinstance(entries, list):
+        if not entries:
+            return False
+        joined = " ".join(
+            str(e.get("message", "") if isinstance(e, dict) else e).lower()
+            for e in entries
+        )
+        return any(kw in joined for kw in _POOL_LOG_KEYWORDS)
+    # Only mock-shape fixtures without `entries` carry `error_count_5m`
+    err_5m = log_ev.get("error_count_5m")
+    return err_5m is not None and int(err_5m) > 0
+
+
+def evaluate_evidence_sufficiency(
+    fault_type: str,
+    evidence: dict[str, Any],
+) -> EvidenceSufficiencyVerdict:
+    """Deterministic Evidence Sufficiency Gate independent of LLM self-reported confidence."""
+    log_ev = evidence.get("log_diagnostics") if isinstance(evidence.get("log_diagnostics"), dict) else {}
+    db_ev = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
+
+    if not _is_live_or_mixed_telemetry(evidence):
+        return EvidenceSufficiencyVerdict(
+            sufficient=True,
+            available_sources=["mock_fixture"],
+            independent_supporting_sources=2,
+            reason="MOCK fixture telemetry mode (isolated from LIVE diagnosis gate).",
+        )
+
+    avail: list[str] = []
+    unavail: list[str] = []
+    log_ok = bool(
+        log_ev
+        and log_ev.get("probe_available") is not False
+        and log_ev.get("log_source_available") is not False
+        and log_ev.get("execution_status") not in {"EVIDENCE_UNAVAILABLE", "FAILED"}
+    )
+    db_ok = bool(
+        db_ev
+        and db_ev.get("probe_available") is not False
+        and db_ev.get("execution_status") not in {"EVIDENCE_UNAVAILABLE", "FAILED"}
+    )
+    (avail if log_ok else unavail).append("log_diagnostics")
+    (avail if db_ok else unavail).append("db_diagnostics")
+
+    if not avail:
+        return EvidenceSufficiencyVerdict(
+            sufficient=False,
+            available_sources=[],
+            unavailable_sources=unavail,
+            independent_supporting_sources=0,
+            reason="所有实测遥测源均不可用（UNAVAILABLE），证据不足。",
+        )
+
+    if fault_type == "db_connection_pool_exhausted":
+        explicit_pool_log = _has_explicit_pool_exhaustion_log(log_ev)
+        total_conn = db_ev.get("total_connections") if db_ok else None
+        max_conn = db_ev.get("max_connections") if db_ok else None
+        idle_cnt = int(db_ev.get("idle_in_transaction_count") or 0) if db_ok else 0
+        cand_targets = (
+            db_ev.get("candidate_targets")
+            if (db_ok and isinstance(db_ev.get("candidate_targets"), list))
+            else []
+        )
+        util = (
+            (float(total_conn) / float(max_conn))
+            if (total_conn is not None and max_conn not in (None, 0))
+            else None
+        )
+        has_idle_or_targets = idle_cnt > 0 or len(cand_targets) > 0
+        supporting = int(explicit_pool_log) + int(db_ok and has_idle_or_targets)
+
+        if explicit_pool_log and db_ok and (has_idle_or_targets or (util is not None and util >= 0.80)):
+            return EvidenceSufficiencyVerdict(
+                sufficient=True,
+                available_sources=avail,
+                unavailable_sources=unavail,
+                independent_supporting_sources=max(2, supporting),
+                reason="明确连接池耗尽日志与数据库空闲事务/高占用实测相互印证。",
+            )
+        if db_ok and util is not None and util >= 0.80 and has_idle_or_targets:
+            return EvidenceSufficiencyVerdict(
+                sufficient=True,
+                available_sources=avail,
+                unavailable_sources=unavail,
+                independent_supporting_sources=1,
+                reason="数据库高连接占比且观测到明确 idle-in-transaction 目标。",
+            )
+        return EvidenceSufficiencyVerdict(
+            sufficient=False,
+            available_sources=avail,
+            unavailable_sources=unavail,
+            independent_supporting_sources=supporting,
+            reason=(
+                "连接池耗尽证据不足：普通 504/通用错误计数或单靠 PG max_connections 容量占比"
+                "（无 idle-in-transaction/明确连接池获取超时日志）无法确认应用连接池耗尽。"
+            ),
+        )
+
+    if fault_type == "slow_sql_lock_contention":
+        waiting_locks = int(db_ev.get("waiting_locks") or 0) if db_ok else 0
+        blocking_pids = (
+            db_ev.get("blocking_pids")
+            if (db_ok and isinstance(db_ev.get("blocking_pids"), list))
+            else []
+        )
+        if db_ok and waiting_locks > 0 and len(blocking_pids) > 0:
+            return EvidenceSufficiencyVerdict(
+                sufficient=True,
+                available_sources=avail,
+                unavailable_sources=unavail,
+                independent_supporting_sources=1,
+                reason=f"pg_locks 直接观测到同库阻塞链（waiting_locks={waiting_locks}, blocking_pids={blocking_pids}）。",
+            )
+        return EvidenceSufficiencyVerdict(
+            sufficient=False,
+            available_sources=avail,
+            unavailable_sources=unavail,
+            independent_supporting_sources=0,
+            reason=(
+                f"锁争用证据不足：waiting_locks={waiting_locks}, blocking_pids={blocking_pids}，"
+                "未观测到可归因的本库阻塞方。"
+            ),
+        )
+
+    if fault_type == "redis_cache_stampede":
+        miss_rate = db_ev.get("miss_rate") if db_ok else None
+        misses = db_ev.get("keyspace_misses") if db_ok else None
+        has_stampede_metric = (
+            db_ok
+            and miss_rate is not None
+            and float(miss_rate) >= 0.50
+            and (misses is None or int(misses) > 0)
+        )
+        has_log_support = log_ok and bool(log_ev.get("entries") or log_ev.get("http_504_count_1m"))
+        if has_stampede_metric and has_log_support:
+            return EvidenceSufficiencyVerdict(
+                sufficient=True,
+                available_sources=avail,
+                unavailable_sources=unavail,
+                independent_supporting_sources=2,
+                reason="Redis 高未命中率实测与上游错误日志相互印证。",
+            )
+        return EvidenceSufficiencyVerdict(
+            sufficient=False,
+            available_sources=avail,
+            unavailable_sources=unavail,
+            independent_supporting_sources=int(has_stampede_metric),
+            reason=(
+                f"缓存击穿证据不足：miss_rate={miss_rate}, keyspace_misses={misses}，"
+                "正常命中计数或单一探针不足以确认缓存击穿。"
+            ),
+        )
+
+    return EvidenceSufficiencyVerdict(
+        sufficient=True,
+        available_sources=avail,
+        unavailable_sources=unavail,
+        independent_supporting_sources=len(avail),
+        reason="Generic live telemetry check passed.",
+    )
+
+
 class ConsensusReport(BaseModel):
     """Structured output produced by the Consensus Arbiter."""
 
@@ -39,6 +244,8 @@ class ConsensusReport(BaseModel):
     hypotheses: list[DiagnosticHypothesis]
     valid_voter_count: int = 0
     unavailable_agents: list[str] = Field(default_factory=list)
+    evidence_sufficient: bool = True
+    evidence_sufficiency_reason: str = ""
 
     def to_json_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -56,7 +263,12 @@ class ConsensusArbiter:
         self.confidence_threshold = confidence_threshold
         self.max_disagreement = max_disagreement
 
-    def arbitrate(self, hypotheses: Sequence[DiagnosticHypothesis]) -> ConsensusReport:
+    def arbitrate(
+        self,
+        hypotheses: Sequence[DiagnosticHypothesis],
+        *,
+        evidence_verdict: EvidenceSufficiencyVerdict | None = None,
+    ) -> ConsensusReport:
         items = list(hypotheses)
         if not items:
             return ConsensusReport(
@@ -97,6 +309,10 @@ class ConsensusArbiter:
                 hypotheses=items,
                 valid_voter_count=0,
                 unavailable_agents=unavailable_agents,
+                evidence_sufficient=False,
+                evidence_sufficiency_reason=(
+                    evidence_verdict.reason if evidence_verdict is not None else "所有遥测源均不可用。"
+                ),
             )
 
         label_scores: dict[str, float] = {}
@@ -126,7 +342,12 @@ class ConsensusArbiter:
         insufficient_quorum = (
             len(items) >= 2 and len(voting_items) < 2 and consensus_confidence < 0.85
         )
-        insufficient_evidence = top_label in {"insufficient_evidence", "evidence_unavailable"}
+        insufficient_evidence = (
+            top_label in {"insufficient_evidence", "evidence_unavailable"}
+            or (evidence_verdict is not None and not evidence_verdict.sufficient)
+        )
+        ev_sufficient_flag = not insufficient_evidence
+        ev_reason = evidence_verdict.reason if evidence_verdict is not None else ""
         unavail_suffix = (
             f"（有效投票智能体 {len(voting_items)}/{len(items)}，不可用数据源：{', '.join(unavailable_agents)} 已标记 UNAVAILABLE 且未参与正向投票）"
             if unavailable_agents
@@ -144,7 +365,7 @@ class ConsensusArbiter:
                     f"有效投票智能体不足（仅 {len(voting_items)}/{len(items)} 个），单一数据源无法形成多智能体共识"
                 )
             if insufficient_evidence:
-                reasons.append("现有实测证据不足以确认根因（insufficient_evidence）")
+                reasons.append(ev_reason or "现有实测证据不足以确认根因（insufficient_evidence）")
             if below_threshold:
                 reasons.append(
                     f"最高候选根因 `{top_label}` 加权共识置信度不足（{consensus_confidence:.2f} < 阈值 {self.confidence_threshold:.2f}）"
@@ -163,6 +384,8 @@ class ConsensusArbiter:
                 hypotheses=items,
                 valid_voter_count=len(voting_items),
                 unavailable_agents=unavailable_agents,
+                evidence_sufficient=ev_sufficient_flag,
+                evidence_sufficiency_reason=ev_reason,
             )
 
         return ConsensusReport(
@@ -182,6 +405,8 @@ class ConsensusArbiter:
             hypotheses=items,
             valid_voter_count=len(voting_items),
             unavailable_agents=unavailable_agents,
+            evidence_sufficient=True,
+            evidence_sufficiency_reason=ev_reason,
         )
 
 
@@ -406,7 +631,8 @@ async def run_parallel_diagnosis_and_attribution(
             hyp.evidence_source = ev_src
 
     active_arbiter = arbiter or ConsensusArbiter()
-    consensus = active_arbiter.arbitrate(hypotheses)
+    evidence_verdict = evaluate_evidence_sufficiency(fault_type, evidence)
+    consensus = active_arbiter.arbitrate(hypotheses, evidence_verdict=evidence_verdict)
     target_label = consensus.agreed_root_cause or consensus.top_candidate_root_cause
     shapley = compute_exact_shapley(hypotheses, target_root_cause=target_label)
     return consensus, shapley

@@ -591,15 +591,22 @@ class MockLLMProvider:
                 else None
             )
             db_label = fault_type
-            if util is not None and util >= 0.80:
+            has_idle_signal = (int(idle_cnt or 0) > 0) or (len(cand_targets) > 0)
+            if util is not None and util >= 0.80 and (has_idle_signal or not is_live_context):
                 db_conf = 0.94
                 db_summary = (
                     f"PG16 连接使用率高 ({total_conn}/{max_conn}, {util:.0%})，"
                     f"存在 {idle_cnt if idle_cnt is not None else 0} 个 idle-in-transaction 会话"
                     f"（最长 {oldest_s if oldest_s is not None else 0}s）。"
                 )
+            elif util is not None and util >= 0.80:
+                db_conf = 0.35
+                db_label = "insufficient_evidence"
+                db_summary = (
+                    f"PG16 实例连接占比 {total_conn}/{max_conn}（{util:.0%}，仅反映 max_connections 容量预警），"
+                    "未观测到 idle-in-transaction 会话或白名单目标，无法单独确认应用连接池耗尽。"
+                )
             elif total_conn is not None and max_conn is not None:
-                has_idle_signal = (int(idle_cnt or 0) > 0) or (len(cand_targets) > 0)
                 if has_idle_signal:
                     db_conf = 0.45
                     db_summary = (
@@ -620,41 +627,52 @@ class MockLLMProvider:
                 db_label = "insufficient_evidence"
                 db_summary = "UNAVAILABLE: 未采集到 PG16 连接数遥测数据（数据缺失）。"
 
+            log_entries = log_ev.get("entries") if isinstance(log_ev.get("entries"), list) else None
             err_5m = log_ev.get("error_count_5m")
-            if err_5m is None:
-                err_5m = log_ev.get("error_count")
-            log_entries = log_ev.get("entries") if isinstance(log_ev.get("entries"), list) else []
-            if err_5m is not None and int(err_5m) > 0:
-                log_conf = 0.86
-                log_summary = (
-                    f"应用日志 5 分钟内出现 {err_5m} 次连接错误，与 {service_name} 连接池告警相关。"
-                )
-            elif len(log_entries) > 0:
+            log_label = fault_type
+            if log_entries is not None and len(log_entries) > 0:
                 joined_msgs = " ".join(
                     str(e.get("message", "") if isinstance(e, dict) else e).lower()
                     for e in log_entries
                 )
                 is_pool_specific = any(
                     kw in joined_msgs
-                    for kw in ("pool", "connection", "too many clients", "idle in transaction", "pg.pool")
+                    for kw in (
+                        "connection pool exhausted",
+                        "pool exhausted",
+                        "too many clients",
+                        "remaining connection slots",
+                        "idle in transaction",
+                        "pg.pool",
+                        "pool acquire timeout",
+                        "connection pool",
+                    )
                 )
                 if is_pool_specific:
                     log_conf = 0.82
                     log_summary = (
-                        f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 数据库连接池相关错误日志。"
+                        f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 明确数据库连接池异常日志。"
                     )
                 else:
-                    log_conf = 0.45
+                    log_conf = 0.25
+                    log_label = "insufficient_evidence"
                     log_summary = (
                         f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 普通错误/超时日志"
-                        "（未直接确认数据库连接池耗尽，需人工结合业务日志复核）。"
+                        "（非明确连接池耗尽日志，不能单独确认连接池耗尽）。"
                     )
-            elif log_ev.get("log_source_available") is True:
+            elif log_entries is not None and log_ev.get("log_source_available") is True:
                 log_conf = 0.15
+                log_label = "insufficient_evidence"
                 log_summary = f"Loki 查询成功，但未检索到 {service_name} 匹配错误日志。"
+            elif not is_live_context and err_5m is not None and int(err_5m) > 0:
+                log_conf = 0.86
+                log_summary = (
+                    f"应用日志 5 分钟内出现 {err_5m} 次连接错误，与 {service_name} 连接池告警相关。"
+                )
             else:
                 log_conf = 0.0
-                log_summary = f"UNAVAILABLE: 日志源未返回 {service_name} 错误计数或匹配日志（数据缺失）。"
+                log_label = "insufficient_evidence"
+                log_summary = f"UNAVAILABLE: 日志源未返回 {service_name} 明确连接池错误日志（数据缺失）。"
 
             if agent_id == "DB_AGENT":
                 return DiagnosticHypothesis(
@@ -664,8 +682,15 @@ class MockLLMProvider:
                     weight=1.0,
                     evidence_summary=db_summary,
                 )
+            if agent_id == "LOG_AGENT":
+                return DiagnosticHypothesis(
+                    agent_id=agent_id,
+                    root_cause_label=log_label,
+                    confidence=log_conf,
+                    weight=1.0,
+                    evidence_summary=log_summary,
+                )
             mapping = {
-                "LOG_AGENT": (log_conf, log_summary),
                 "CACHE_AGENT": (
                     0.35,
                     "Redis 7 命中率与延迟处于正常区间（模拟交叉校验），间接佐证瓶颈位于下游数据库连接池。",
@@ -674,14 +699,14 @@ class MockLLMProvider:
         elif fault_type == "slow_sql_lock_contention":
             waiting_locks = int(db_ev.get("waiting_locks") or 0)
             blocking_pids = db_ev.get("blocking_pids") if isinstance(db_ev.get("blocking_pids"), list) else []
-            if agent_id == "DB_AGENT" and waiting_locks <= 0 and not blocking_pids:
+            if agent_id == "DB_AGENT" and (waiting_locks <= 0 or not blocking_pids):
                 return DiagnosticHypothesis(
                     agent_id=agent_id,
                     root_cause_label="insufficient_evidence",
-                    confidence=0.15,
+                    confidence=0.15 if waiting_locks <= 0 else 0.25,
                     weight=1.0,
                     evidence_summary=(
-                        "当前 pg_locks 未观测到等待锁（waiting_locks=0，blocking_pids=[]），缺乏锁争用支持证据。"
+                        f"当前 pg_locks 未观测到可归因的本库阻塞方（waiting_locks={waiting_locks}，blocking_pids={blocking_pids}），缺乏锁争用支持证据。"
                     ),
                 )
             mapping = {
@@ -734,6 +759,43 @@ class MockLLMProvider:
                 ),
             }
         else:
+            if is_live_context:
+                if agent_id == "DB_AGENT":
+                    return DiagnosticHypothesis(
+                        agent_id=agent_id,
+                        root_cause_label="evidence_unavailable",
+                        confidence=0.0,
+                        weight=0.0,
+                        evidence_source="UNAVAILABLE",
+                        evidence_summary=(
+                            "UNAVAILABLE: 未采集独立数据库回源遥测（不得复用单一 Redis 探针伪造多源投票）。"
+                        ),
+                    )
+                if agent_id == "CACHE_AGENT":
+                    miss_rate = db_ev.get("miss_rate")
+                    hits = db_ev.get("keyspace_hits")
+                    misses = db_ev.get("keyspace_misses")
+                    if miss_rate is None or float(miss_rate) < 0.50 or (misses is not None and int(misses) == 0):
+                        return DiagnosticHypothesis(
+                            agent_id=agent_id,
+                            root_cause_label="insufficient_evidence",
+                            confidence=0.15,
+                            weight=1.0,
+                            evidence_summary=(
+                                f"Redis 实测累计 keyspace_hits={hits}, keyspace_misses={misses}, "
+                                f"miss_rate={miss_rate}（未观测到缓存击穿特征，且累计计数不可冒充窗口异常率）。"
+                            ),
+                        )
+                    return DiagnosticHypothesis(
+                        agent_id=agent_id,
+                        root_cause_label=fault_type,
+                        confidence=0.80,
+                        weight=1.0,
+                        evidence_summary=(
+                            f"Redis 实测 miss_rate={miss_rate}（keyspace_misses={misses}, keyspace_hits={hits}），"
+                            "存在明显未命中异常信号。"
+                        ),
+                    )
             mapping = {
                 "CACHE_AGENT": (
                     0.95,
