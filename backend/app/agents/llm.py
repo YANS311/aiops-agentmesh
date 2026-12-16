@@ -699,7 +699,12 @@ class MockLLMProvider:
         elif fault_type == "slow_sql_lock_contention":
             waiting_locks = int(db_ev.get("waiting_locks") or 0)
             blocking_pids = db_ev.get("blocking_pids") if isinstance(db_ev.get("blocking_pids"), list) else []
-            if agent_id == "DB_AGENT" and (waiting_locks <= 0 or not blocking_pids):
+            missing_lock_evidence = (
+                (waiting_locks <= 0 or not blocking_pids)
+                if is_live_context
+                else (not blocking_pids)
+            )
+            if agent_id == "DB_AGENT" and missing_lock_evidence:
                 return DiagnosticHypothesis(
                     agent_id=agent_id,
                     root_cause_label="insufficient_evidence",
