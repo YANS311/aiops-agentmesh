@@ -141,7 +141,7 @@ async def test_sec_cross_db_same_app_name_excluded_from_collection_and_execution
 
             async with session_factory() as probe_session:
                 inst_id, collected_db, targets = await _collect_live_pg_remediation_targets(
-                    probe_session, app_name
+                    probe_session, app_name, operation="terminate_idle_in_tx_and_recycle_pool"
                 )
                 assert collected_db == auth_db_name
                 collected_pids = [t["pid"] for t in targets]

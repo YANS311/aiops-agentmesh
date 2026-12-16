@@ -154,11 +154,40 @@ def _inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+PG_OPERATION_SPECS: dict[str, dict[str, str]] = {
+    "cancel_blocking_backend_pid": {
+        "eligibility_rule": "blocking_only",
+        "pg_admin_function": "pg_cancel_backend",
+    },
+    "terminate_idle_in_tx_and_recycle_pool": {
+        "eligibility_rule": "idle_in_tx_only",
+        "pg_admin_function": "pg_terminate_backend",
+    },
+}
+
+
+def get_pg_operation_spec(operation: str | None) -> dict[str, str]:
+    """Single source of truth for PG write-operation eligibility & admin function."""
+    if not operation or operation not in PG_OPERATION_SPECS:
+        raise ValueError(
+            f"Unsupported or missing PG remediation operation {operation!r}; "
+            f"expected one of {sorted(PG_OPERATION_SPECS)}."
+        )
+    return PG_OPERATION_SPECS[operation]
+
+
 async def _collect_live_pg_remediation_targets(
     session: AsyncSession,
     allowed_app: str,
+    *,
+    operation: str | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
-    """Read-only collector for trusted PG16 candidate remediation target identities."""
+    """Read-only collector for trusted PG16 candidate remediation target identities,
+    strictly scoped by `operation` (`blocking_only` vs `idle_in_tx_only`).
+    """
+    op_spec = get_pg_operation_spec(operation)
+    eligibility_rule = op_spec["eligibility_rule"]
+
     meta = (
         await session.execute(
             text(
@@ -174,10 +203,25 @@ async def _collect_live_pg_remediation_targets(
     db_name = str(meta.db_name)
     instance_id = str(meta.instance_id)
 
+    if eligibility_rule == "blocking_only":
+        eligibility_clause = """
+                  AND EXISTS (
+                      SELECT 1 FROM pg_stat_activity w
+                      WHERE w.datname = current_database()
+                        AND w.datid = a.datid
+                        AND w.wait_event_type = 'Lock'
+                        AND a.pid = ANY(pg_blocking_pids(w.pid))
+                  )
+        """
+    else:
+        eligibility_clause = """
+                  AND a.state = 'idle in transaction'
+        """
+
     rows = (
         await session.execute(
             text(
-                """
+                f"""
                 SELECT
                     a.pid AS pid,
                     a.datid AS datid,
@@ -191,15 +235,7 @@ async def _collect_live_pg_remediation_targets(
                   AND a.application_name = :app_name
                   AND a.pid <> pg_backend_pid()
                   AND COALESCE(r.rolsuper, true) = false
-                  AND (
-                      a.state = 'idle in transaction'
-                      OR EXISTS (
-                          SELECT 1 FROM pg_stat_activity w
-                          WHERE w.datname = current_database()
-                            AND w.datid = a.datid
-                            AND a.pid = ANY(pg_blocking_pids(w.pid))
-                      )
-                  )
+                  {eligibility_clause}
                 ORDER BY a.pid ASC
                 LIMIT 20
                 """
@@ -217,6 +253,8 @@ async def _collect_live_pg_remediation_targets(
             "backend_start": r.backend_start.isoformat() if r.backend_start else "",
             "application_name": str(r.application_name),
             "usename": str(r.usename),
+            "allowed_operation": operation,
+            "eligibility_rule": eligibility_rule,
         }
         for r in rows
     ]
@@ -285,7 +323,7 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
             )
         ).scalars().all()
         instance_id, db_name, candidate_targets = await _collect_live_pg_remediation_targets(
-            session, allowed_app
+            session, allowed_app, operation="terminate_idle_in_tx_and_recycle_pool"
         )
     except Exception as exc:
         logger.warning("Live PG16 pg_stat_activity probe failed: %s", exc)
@@ -400,7 +438,7 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             )
         ).all()
         instance_id, db_name, candidate_targets = await _collect_live_pg_remediation_targets(
-            session, allowed_app
+            session, allowed_app, operation="cancel_blocking_backend_pid"
         )
     except Exception as exc:
         logger.warning("Live PG16 pg_locks probe failed: %s", exc)
@@ -816,8 +854,61 @@ async def _live_pg_terminate_whitelisted_backends(
             f"Fail-Closed: approved allowed_operation={ctx_allowed_op!r} does not permit `{tool_name}`."
         )
 
+    try:
+        op_spec = get_pg_operation_spec(tool_name)
+    except ValueError as exc:
+        raise PolicyViolationError(f"Fail-Closed: {exc}") from exc
+    eligibility_rule = op_spec["eligibility_rule"]
+    pg_admin_fn = op_spec["pg_admin_function"]
+
+    # 1b. Display-vs-plan consistency check (when approval / action_plan is provided)
+    approval_obj = ctx.get("_approval")
+    action_plan = ctx.get("action_plan")
+    if action_plan is None and approval_obj is not None and isinstance(getattr(approval_obj, "action_plan", None), dict):
+        action_plan = approval_obj.action_plan
+
+    if isinstance(action_plan, dict):
+        plan_op = str(action_plan.get("allowed_operation") or "").strip()
+        if plan_op and plan_op != tool_name:
+            raise PolicyViolationError(
+                f"Fail-Closed: action_plan allowed_operation={plan_op!r} mismatch with `{tool_name}`."
+            )
+        plan_rule = str(action_plan.get("eligibility_rule") or "").strip()
+        if plan_rule and plan_rule != eligibility_rule:
+            raise PolicyViolationError(
+                f"Fail-Closed: action_plan eligibility_rule={plan_rule!r} mismatch with `{eligibility_rule}`."
+            )
+        plan_fn = str(action_plan.get("pg_admin_function") or "").strip()
+        if plan_fn and plan_fn != pg_admin_fn:
+            raise PolicyViolationError(
+                f"Fail-Closed: action_plan pg_admin_function={plan_fn!r} mismatch with `{pg_admin_fn}`."
+            )
+        if approval_obj is not None and action_plan.get("proposed_command") is not None:
+            if str(approval_obj.proposed_command or "").strip() != str(action_plan.get("proposed_command") or "").strip():
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DISPLAY_PLAN_MISMATCH").inc()
+                raise PolicyViolationError(
+                    "Fail-Closed: approval display proposed_command mismatch with hash-bound "
+                    "action_plan.proposed_command; re-approval required."
+                )
+        if "approved_targets" in action_plan:
+            missing_v2: list[str] = []
+            if int(action_plan.get("plan_schema_version") or 0) < 2:
+                missing_v2.append("plan_schema_version>=2")
+            if not action_plan.get("eligibility_rule"):
+                missing_v2.append("eligibility_rule")
+            if not action_plan.get("pg_admin_function"):
+                missing_v2.append("pg_admin_function")
+            if not action_plan.get("proposed_command"):
+                missing_v2.append("proposed_command")
+            if missing_v2:
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="LEGACY_PLAN_REJECTED").inc()
+                raise PolicyViolationError(
+                    f"Fail-Closed: legacy action_plan rejected (missing {', '.join(missing_v2)}); "
+                    "re-diagnosis and fresh approval required."
+                )
+
     live_instance_id, current_db, live_candidates = await _collect_live_pg_remediation_targets(
-        session, allowed_app
+        session, allowed_app, operation=tool_name
     )
 
     candidate_pids: list[int] = []
@@ -890,6 +981,7 @@ async def _live_pg_terminate_whitelisted_backends(
                             SELECT 1 FROM pg_stat_activity w
                             WHERE w.datname = current_database()
                               AND w.datid = a.datid
+                              AND w.wait_event_type = 'Lock'
                               AND a.pid = ANY(pg_blocking_pids(w.pid))
                         ) AS is_blocking
                     FROM pg_stat_activity a
@@ -936,22 +1028,27 @@ async def _live_pg_terminate_whitelisted_backends(
             )
         elif bool(info.is_superuser):
             rejection_reason = f"PID {pid} belongs to PostgreSQL superuser role {info.usename!r}."
-        elif str(info.state) != "idle in transaction" and not bool(info.is_blocking):
+        elif eligibility_rule == "blocking_only" and not bool(info.is_blocking):
             rejection_reason = (
-                f"PID {pid} is neither 'idle in transaction' nor actively blocking "
-                f"(state={info.state!r}, is_blocking={info.is_blocking})."
+                f"PID {pid} failed blocking_only lock eligibility (state={info.state!r}, "
+                f"is_blocking={info.is_blocking}); local lock cleared or cross-DB only; re-approval required."
+            )
+        elif eligibility_rule == "idle_in_tx_only" and str(info.state) != "idle in transaction":
+            rejection_reason = (
+                f"PID {pid} failed idle_in_tx_only eligibility (state={info.state!r}); re-approval required."
             )
 
         if rejection_reason is not None:
             FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_WHITELIST_REJECTED").inc()
             logger.warning(
-                "Security audit: Fail-Closed pg_terminate_backend rejected pid=%s tool=%s reason=%s",
+                "Security audit: Fail-Closed %s rejected pid=%s tool=%s reason=%s",
+                pg_admin_fn,
                 pid,
                 tool_name,
                 rejection_reason,
             )
             raise PolicyViolationError(
-                f"Fail-Closed whitelist guard blocked pg_terminate_backend({pid}): {rejection_reason}"
+                f"Fail-Closed whitelist guard blocked {pg_admin_fn}({pid}): {rejection_reason}"
             )
         verified_pids.append(pid)
 
@@ -965,28 +1062,36 @@ async def _live_pg_terminate_whitelisted_backends(
             "approval (target_count expanded); re-approval required."
         )
 
-    # 4. Execute real pg_terminate_backend ONLY after ALL target identity & expansion checks pass
-    terminated: list[int] = []
+    # 4. Execute exact authorized PG admin function ONLY (NEVER escalate cancel -> terminate!)
+    acted_pids: list[int] = []
+    sql_stmt = (
+        text("SELECT pg_cancel_backend(:pid)")
+        if pg_admin_fn == "pg_cancel_backend"
+        else text("SELECT pg_terminate_backend(:pid)")
+    )
     for pid in verified_pids:
-        ok = (
-            await session.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
-        ).scalar_one()
+        ok = (await session.execute(sql_stmt, {"pid": pid})).scalar_one()
         if ok:
-            terminated.append(pid)
+            acted_pids.append(pid)
 
     logger.info(
-        "Live remediation `%s` terminated whitelisted PG16 PIDs=%s (app=%s)",
+        "Live remediation `%s` executed %s on whitelisted PG16 PIDs=%s (app=%s)",
         tool_name,
-        terminated,
+        pg_admin_fn,
+        acted_pids,
         allowed_app,
     )
     return {
         "executed_tool": tool_name,
+        "executed_pg_function": pg_admin_fn,
+        "eligibility_rule": eligibility_rule,
         "simulated": False,
         "evidence_source": EvidenceSource.LIVE.value,
         "allowed_application_name": allowed_app,
-        "terminated_pids": terminated,
-        "terminated_total": len(terminated),
+        "cancelled_pids": acted_pids if pg_admin_fn == "pg_cancel_backend" else [],
+        "terminated_pids": acted_pids if pg_admin_fn == "pg_terminate_backend" else [],
+        "terminated_total": len(acted_pids) if pg_admin_fn == "pg_terminate_backend" else 0,
+        "cancelled_total": len(acted_pids) if pg_admin_fn == "pg_cancel_backend" else 0,
         "execution_outcome": "PENDING_POST_CHECK",
         "status": "EXECUTED",
     }
@@ -1074,11 +1179,14 @@ async def run_remediation_post_check(
 
     # Real PG16 Post-Check for terminated whitelisted backend PIDs:
     # Independently poll pg_stat_activity & pg_locks until target PIDs vanish and waiting locks == 0.
-    terminated_pids = execution_result.get("terminated_pids")
+    terminated_pids = execution_result.get("terminated_pids") or []
+    cancelled_pids = execution_result.get("cancelled_pids") or []
+    acted_pids = list(terminated_pids) if terminated_pids else list(cancelled_pids)
+    is_cancel_only = bool(cancelled_pids) and not bool(terminated_pids)
     session = context.get("db_session")
     if (
-        isinstance(terminated_pids, list)
-        and terminated_pids
+        isinstance(acted_pids, list)
+        and acted_pids
         and session is not None
         and not execution_result.get("simulated", True)
     ):
@@ -1089,26 +1197,52 @@ async def run_remediation_post_check(
         )
         timeout_s = float(context.get("post_check_timeout_seconds", 3.0))
         deadline = time.monotonic() + max(0.2, timeout_s)
-        remaining_pids: list[int] = list(terminated_pids)
+        remaining_pids: list[int] = list(acted_pids)
         waiting_locks = -1
 
         while True:
             # Clear PostgreSQL per-transaction stats cache so pg_stat_activity reflects live state!
             await session.execute(text("SELECT pg_stat_clear_snapshot()"))
-            remaining_pids = [
-                int(p)
-                for p in (
-                    await session.execute(
-                        text(
-                            "SELECT pid FROM pg_stat_activity "
-                            "WHERE datname = current_database() AND pid = ANY(:pids)"
-                        ),
-                        {"pids": [int(p) for p in terminated_pids]},
+            if is_cancel_only:
+                remaining_pids = [
+                    int(p)
+                    for p in (
+                        await session.execute(
+                            text(
+                                """
+                                SELECT a.pid FROM pg_stat_activity a
+                                WHERE a.datname = current_database()
+                                  AND a.pid = ANY(:pids)
+                                  AND EXISTS (
+                                      SELECT 1 FROM pg_stat_activity w
+                                      WHERE w.datname = current_database()
+                                        AND w.datid = a.datid
+                                        AND w.wait_event_type = 'Lock'
+                                        AND a.pid = ANY(pg_blocking_pids(w.pid))
+                                  )
+                                """
+                            ),
+                            {"pids": [int(p) for p in acted_pids]},
+                        )
                     )
-                )
-                .scalars()
-                .all()
-            ]
+                    .scalars()
+                    .all()
+                ]
+            else:
+                remaining_pids = [
+                    int(p)
+                    for p in (
+                        await session.execute(
+                            text(
+                                "SELECT pid FROM pg_stat_activity "
+                                "WHERE datname = current_database() AND pid = ANY(:pids)"
+                            ),
+                            {"pids": [int(p) for p in acted_pids]},
+                        )
+                    )
+                    .scalars()
+                    .all()
+                ]
             waiting_locks = int(
                 (
                     await session.execute(
@@ -1131,12 +1265,14 @@ async def run_remediation_post_check(
                     "outcome": ExecutionOutcome.VERIFIED.value,
                     "evidence_source": EvidenceSource.LIVE.value,
                     "summary": (
-                        f"Independent PG16 Post-Check verified: terminated PIDs {terminated_pids} "
-                        f"are gone and waiting_locks=0 for application_name={allowed_app!r}."
+                        f"Independent PG16 Post-Check verified: "
+                        f"{'cancelled blocking' if is_cancel_only else 'terminated'} PIDs {acted_pids} "
+                        f"are cleared and waiting_locks=0 for application_name={allowed_app!r}."
                     ),
                     "probe_data": {
                         "verified_via": "pg16-live:pg_stat_activity+pg_locks",
-                        "terminated_pids": terminated_pids,
+                        "terminated_pids": list(terminated_pids),
+                        "cancelled_pids": list(cancelled_pids),
                         "remaining_target_pids": remaining_pids,
                         "waiting_locks": waiting_locks,
                         "allowed_application_name": allowed_app,
@@ -1552,7 +1688,8 @@ class PolicyGuard:
         )
         if use_live_read or use_live_write:
             assert spec.live_handler is not None
-            res = spec.live_handler(context)
+            exec_ctx = {**context, "_approval": approval} if approval is not None else context
+            res = spec.live_handler(exec_ctx)
             if inspect.isawaitable(res):
                 return spec, await res
             return spec, res

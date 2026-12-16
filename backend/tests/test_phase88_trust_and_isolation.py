@@ -537,7 +537,9 @@ async def test_sec_cross_db_blocker_in_A_blocking_B_excluded_from_A_candidates(
                     assert lock_res["waiting_locks"] == 0
                     assert blocker_pid not in lock_res["blocking_pids"]
 
-                    _, _, candidates = await _collect_live_pg_remediation_targets(check_sess, allowed_app)
+                    _, _, candidates = await _collect_live_pg_remediation_targets(
+                        check_sess, allowed_app, operation="cancel_blocking_backend_pid"
+                    )
                     candidate_pids = [c["pid"] for c in candidates]
                     assert blocker_pid not in candidate_pids, (
                         f"Cross-DB candidate leak: DB A blocker PID {blocker_pid} only blocks "
