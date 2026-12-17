@@ -825,18 +825,21 @@ class MockLLMProvider:
                         ),
                     )
                 if agent_id == "CACHE_AGENT":
+                    from app.agents.consensus import (
+                        MIN_REDIS_STAMPEDE_MISS_SAMPLES,
+                        _validate_redis_dual_end_identity,
+                    )
+
+                    dual_end_ok, verified_instance_id = _validate_redis_dual_end_identity(db_ev)
                     window_valid = db_ev.get("window_valid") is True
                     counter_reset = db_ev.get("counter_reset_detected") is True
-                    instance_id = db_ev.get("redis_instance_id")
                     win_hits = db_ev.get("window_hits_delta")
                     win_misses = db_ev.get("window_misses_delta")
                     win_miss_rate = db_ev.get("window_miss_rate")
-                    from app.agents.consensus import MIN_REDIS_STAMPEDE_MISS_SAMPLES
 
                     if (
-                        not window_valid
-                        or counter_reset
-                        or not instance_id
+                        not dual_end_ok
+                        or not verified_instance_id
                         or win_miss_rate is None
                         or float(win_miss_rate) < 0.50
                         or win_misses is None
@@ -848,7 +851,8 @@ class MockLLMProvider:
                             confidence=0.15,
                             weight=1.0,
                             evidence_summary=(
-                                f"Redis 实例 {instance_id} 同窗口增量统计不足以确认缓存击穿："
+                                f"Redis 实例双端身份或同窗口增量统计不足以确认缓存击穿："
+                                f"dual_end_ok={dual_end_ok}, instance={verified_instance_id}, "
                                 f"window_valid={window_valid}, counter_reset={counter_reset}, "
                                 f"window_hits_delta={win_hits}, window_misses_delta={win_misses}, "
                                 f"window_miss_rate={win_miss_rate}。"
@@ -860,7 +864,7 @@ class MockLLMProvider:
                         confidence=0.80,
                         weight=1.0,
                         evidence_summary=(
-                            f"Redis 实例 {instance_id} 同窗口实测 window_miss_rate={win_miss_rate}"
+                            f"Redis 实例 {verified_instance_id} 同窗口实测 window_miss_rate={win_miss_rate}"
                             f"（window_misses_delta={win_misses}, window_hits_delta={win_hits}），"
                             "存在明显未命中异常信号。"
                         ),

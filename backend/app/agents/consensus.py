@@ -104,6 +104,33 @@ def _parse_aware_utc(ts_raw: Any):
     return dt.astimezone(timezone.utc)
 
 
+def _validate_redis_dual_end_identity(db_ev: dict[str, Any]) -> tuple[bool, str | None]:
+    """Strictly verify dual-end Redis instance identity and window validity (Fail-Closed on legacy/partial records)."""
+    if not isinstance(db_ev, dict):
+        return False, None
+    if db_ev.get("instance_identity_verified") is not True:
+        return False, None
+    if db_ev.get("window_valid") is not True:
+        return False, None
+    if db_ev.get("counter_reset_detected") is not False:
+        return False, None
+
+    instance_id = str(db_ev.get("redis_instance_id") or "").strip()
+    instance_id_start = str(db_ev.get("redis_instance_id_start") or "").strip()
+    instance_id_end = str(db_ev.get("redis_instance_id_end") or "").strip()
+    if not instance_id or not instance_id_start or not instance_id_end:
+        return False, None
+    if not (instance_id == instance_id_start == instance_id_end):
+        return False, None
+
+    w_start_dt = _parse_aware_utc(db_ev.get("window_start"))
+    w_end_dt = _parse_aware_utc(db_ev.get("window_end"))
+    if w_start_dt is None or w_end_dt is None or w_start_dt > w_end_dt:
+        return False, None
+
+    return True, instance_id
+
+
 def _extract_corroborating_redis_logs(
     log_ev: dict[str, Any],
     *,
@@ -436,41 +463,19 @@ def evaluate_evidence_sufficiency(
         )
 
     if fault_type == "redis_cache_stampede":
+        dual_end_ok, verified_instance_id = (
+            _validate_redis_dual_end_identity(db_ev) if db_ok else (False, None)
+        )
         window_valid = db_ev.get("window_valid") is True if db_ok else False
         counter_reset = db_ev.get("counter_reset_detected") is True if db_ok else False
-        instance_id = db_ev.get("redis_instance_id") if db_ok else None
-        instance_id_start = db_ev.get("redis_instance_id_start") if db_ok else None
-        instance_id_end = db_ev.get("redis_instance_id_end") if db_ok else None
-        identity_verified_flag = db_ev.get("instance_identity_verified") if db_ok else None
-        dual_end_ok = (
-            identity_verified_flag is not False
-            and (
-                (instance_id_start is None and instance_id_end is None)
-                or (
-                    bool(instance_id_start)
-                    and bool(instance_id_end)
-                    and str(instance_id_start) == str(instance_id_end)
-                )
-            )
-        )
+        instance_id = verified_instance_id
         window_start = db_ev.get("window_start") if db_ok else None
         window_end = db_ev.get("window_end") if db_ok else None
-        w_start_dt = _parse_aware_utc(window_start)
-        w_end_dt = _parse_aware_utc(window_end)
-        window_bounds_valid = bool(
-            w_start_dt is not None and w_end_dt is not None and w_start_dt <= w_end_dt
-        )
         win_hits = db_ev.get("window_hits_delta") if db_ok else None
         win_misses = db_ev.get("window_misses_delta") if db_ok else None
         win_miss_rate = db_ev.get("window_miss_rate") if db_ok else None
 
-        has_window_identity = bool(
-            window_valid
-            and not counter_reset
-            and bool(instance_id)
-            and dual_end_ok
-            and window_bounds_valid
-        )
+        has_window_identity = bool(dual_end_ok and verified_instance_id)
         has_sufficient_samples = (
             win_misses is not None
             and int(win_misses) >= MIN_REDIS_STAMPEDE_MISS_SAMPLES
