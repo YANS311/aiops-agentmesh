@@ -102,10 +102,12 @@ def resolve_execution_mode(
 def _is_valid_live_block(ev: Any) -> bool:
     if not isinstance(ev, dict) or not ev:
         return False
-    is_live = (
-        str(ev.get("evidence_source") or "").upper() == "LIVE"
-        or str(ev.get("mode") or "").lower() == "live"
-    )
+    ev_src = str(ev.get("evidence_source") or "").upper()
+    ev_mode = str(ev.get("mode") or "").lower()
+    # Conflicting MOCK marker in either field MUST reject the block in LIVE mode!
+    if ev_src == "MOCK" or ev_mode == "mock":
+        return False
+    is_live = ev_src == "LIVE" or ev_mode == "live"
     if not is_live:
         return False
     if ev.get("probe_available") is False or ev.get("log_source_available") is False:
@@ -115,6 +117,19 @@ def _is_valid_live_block(ev: Any) -> bool:
     if str(ev.get("a2a_status") or "").upper() in {"DEGRADED", "FAILED", "UNAVAILABLE"}:
         return False
     return True
+
+
+def build_effective_evidence(
+    evidence: dict[str, Any],
+    *,
+    execution_mode: str | None = None,
+) -> tuple[Literal["live", "mock"], dict[str, Any]]:
+    """Single source of truth for effective diagnostic evidence used across
+    specialist diagnosis, sufficiency gate, consensus, Shapley, proposal, summary, and approval.
+    """
+    mode = resolve_execution_mode(evidence, execution_mode)
+    effective = sanitize_evidence_for_live(evidence) if mode == "live" else dict(evidence)
+    return mode, effective
 
 
 def sanitize_evidence_for_live(evidence: dict[str, Any]) -> dict[str, Any]:
@@ -157,7 +172,7 @@ def _message_indicates_pool_exhaustion(message: str) -> bool:
     return any(kw in low for kw in _POOL_LOG_KEYWORDS)
 
 
-def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any]) -> bool:
+def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any], *, is_live: bool = True) -> bool:
     if (
         not log_ev
         or log_ev.get("probe_available") is False
@@ -174,7 +189,9 @@ def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any]) -> bool:
             )
             for e in entries
         )
-    # Only mock-shape fixtures without `entries` carry `error_count_5m`
+    # In LIVE mode, missing `entries` MUST NEVER fall back to mock-shape `error_count_5m`!
+    if is_live:
+        return False
     err_5m = log_ev.get("error_count_5m")
     return err_5m is not None and int(err_5m) > 0
 

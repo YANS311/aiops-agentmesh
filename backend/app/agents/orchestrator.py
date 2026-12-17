@@ -1039,7 +1039,12 @@ class AIOpsOrchestrator:
         if skill is None:
             raise MalformedLLMOutputError(f"Missing skill for {incident.fault_type}")
 
-        evidence = dict((incident.blackboard or {}).get("evidence") or {})
+        from app.agents.consensus import build_effective_evidence
+
+        raw_evidence = dict((incident.blackboard or {}).get("evidence") or {})
+        effective_mode, effective_evidence = build_effective_evidence(
+            raw_evidence, execution_mode=self.tool_registry.execution_mode
+        )
         with get_tracer("aiops.consensus").start_as_current_span(
             "agent.consensus.arbiter",
             attributes={
@@ -1053,13 +1058,14 @@ class AIOpsOrchestrator:
                 llm_provider=self.llm,
                 fault_type=incident.fault_type,
                 service_name=incident.service_name,
-                evidence=evidence,
+                evidence=effective_evidence,
                 alert_payload=incident.alert_payload or {},
                 skill=skill,
-                execution_mode=self.tool_registry.execution_mode,
+                execution_mode=effective_mode,
             )
 
         bb = dict(incident.blackboard or {})
+        bb["effective_execution_mode"] = effective_mode
         bb["consensus_report"] = consensus_report.to_json_dict()
         bb["shapley_attribution"] = shapley_report.to_json_dict()
 
@@ -1125,7 +1131,7 @@ class AIOpsOrchestrator:
         proposal = await self.llm.propose_remediation(
             fault_type=incident.fault_type,
             service_name=incident.service_name,
-            blackboard=evidence,
+            blackboard=effective_evidence,
             alert_payload=incident.alert_payload or {},
             skill=skill,
         )
@@ -1151,7 +1157,7 @@ class AIOpsOrchestrator:
 
         from app.agents.tools import PG_OPERATION_SPECS
 
-        db_ev = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
+        db_ev = effective_evidence.get("db_diagnostics") if isinstance(effective_evidence.get("db_diagnostics"), dict) else {}
         db_instance = str(db_ev.get("database_instance") or "") if isinstance(db_ev, dict) else ""
         db_name = str(db_ev.get("database_name") or "") if isinstance(db_ev, dict) else ""
         raw_candidates = db_ev.get("candidate_targets") if isinstance(db_ev, dict) else None
