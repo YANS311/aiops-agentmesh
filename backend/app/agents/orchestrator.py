@@ -1056,6 +1056,7 @@ class AIOpsOrchestrator:
                 evidence=evidence,
                 alert_payload=incident.alert_payload or {},
                 skill=skill,
+                execution_mode=self.tool_registry.execution_mode,
             )
 
         bb = dict(incident.blackboard or {})

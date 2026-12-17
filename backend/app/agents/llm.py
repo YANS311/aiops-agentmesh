@@ -730,7 +730,18 @@ class MockLLMProvider:
                 ),
             }
         elif fault_type == "guidance_neo4j_slow_cypher":
-            a2a_ev = evidence.get("a2a_diagnosis", {})
+            a2a_ev = evidence.get("a2a_diagnosis", {}) or {}
+            if is_live_context:
+                return DiagnosticHypothesis(
+                    agent_id=agent_id,
+                    root_cause_label="insufficient_evidence",
+                    confidence=0.0,
+                    weight=0.0,
+                    evidence_source="UNAVAILABLE",
+                    evidence_summary=(
+                        "UNAVAILABLE: Neo4j 暂未开放 LIVE 自动根因确认（不得使用预设慢查询次数或超时计数）。"
+                    ),
+                )
             mapping = {
                 "DB_AGENT": (
                     0.92,
@@ -747,7 +758,18 @@ class MockLLMProvider:
                 ),
             }
         elif fault_type == "guidance_rag_retrieval_degradation":
-            a2a_ev = evidence.get("a2a_diagnosis", {})
+            a2a_ev = evidence.get("a2a_diagnosis", {}) or {}
+            if is_live_context:
+                return DiagnosticHypothesis(
+                    agent_id=agent_id,
+                    root_cause_label="insufficient_evidence",
+                    confidence=0.0,
+                    weight=0.0,
+                    evidence_source="UNAVAILABLE",
+                    evidence_summary=(
+                        "UNAVAILABLE: RAG 检索退化暂未开放 LIVE 自动根因确认（不得使用预设延迟或 504 计数）。"
+                    ),
+                )
             mapping = {
                 "CACHE_AGENT": (
                     0.91,

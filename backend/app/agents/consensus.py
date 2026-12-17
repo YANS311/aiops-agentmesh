@@ -45,16 +45,81 @@ class EvidenceSufficiencyVerdict(BaseModel):
     reason: str = ""
 
 
-def _is_live_or_mixed_telemetry(evidence: dict[str, Any]) -> bool:
+def resolve_execution_mode(
+    evidence: dict[str, Any],
+    execution_mode: str | None = None,
+) -> Literal["live", "mock"]:
+    """Explicit execution mode resolver (Fail-Closed to 'live' when omitted/empty/mixed)."""
+    if execution_mode is not None:
+        return "mock" if str(execution_mode).strip().lower() == "mock" else "live"
+    present = [
+        ev
+        for k in ("db_diagnostics", "log_diagnostics", "a2a_diagnosis")
+        if isinstance((ev := evidence.get(k)), dict) and len(ev) > 0
+    ]
+    if not present:
+        return "live"
+    all_explicit_mock = all(
+        (
+            str(ev.get("evidence_source") or "").upper() == "MOCK"
+            or str(ev.get("mode") or "").lower() == "mock"
+        )
+        and str(ev.get("evidence_source") or "").upper() != "LIVE"
+        and str(ev.get("mode") or "").lower() != "live"
+        for ev in present
+    )
+    return "mock" if all_explicit_mock else "live"
+
+
+def _is_valid_live_block(ev: Any) -> bool:
+    if not isinstance(ev, dict) or not ev:
+        return False
+    is_live = (
+        str(ev.get("evidence_source") or "").upper() == "LIVE"
+        or str(ev.get("mode") or "").lower() == "live"
+    )
+    if not is_live:
+        return False
+    if ev.get("probe_available") is False or ev.get("log_source_available") is False:
+        return False
+    if str(ev.get("execution_status") or "").upper() in {"FAILED", "EVIDENCE_UNAVAILABLE"}:
+        return False
+    if str(ev.get("a2a_status") or "").upper() in {"DEGRADED", "FAILED", "UNAVAILABLE"}:
+        return False
+    return True
+
+
+def sanitize_evidence_for_live(evidence: dict[str, Any]) -> dict[str, Any]:
+    """Strip MOCK, untagged, failed, or degraded blocks in LIVE mode so they cannot
+    pollute voting, Shapley attribution, or evidence sufficiency evaluation.
+    """
+    sanitized: dict[str, Any] = {}
     for key in ("db_diagnostics", "log_diagnostics", "a2a_diagnosis"):
-        ev = evidence.get(key)
-        if isinstance(ev, dict):
-            if (
-                str(ev.get("mode") or "").lower() == "live"
-                or str(ev.get("evidence_source") or "").upper() == "LIVE"
-            ):
-                return True
-    return False
+        raw = evidence.get(key)
+        if _is_valid_live_block(raw):
+            sanitized[key] = dict(raw)
+        else:
+            src_label = (
+                str(raw.get("source") or f"{key}:non_live_or_unavailable")
+                if isinstance(raw, dict)
+                else f"{key}:missing"
+            )
+            sanitized[key] = {
+                "mode": "live",
+                "evidence_source": "UNAVAILABLE",
+                "probe_available": False,
+                "log_source_available": False,
+                "source": src_label,
+                "entries": [],
+            }
+    for k, v in evidence.items():
+        if k not in sanitized:
+            sanitized[k] = v
+    return sanitized
+
+
+def _is_live_or_mixed_telemetry(evidence: dict[str, Any]) -> bool:
+    return resolve_execution_mode(evidence) == "live"
 
 
 def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any]) -> bool:
@@ -81,18 +146,22 @@ def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any]) -> bool:
 def evaluate_evidence_sufficiency(
     fault_type: str,
     evidence: dict[str, Any],
+    *,
+    execution_mode: str | None = None,
 ) -> EvidenceSufficiencyVerdict:
     """Deterministic Evidence Sufficiency Gate independent of LLM self-reported confidence."""
-    log_ev = evidence.get("log_diagnostics") if isinstance(evidence.get("log_diagnostics"), dict) else {}
-    db_ev = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
-
-    if not _is_live_or_mixed_telemetry(evidence):
+    mode = resolve_execution_mode(evidence, execution_mode)
+    if mode == "mock":
         return EvidenceSufficiencyVerdict(
             sufficient=True,
             available_sources=["mock_fixture"],
             independent_supporting_sources=2,
-            reason="MOCK fixture telemetry mode (isolated from LIVE diagnosis gate).",
+            reason="MOCK 演示/离线评测模式（不构成真实生产处置依据）。",
         )
+
+    clean_ev = sanitize_evidence_for_live(evidence)
+    log_ev = clean_ev.get("log_diagnostics") if isinstance(clean_ev.get("log_diagnostics"), dict) else {}
+    db_ev = clean_ev.get("db_diagnostics") if isinstance(clean_ev.get("db_diagnostics"), dict) else {}
 
     avail: list[str] = []
     unavail: list[str] = []
@@ -220,11 +289,14 @@ def evaluate_evidence_sufficiency(
         )
 
     return EvidenceSufficiencyVerdict(
-        sufficient=True,
+        sufficient=False,
         available_sources=avail,
         unavailable_sources=unavail,
-        independent_supporting_sources=len(avail),
-        reason="Generic live telemetry check passed.",
+        independent_supporting_sources=0,
+        reason=(
+            f"故障类型 `{fault_type}` 暂未开放 LIVE 自动根因确认（缺少专属证据充分性规则），"
+            "默认转入 NEEDS_HUMAN_REVIEW。"
+        ),
     )
 
 
@@ -602,8 +674,12 @@ async def run_parallel_diagnosis_and_attribution(
     alert_payload: dict[str, Any],
     skill: RunbookSkill,
     arbiter: ConsensusArbiter | None = None,
+    execution_mode: str | None = None,
 ) -> tuple[ConsensusReport, ShapleyAttributionReport]:
     """Dispatch DB_AGENT, CACHE_AGENT, LOG_AGENT in parallel, arbitrate consensus, and compute exact Shapley."""
+    mode = resolve_execution_mode(evidence, execution_mode)
+    effective_evidence = sanitize_evidence_for_live(evidence) if mode == "live" else evidence
+
     hypotheses = list(
         await asyncio.gather(
             *(
@@ -611,7 +687,7 @@ async def run_parallel_diagnosis_and_attribution(
                     agent_id=agent_id,
                     fault_type=fault_type,
                     service_name=service_name,
-                    evidence=evidence,
+                    evidence=effective_evidence,
                     alert_payload=alert_payload,
                     skill=skill,
                 )
@@ -620,18 +696,32 @@ async def run_parallel_diagnosis_and_attribution(
         )
     )
     for hyp in hypotheses:
-        citations, ev_src = _extract_agent_citations(hyp.agent_id, evidence)
+        citations, ev_src = _extract_agent_citations(hyp.agent_id, effective_evidence)
         if citations and not hyp.evidence_citations:
             hyp.evidence_citations = citations
-        if str(hyp.evidence_source).upper() == "UNAVAILABLE" or str(ev_src).upper() == "UNAVAILABLE":
-            hyp.evidence_source = "UNAVAILABLE"
-            hyp.weight = 0.0
-            hyp.confidence = 0.0
+        if mode == "live":
+            # In LIVE mode, ONLY explicitly LIVE evidence may cast a vote or receive Shapley credit.
+            if (
+                str(hyp.evidence_source).upper() == "UNAVAILABLE"
+                or str(ev_src).upper() != "LIVE"
+            ):
+                hyp.evidence_source = "UNAVAILABLE"
+                hyp.weight = 0.0
+                hyp.confidence = 0.0
+            else:
+                hyp.evidence_source = "LIVE"
         else:
-            hyp.evidence_source = ev_src
+            if str(hyp.evidence_source).upper() == "UNAVAILABLE" or str(ev_src).upper() == "UNAVAILABLE":
+                hyp.evidence_source = "UNAVAILABLE"
+                hyp.weight = 0.0
+                hyp.confidence = 0.0
+            else:
+                hyp.evidence_source = ev_src
 
     active_arbiter = arbiter or ConsensusArbiter()
-    evidence_verdict = evaluate_evidence_sufficiency(fault_type, evidence)
+    evidence_verdict = evaluate_evidence_sufficiency(
+        fault_type, effective_evidence, execution_mode=mode
+    )
     consensus = active_arbiter.arbitrate(hypotheses, evidence_verdict=evidence_verdict)
     target_label = consensus.agreed_root_cause or consensus.top_candidate_root_cause
     shapley = compute_exact_shapley(hypotheses, target_root_cause=target_label)
