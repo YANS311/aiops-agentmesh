@@ -488,6 +488,32 @@ def evaluate_evidence_sufficiency(
             and float(win_miss_rate) >= 0.50
             and has_sufficient_samples
         )
+        log_window_complete_ok = (
+            log_ok
+            and log_ev.get("truncated") is not True
+            and log_ev.get("window_complete") is not False
+        )
+        db_round_id = db_ev.get("sampling_round_id") if db_ok else None
+        log_round_id = log_ev.get("redis_sampling_round_id") if log_ok else None
+        sampling_round_aligned = not (
+            db_round_id and log_round_id and str(db_round_id) != str(log_round_id)
+        )
+        log_window_covers_redis = True
+        if log_ok and (log_ev.get("query_window_start") or log_ev.get("query_window_end")):
+            q_start_dt = _parse_aware_utc(log_ev.get("query_window_start"))
+            q_end_dt = _parse_aware_utc(log_ev.get("query_window_end"))
+            w_start_dt_cmp = _parse_aware_utc(window_start)
+            w_end_dt_cmp = _parse_aware_utc(window_end)
+            if (
+                q_start_dt is None
+                or q_end_dt is None
+                or w_start_dt_cmp is None
+                or w_end_dt_cmp is None
+                or q_start_dt > w_start_dt_cmp
+                or q_end_dt < w_end_dt_cmp
+            ):
+                log_window_covers_redis = False
+
         matched_logs = (
             _extract_corroborating_redis_logs(
                 log_ev,
@@ -495,7 +521,7 @@ def evaluate_evidence_sufficiency(
                 window_end=str(window_end) if window_end else None,
                 service_name=service_name,
             )
-            if log_ok
+            if (log_window_complete_ok and sampling_round_aligned and log_window_covers_redis)
             else []
         )
         has_corroborating_log = len(matched_logs) > 0

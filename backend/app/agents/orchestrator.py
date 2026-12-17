@@ -795,18 +795,13 @@ class AIOpsOrchestrator:
             )
         )
 
-        session.add_all(
-            [
-                AgentTask(
-                    incident_id=incident.id,
-                    agent_role="LOG_DIAGNOSTICS",
-                    step_order=20,
-                    action_type="READ_ONLY_DIAGNOSE",
-                    status="QUEUED",
-                    input_payload=inject_trace_context(
-                        {"skill_id": skill.skill_id, "tool_hint": plan.log_tool}
-                    ),
-                ),
+        if (
+            incident.fault_type == "redis_cache_stampede"
+            and self.tool_registry.execution_mode == "live"
+        ):
+            # LIVE Redis cache stampede MUST run DB_DIAGNOSTICS (Redis window sampling) FIRST,
+            # then enqueue LOG_DIAGNOSTICS (bounded Loki query) over that exact [window_start, window_end].
+            session.add(
                 AgentTask(
                     incident_id=incident.id,
                     agent_role="DB_DIAGNOSTICS",
@@ -816,9 +811,33 @@ class AIOpsOrchestrator:
                     input_payload=inject_trace_context(
                         {"skill_id": skill.skill_id, "tool_hint": plan.db_tool}
                     ),
-                ),
-            ]
-        )
+                )
+            )
+        else:
+            session.add_all(
+                [
+                    AgentTask(
+                        incident_id=incident.id,
+                        agent_role="LOG_DIAGNOSTICS",
+                        step_order=20,
+                        action_type="READ_ONLY_DIAGNOSE",
+                        status="QUEUED",
+                        input_payload=inject_trace_context(
+                            {"skill_id": skill.skill_id, "tool_hint": plan.log_tool}
+                        ),
+                    ),
+                    AgentTask(
+                        incident_id=incident.id,
+                        agent_role="DB_DIAGNOSTICS",
+                        step_order=20,
+                        action_type="READ_ONLY_DIAGNOSE",
+                        status="QUEUED",
+                        input_payload=inject_trace_context(
+                            {"skill_id": skill.skill_id, "tool_hint": plan.db_tool}
+                        ),
+                    ),
+                ]
+            )
 
         task.status = "COMPLETED"
         task.output_payload = {"matched_skill": skill.skill_id, "summary": plan.summary}
@@ -861,6 +880,8 @@ class AIOpsOrchestrator:
             if isinstance(trace_ctx, dict)
             else None
         )
+        task_in = task.input_payload if isinstance(task.input_payload, dict) else {}
+        existing_db_ev = ((incident.blackboard or {}).get("evidence") or {}).get("db_diagnostics") or {}
         diag_context = {
             "incident_id": str(incident.id),
             "fault_type": incident.fault_type,
@@ -874,6 +895,9 @@ class AIOpsOrchestrator:
             "tempo_client": self.tool_registry.tempo_client,
             "trace_id": incident_trace_id,
             "live_remediation_allowed_app_name": self.tool_registry.live_remediation_allowed_app_name,
+            "redis_window_start": task_in.get("redis_window_start") or existing_db_ev.get("window_start"),
+            "redis_window_end": task_in.get("redis_window_end") or existing_db_ev.get("window_end"),
+            "redis_sampling_round_id": task_in.get("redis_sampling_round_id") or existing_db_ev.get("sampling_round_id"),
         }
         with get_tracer("aiops.tools").start_as_current_span(
             "agent.tool.invoke",
@@ -954,6 +978,13 @@ class AIOpsOrchestrator:
             evidence["a2a_diagnosis"] = tool_output
         else:
             evidence_key = "log_diagnostics" if task.agent_role == "LOG_DIAGNOSTICS" else "db_diagnostics"
+            if (
+                incident.fault_type == "redis_cache_stampede"
+                and task.agent_role == "DB_DIAGNOSTICS"
+                and isinstance(tool_output, dict)
+            ):
+                tool_output = dict(tool_output)
+                tool_output["sampling_round_id"] = str(task.id)
             evidence[evidence_key] = tool_output
 
         if (
@@ -1000,6 +1031,37 @@ class AIOpsOrchestrator:
                 )
             )
         ).scalars().all()
+
+        # For LIVE redis_cache_stampede, enqueue LOG_DIAGNOSTICS only AFTER DB_DIAGNOSTICS finishes,
+        # binding it to the exact verified Redis sampling window and sampling_round_id.
+        if (
+            incident.fault_type == "redis_cache_stampede"
+            and self.tool_registry.execution_mode == "live"
+            and task.agent_role == "DB_DIAGNOSTICS"
+            and not any(r.agent_role == "LOG_DIAGNOSTICS" for r in diag_rows)
+        ):
+            db_ev_saved = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
+            session.add(
+                AgentTask(
+                    incident_id=incident.id,
+                    agent_role="LOG_DIAGNOSTICS",
+                    step_order=25,
+                    action_type="READ_ONLY_DIAGNOSE",
+                    status="QUEUED",
+                    input_payload=inject_trace_context(
+                        {
+                            "skill_id": skill.skill_id,
+                            "tool_hint": skill.diagnostic_tools.log_agent,
+                            "redis_window_start": db_ev_saved.get("window_start"),
+                            "redis_window_end": db_ev_saved.get("window_end"),
+                            "redis_sampling_round_id": db_ev_saved.get("sampling_round_id") or str(task.id),
+                        }
+                    ),
+                )
+            )
+            await session.flush()
+            return True
+
         all_diag_done = len(diag_rows) == 2 and all(r.status == "COMPLETED" for r in diag_rows)
         if not all_diag_done:
             return False

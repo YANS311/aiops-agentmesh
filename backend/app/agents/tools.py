@@ -590,7 +590,12 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
         mem_info = await redis_client.info("memory")
         stats_info_1 = await redis_client.info("stats")
 
-        sample_window_seconds = float(ctx.get("redis_sample_window_seconds", 0.2))
+        alert_payload = ctx.get("alert_payload") or {}
+        raw_win = ctx.get(
+            "redis_sample_window_seconds",
+            alert_payload.get("redis_sample_window_seconds", 0.2),
+        )
+        sample_window_seconds = max(0.0, min(5.0, float(raw_win)))
         if sample_window_seconds > 0:
             await asyncio.sleep(sample_window_seconds)
 
@@ -833,14 +838,110 @@ async def _live_query_slow_sql_logs(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _live_query_gateway_latency_logs(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Live gateway log probe: queries Loki via LokiClient; zero synthetic fabrication on outage."""
-    service = str(ctx.get("service_name", "catalog-gateway"))
-    redis_live = await _live_inspect_redis_hotkeys(ctx) if ctx.get("redis_client") is not None else None
-    result = await _query_loki_live_entries(ctx, service=service)
-    if redis_live is not None:
-        result["live_redis_ops_per_sec"] = redis_live.get("instantaneous_ops_per_sec")
-        result["live_redis_used_memory"] = redis_live.get("used_memory_human")
-    return result
+    """Live gateway/cache log probe: queries Loki strictly over the verified Redis sampling window
+    [redis_window_start, redis_window_end] for the exact incident service_name (zero cross-service merge).
+    """
+    service = str(ctx.get("service_name", "catalog-gateway")).strip()
+    loki_client: LokiClient | None = ctx.get("loki_client")
+    win_start = ctx.get("redis_window_start")
+    win_end = ctx.get("redis_window_end")
+    sampling_round_id = ctx.get("redis_sampling_round_id")
+
+    if loki_client is None:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:unconfigured",
+            "service": service,
+            "log_source_available": False,
+            "window_complete": False,
+            "truncated": False,
+            "query_window_start": win_start,
+            "query_window_end": win_end,
+            "redis_sampling_round_id": sampling_round_id,
+            "entries": [],
+            "degraded_reason": (
+                "No live LokiClient configured; returning empty entries "
+                "without synthetic log fabrication."
+            ),
+        }
+
+    if not win_start or not win_end:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:missing_redis_window",
+            "service": service,
+            "log_source_available": False,
+            "window_complete": False,
+            "truncated": False,
+            "query_window_start": None,
+            "query_window_end": None,
+            "redis_sampling_round_id": sampling_round_id,
+            "entries": [],
+            "degraded_reason": (
+                "Redis sampling window [window_start, window_end] not available before Loki query; "
+                "Fail-Closed to prevent misaligned log correlation."
+            ),
+        }
+
+    bounded_res = await loki_client.query_error_logs_in_window(
+        service_name=service,
+        start_iso=str(win_start),
+        end_iso=str(win_end),
+        limit=200,
+    )
+    if not bounded_res.available:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:unreachable",
+            "service": service,
+            "logql": bounded_res.query,
+            "log_source_available": False,
+            "window_complete": False,
+            "truncated": False,
+            "query_window_start": bounded_res.query_window_start,
+            "query_window_end": bounded_res.query_window_end,
+            "redis_sampling_round_id": sampling_round_id,
+            "entries": [],
+            "degraded_reason": bounded_res.error or "Loki unreachable or timed out.",
+        }
+
+    return {
+        "mode": "live",
+        "evidence_source": EvidenceSource.LIVE.value,
+        "execution_status": (
+            ExecutionStatus.EXECUTED.value
+            if bounded_res.window_complete
+            else "DEGRADED"
+        ),
+        "log_source": "loki",
+        "source": "loki-live:query_window",
+        "service": service,
+        "logql": bounded_res.query,
+        "log_source_available": True,
+        "window_complete": bounded_res.window_complete,
+        "truncated": bounded_res.truncated,
+        "query_window_start": bounded_res.query_window_start,
+        "query_window_end": bounded_res.query_window_end,
+        "redis_sampling_round_id": sampling_round_id,
+        "error_count": len(bounded_res.entries),
+        "entries": [
+            {
+                "timestamp": e.timestamp_iso,
+                "service": e.service_name,
+                "level": e.level,
+                "message": e.message,
+                "trace_id": e.trace_id,
+                "span_id": e.span_id,
+            }
+            for e in bounded_res.entries
+        ],
+    }
 
 
 def _query_tempo_bottlenecks(ctx: dict[str, Any]) -> dict[str, Any]:
