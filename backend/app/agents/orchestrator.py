@@ -1191,23 +1191,50 @@ class AIOpsOrchestrator:
                 t_db = str(t.get("database_name") or db_name).strip()
                 t_datid = int(t["datid"]) if t.get("datid") is not None and not isinstance(t.get("datid"), bool) else 0
                 t_start = str(t.get("backend_start") or "").strip()
+                t_xact = str(t.get("xact_start") or "").strip()
                 t_app = str(t.get("application_name") or "").strip()
                 t_user = str(t.get("usename") or "").strip()
-                if is_live_db and not (t_inst and t_db and t_datid > 0 and t_start and t_app and t_user):
-                    continue
-                approved_targets.append(
-                    {
-                        "instance_id": t_inst,
-                        "datid": t_datid,
-                        "database_name": t_db,
-                        "pid": int(t["pid"]),
-                        "backend_start": t_start,
-                        "application_name": t_app,
-                        "usename": t_user,
-                        "allowed_operation": proposal.tool_name,
-                        "eligibility_rule": eligibility_rule,
-                    }
+                t_waiters = (
+                    sorted(
+                        [
+                            {
+                                "pid": int(w["pid"]),
+                                "backend_start": str(w.get("backend_start") or ""),
+                                "xact_start": str(w.get("xact_start") or ""),
+                            }
+                            for w in (t.get("blocked_waiters") or [])
+                            if isinstance(w, dict) and isinstance(w.get("pid"), int)
+                        ],
+                        key=lambda w: (w["pid"], w["backend_start"]),
+                    )
+                    if isinstance(t.get("blocked_waiters"), list)
+                    else []
                 )
+                t_lock_objs = (
+                    sorted({str(obj) for obj in (t.get("lock_objects") or []) if obj})
+                    if isinstance(t.get("lock_objects"), list)
+                    else []
+                )
+                if is_live_db and not (t_inst and t_db and t_datid > 0 and t_start and t_xact and t_app and t_user):
+                    continue
+                if is_live_db and eligibility_rule == "blocking_only" and not (t_waiters and t_lock_objs):
+                    continue
+                target_entry: dict[str, Any] = {
+                    "instance_id": t_inst,
+                    "datid": t_datid,
+                    "database_name": t_db,
+                    "pid": int(t["pid"]),
+                    "backend_start": t_start,
+                    "xact_start": t_xact,
+                    "application_name": t_app,
+                    "usename": t_user,
+                    "allowed_operation": proposal.tool_name,
+                    "eligibility_rule": eligibility_rule,
+                }
+                if eligibility_rule == "blocking_only":
+                    target_entry["blocked_waiters"] = t_waiters
+                    target_entry["lock_objects"] = t_lock_objs
+                approved_targets.append(target_entry)
             approved_targets.sort(key=lambda item: int(item["pid"]))
 
             # P0 Requirement 5: Empty targets on live PG high-risk write MUST NOT create PENDING_APPROVAL!
@@ -1283,7 +1310,7 @@ class AIOpsOrchestrator:
         task.output_payload = bb["remediation_proposal"]
 
         action_plan = {
-            "plan_schema_version": 2,
+            "plan_schema_version": 3,
             "tool_name": proposal.tool_name,
             "allowed_operation": proposal.tool_name,
             "eligibility_rule": eligibility_rule,

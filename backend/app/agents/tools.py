@@ -176,6 +176,74 @@ def get_pg_operation_spec(operation: str | None) -> dict[str, str]:
     return PG_OPERATION_SPECS[operation]
 
 
+async def _collect_pg_lock_relation_for_pid(
+    session: AsyncSession,
+    blocker_pid: int,
+    datid: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Collect stable waiter identities and lock object identifiers for a current-DB blocker PID."""
+    waiter_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    w.pid AS pid,
+                    w.backend_start AS backend_start,
+                    w.xact_start AS xact_start
+                FROM pg_stat_activity w
+                WHERE w.datname = current_database()
+                  AND w.datid = :datid
+                  AND w.wait_event_type = 'Lock'
+                  AND :bpid = ANY(pg_blocking_pids(w.pid))
+                ORDER BY w.pid ASC
+                LIMIT 20
+                """
+            ),
+            {"datid": datid, "bpid": blocker_pid},
+        )
+    ).all()
+
+    waiters = [
+        {
+            "pid": int(w.pid),
+            "backend_start": w.backend_start.isoformat() if w.backend_start else "",
+            "xact_start": w.xact_start.isoformat() if w.xact_start else "",
+        }
+        for w in waiter_rows
+    ]
+    waiter_pids = [w["pid"] for w in waiters]
+    if not waiter_pids:
+        return [], []
+
+    rel_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT
+                    COALESCE(
+                        lh.relation::regclass::text,
+                        lw.locktype || ':' || COALESCE(lw.relation::text, lw.objid::text, 'lock')
+                    ) AS lock_obj
+                FROM pg_locks lw
+                LEFT JOIN pg_locks lh
+                  ON lh.pid = :bpid
+                 AND lh.granted
+                 AND lh.relation IS NOT NULL
+                 AND lh.relation = lw.relation
+                WHERE lw.pid = ANY(:wpids)
+                  AND (NOT lw.granted OR lh.relation IS NOT NULL)
+                  AND (lh.relation IS NOT NULL OR lw.relation IS NOT NULL OR NOT lw.granted)
+                ORDER BY lock_obj ASC
+                LIMIT 20
+                """
+            ),
+            {"bpid": blocker_pid, "wpids": waiter_pids},
+        )
+    ).scalars().all()
+    lock_objects = sorted({str(obj) for obj in rel_rows if obj})
+    return waiters, lock_objects
+
+
 async def _collect_live_pg_remediation_targets(
     session: AsyncSession,
     allowed_app: str,
@@ -183,7 +251,8 @@ async def _collect_live_pg_remediation_targets(
     operation: str | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
     """Read-only collector for trusted PG16 candidate remediation target identities,
-    strictly scoped by `operation` (`blocking_only` vs `idle_in_tx_only`).
+    strictly scoped by `operation` (`blocking_only` vs `idle_in_tx_only`) and binding
+    transaction (`xact_start`) + lock-relation (`blocked_waiters`, `lock_objects`).
     """
     op_spec = get_pg_operation_spec(operation)
     eligibility_rule = op_spec["eligibility_rule"]
@@ -227,6 +296,7 @@ async def _collect_live_pg_remediation_targets(
                     a.datid AS datid,
                     COALESCE(a.datname, '') AS datname,
                     a.backend_start AS backend_start,
+                    a.xact_start AS xact_start,
                     COALESCE(a.application_name, '') AS application_name,
                     COALESCE(a.usename, '') AS usename
                 FROM pg_stat_activity a
@@ -244,20 +314,28 @@ async def _collect_live_pg_remediation_targets(
         )
     ).all()
 
-    targets = [
-        {
+    targets: list[dict[str, Any]] = []
+    for r in rows:
+        datid_val = int(r.datid) if r.datid is not None else 0
+        target: dict[str, Any] = {
             "instance_id": instance_id,
-            "datid": int(r.datid) if r.datid is not None else 0,
+            "datid": datid_val,
             "database_name": str(r.datname),
             "pid": int(r.pid),
             "backend_start": r.backend_start.isoformat() if r.backend_start else "",
+            "xact_start": r.xact_start.isoformat() if r.xact_start else "",
             "application_name": str(r.application_name),
             "usename": str(r.usename),
             "allowed_operation": operation,
             "eligibility_rule": eligibility_rule,
         }
-        for r in rows
-    ]
+        if eligibility_rule == "blocking_only" and datid_val > 0:
+            waiters, lock_objs = await _collect_pg_lock_relation_for_pid(
+                session, int(r.pid), datid_val
+            )
+            target["blocked_waiters"] = waiters
+            target["lock_objects"] = lock_objs
+        targets.append(target)
     return instance_id, db_name, targets
 
 
@@ -891,19 +969,19 @@ async def _live_pg_terminate_whitelisted_backends(
                     "action_plan.proposed_command; re-approval required."
                 )
         if "approved_targets" in action_plan:
-            missing_v2: list[str] = []
-            if int(action_plan.get("plan_schema_version") or 0) < 2:
-                missing_v2.append("plan_schema_version>=2")
+            missing_v3: list[str] = []
+            if int(action_plan.get("plan_schema_version") or 0) < 3:
+                missing_v3.append("plan_schema_version>=3")
             if not action_plan.get("eligibility_rule"):
-                missing_v2.append("eligibility_rule")
+                missing_v3.append("eligibility_rule")
             if not action_plan.get("pg_admin_function"):
-                missing_v2.append("pg_admin_function")
+                missing_v3.append("pg_admin_function")
             if not action_plan.get("proposed_command"):
-                missing_v2.append("proposed_command")
-            if missing_v2:
+                missing_v3.append("proposed_command")
+            if missing_v3:
                 FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="LEGACY_PLAN_REJECTED").inc()
                 raise PolicyViolationError(
-                    f"Fail-Closed: legacy action_plan rejected (missing {', '.join(missing_v2)}); "
+                    f"Fail-Closed: legacy action_plan rejected (missing {', '.join(missing_v3)}); "
                     "re-diagnosis and fresh approval required."
                 )
 
@@ -913,10 +991,14 @@ async def _live_pg_terminate_whitelisted_backends(
 
     candidate_pids: list[int] = []
     expected_backend_starts: dict[int, str] = {}
+    expected_xact_starts: dict[int, str] = {}
+    expected_waiters: dict[int, list[dict[str, Any]]] = {}
+    expected_lock_objects: dict[int, list[str]] = {}
     expected_usenames: dict[int, str] = {}
     expected_apps: dict[int, str] = {}
     expected_dbs: dict[int, str] = {}
     expected_datids: dict[int, int] = {}
+    require_v3_tx_binding = isinstance(action_plan, dict) and int(action_plan.get("plan_schema_version") or 0) >= 3
 
     for item in approved_targets:
         if not isinstance(item, dict):
@@ -953,6 +1035,28 @@ async def _live_pg_terminate_whitelisted_backends(
         candidate_pids.append(raw_pid)
         expected_backend_starts[raw_pid] = t_start
         expected_dbs[raw_pid] = t_db
+        t_xact = str(item.get("xact_start") or "").strip()
+        if t_xact:
+            expected_xact_starts[raw_pid] = t_xact
+        elif require_v3_tx_binding:
+            raise PolicyViolationError(
+                f"Fail-Closed: approved target PID {raw_pid} missing mandatory `xact_start` transaction binding."
+            )
+        if eligibility_rule == "blocking_only":
+            raw_waiters = item.get("blocked_waiters")
+            raw_locks = item.get("lock_objects")
+            if isinstance(raw_waiters, list) and raw_waiters:
+                expected_waiters[raw_pid] = raw_waiters
+            elif require_v3_tx_binding:
+                raise PolicyViolationError(
+                    f"Fail-Closed: approved lock target PID {raw_pid} missing mandatory `blocked_waiters` binding."
+                )
+            if isinstance(raw_locks, list) and raw_locks:
+                expected_lock_objects[raw_pid] = [str(x) for x in raw_locks if x]
+            elif require_v3_tx_binding:
+                raise PolicyViolationError(
+                    f"Fail-Closed: approved lock target PID {raw_pid} missing mandatory `lock_objects` binding."
+                )
         if item.get("datid") is not None and not isinstance(item.get("datid"), bool):
             expected_datids[raw_pid] = int(item["datid"])
         if item.get("usename"):
@@ -974,6 +1078,7 @@ async def _live_pg_terminate_whitelisted_backends(
                         COALESCE(a.application_name, '') AS application_name,
                         COALESCE(a.usename, '') AS usename,
                         a.backend_start AS backend_start,
+                        a.xact_start AS xact_start,
                         COALESCE(r.rolsuper, true) AS is_superuser,
                         COALESCE(a.state, '') AS state,
                         (a.pid = pg_backend_pid()) AS is_self,
@@ -1037,6 +1142,41 @@ async def _live_pg_terminate_whitelisted_backends(
             rejection_reason = (
                 f"PID {pid} failed idle_in_tx_only eligibility (state={info.state!r}); re-approval required."
             )
+        elif pid in expected_xact_starts and (
+            info.xact_start is None or info.xact_start.isoformat() != expected_xact_starts[pid]
+        ):
+            rejection_reason = (
+                f"PID {pid} xact_start changed (approved={expected_xact_starts[pid]!r}, "
+                f"live={info.xact_start.isoformat() if info.xact_start else None!r}); "
+                "new transaction on same session; re-approval required."
+            )
+
+        if rejection_reason is None and eligibility_rule == "blocking_only" and (
+            pid in expected_waiters or pid in expected_lock_objects
+        ):
+            live_waiters, live_lock_objs = await _collect_pg_lock_relation_for_pid(
+                session, pid, int(info.datid)
+            )
+            if pid in expected_waiters:
+                exp_w_set = {
+                    (int(w["pid"]), str(w.get("backend_start") or ""))
+                    for w in expected_waiters[pid]
+                    if isinstance(w, dict) and isinstance(w.get("pid"), int)
+                }
+                live_w_set = {(int(w["pid"]), str(w.get("backend_start") or "")) for w in live_waiters}
+                if live_w_set != exp_w_set:
+                    rejection_reason = (
+                        f"PID {pid} blocked_waiters changed (approved={sorted(exp_w_set)}, "
+                        f"live={sorted(live_w_set)}); blocking relationship changed; re-approval required."
+                    )
+            if rejection_reason is None and pid in expected_lock_objects:
+                exp_l_set = set(expected_lock_objects[pid])
+                live_l_set = set(live_lock_objs)
+                if live_l_set != exp_l_set:
+                    rejection_reason = (
+                        f"PID {pid} lock_objects changed (approved={sorted(exp_l_set)}, "
+                        f"live={sorted(live_l_set)}); lock target changed; re-approval required."
+                    )
 
         if rejection_reason is not None:
             FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_WHITELIST_REJECTED").inc()
