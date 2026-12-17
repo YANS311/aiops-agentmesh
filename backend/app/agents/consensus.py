@@ -142,6 +142,14 @@ class EvidenceSufficiencyVerdict(BaseModel):
     reason: str = ""
 
 
+LIVE_EVIDENCE_ALLOWLIST_KEYS: tuple[str, ...] = (
+    "db_diagnostics",
+    "log_diagnostics",
+    "a2a_diagnosis",
+    "tempo_bottlenecks",
+)
+
+
 def resolve_execution_mode(
     evidence: dict[str, Any],
     execution_mode: str | None = None,
@@ -151,7 +159,7 @@ def resolve_execution_mode(
         return "mock" if str(execution_mode).strip().lower() == "mock" else "live"
     present = [
         ev
-        for k in ("db_diagnostics", "log_diagnostics", "a2a_diagnosis")
+        for k in LIVE_EVIDENCE_ALLOWLIST_KEYS
         if isinstance((ev := evidence.get(k)), dict) and len(ev) > 0
     ]
     if not present:
@@ -168,22 +176,42 @@ def resolve_execution_mode(
     return "mock" if all_explicit_mock else "live"
 
 
-def _is_valid_live_block(ev: Any) -> bool:
+def _is_valid_live_block(ev: Any, *, block_key: str | None = None) -> bool:
     if not isinstance(ev, dict) or not ev:
         return False
     ev_src = str(ev.get("evidence_source") or "").upper()
     ev_mode = str(ev.get("mode") or "").lower()
-    # Conflicting MOCK marker in either field MUST reject the block in LIVE mode!
-    if ev_src == "MOCK" or ev_mode == "mock":
+    running_mode = str(ev.get("running_mode") or "").lower()
+    source_str = str(ev.get("source") or "").lower()
+    # Conflicting or MOCK marker in any provenance field MUST reject the block in LIVE mode!
+    if (
+        ev_src == "MOCK"
+        or ev_mode == "mock"
+        or running_mode == "mock"
+        or source_str.startswith("mock")
+        or "-mock:" in source_str
+    ):
         return False
     is_live = ev_src == "LIVE" or ev_mode == "live"
     if not is_live:
         return False
-    if ev.get("probe_available") is False or ev.get("log_source_available") is False:
+    if (
+        ev.get("probe_available") is False
+        or ev.get("log_source_available") is False
+        or ev.get("trace_source_available") is False
+    ):
         return False
-    if str(ev.get("execution_status") or "").upper() in {"FAILED", "EVIDENCE_UNAVAILABLE"}:
+    if str(ev.get("execution_status") or "").upper() in {
+        "FAILED",
+        "EVIDENCE_UNAVAILABLE",
+        "DEGRADED",
+    }:
         return False
     if str(ev.get("a2a_status") or "").upper() in {"DEGRADED", "FAILED", "UNAVAILABLE"}:
+        return False
+    if ev.get("degraded") is True or bool(ev.get("degraded_reason")):
+        return False
+    if block_key == "tempo_bottlenecks" and ev.get("trace_source_available") is not True:
         return False
     return True
 
@@ -202,31 +230,41 @@ def build_effective_evidence(
 
 
 def sanitize_evidence_for_live(evidence: dict[str, Any]) -> dict[str, Any]:
-    """Strip MOCK, untagged, failed, or degraded blocks in LIVE mode so they cannot
-    pollute voting, Shapley attribution, or evidence sufficiency evaluation.
+    """Allowlist-based LIVE evidence provenance filter.
+
+    Only validated LIVE blocks from LIVE_EVIDENCE_ALLOWLIST_KEYS may enter effective
+    evidence and model inputs. MOCK, untagged, conflicting, unavailable, degraded,
+    and unknown telemetry keys are stripped or replaced with clean UNAVAILABLE stubs
+    (raw evidence remains untouched in blackboard audit storage).
     """
     sanitized: dict[str, Any] = {}
     for key in ("db_diagnostics", "log_diagnostics", "a2a_diagnosis"):
         raw = evidence.get(key)
-        if _is_valid_live_block(raw):
+        if _is_valid_live_block(raw, block_key=key):
             sanitized[key] = dict(raw)
         else:
-            src_label = (
-                str(raw.get("source") or f"{key}:non_live_or_unavailable")
-                if isinstance(raw, dict)
-                else f"{key}:missing"
-            )
             sanitized[key] = {
                 "mode": "live",
                 "evidence_source": "UNAVAILABLE",
                 "probe_available": False,
                 "log_source_available": False,
-                "source": src_label,
+                "source": f"{key}:non_live_or_unavailable" if isinstance(raw, dict) else f"{key}:missing",
                 "entries": [],
             }
-    for k, v in evidence.items():
-        if k not in sanitized:
-            sanitized[k] = v
+    if "tempo_bottlenecks" in evidence:
+        raw_tempo = evidence.get("tempo_bottlenecks")
+        if _is_valid_live_block(raw_tempo, block_key="tempo_bottlenecks"):
+            sanitized["tempo_bottlenecks"] = dict(raw_tempo)
+        else:
+            sanitized["tempo_bottlenecks"] = {
+                "mode": "live",
+                "evidence_source": "UNAVAILABLE",
+                "trace_source": "tempo",
+                "trace_source_available": False,
+                "traces_scanned": 0,
+                "bottleneck_spans": [],
+                "source": "tempo_bottlenecks:non_live_or_unavailable",
+            }
     return sanitized
 
 

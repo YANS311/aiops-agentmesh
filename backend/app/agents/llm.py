@@ -296,11 +296,14 @@ class OpenAICompatibleLLMProvider:
             '"confidence"（0.0 到 1.0 之间的浮点数置信度）、'
             '"evidence_summary"（使用简体中文简述支持该假设的关键证据）。'
         )
+        from app.agents.consensus import build_effective_evidence
+
+        _eff_mode, effective_evidence = build_effective_evidence(evidence)
         user_payload = {
             "agent_id": agent_id,
             "fault_type": fault_type,
             "service_name": service_name,
-            "evidence": evidence,
+            "evidence": effective_evidence,
             "alert_payload": alert_payload,
             "skill_id": skill.skill_id,
         }
@@ -337,10 +340,13 @@ class OpenAICompatibleLLMProvider:
             '"rollback_command"（原样保留回滚命令）、'
             '"rationale"（使用简体中文说明方案依据与风险提示）。'
         )
+        from app.agents.consensus import build_effective_evidence
+
+        _eff_mode, effective_blackboard = build_effective_evidence(blackboard)
         user_payload = {
             "fault_type": fault_type,
             "service_name": service_name,
-            "blackboard_evidence": blackboard,
+            "blackboard_evidence": effective_blackboard,
             "alert_payload": alert_payload,
             "skill_remediation_spec": {
                 "skill_id": skill.skill_id,
