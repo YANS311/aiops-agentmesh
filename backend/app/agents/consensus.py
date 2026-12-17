@@ -51,16 +51,85 @@ _POOL_NEGATION_OR_HEALTHY_PATTERNS: tuple[str, ...] = (
 )
 
 _REDIS_CORROBORATING_LOG_KEYWORDS: tuple[str, ...] = (
-    "504",
-    "gateway timeout",
     "cache miss",
     "cache stampede",
     "redis timeout",
     "hotkey",
     "cache penetration",
+    "cache breakdown",
+    "db qps amplification",
+    "origin fallback",
+    "origin qps spike",
+)
+
+_REDIS_NEGATION_OR_HEALTHY_PATTERNS: tuple[str, ...] = (
+    "cache hit",
+    "cache healthy",
+    "cache normal",
+    "no cache miss",
+    "miss_rate normal",
 )
 
 MIN_REDIS_STAMPEDE_MISS_SAMPLES = 50
+
+
+def _message_indicates_cache_stampede(msg: str) -> bool:
+    """Return True only for explicit cache/origin-amplification failure logs (not standalone 504 or cache hit)."""
+    low = msg.lower()
+    if any(neg in low for neg in _REDIS_NEGATION_OR_HEALTHY_PATTERNS):
+        return False
+    return any(kw in low for kw in _REDIS_CORROBORATING_LOG_KEYWORDS)
+
+
+def _extract_corroborating_redis_logs(
+    log_ev: dict[str, Any],
+    *,
+    window_start: str | None = None,
+    window_end: str | None = None,
+    service_name: str | None = None,
+) -> list[Any]:
+    """Return log entries corroborating cache stampede within the same observation window."""
+    if (
+        not isinstance(log_ev, dict)
+        or log_ev.get("probe_available") is False
+        or log_ev.get("log_source_available") is False
+        or log_ev.get("execution_status") in {"EVIDENCE_UNAVAILABLE", "FAILED"}
+    ):
+        return []
+    entries = log_ev.get("entries")
+    if not isinstance(entries, list) or not entries:
+        return []
+
+    from datetime import datetime, timedelta
+
+    w_start_dt = None
+    w_end_dt = None
+    if window_start and window_end:
+        try:
+            w_start_dt = datetime.fromisoformat(str(window_start).replace("Z", "+00:00"))
+            w_end_dt = datetime.fromisoformat(str(window_end).replace("Z", "+00:00"))
+        except ValueError:
+            w_start_dt = None
+            w_end_dt = None
+
+    matched: list[Any] = []
+    for entry in entries:
+        msg = str(entry.get("message", "") if isinstance(entry, dict) else entry)
+        if not _message_indicates_cache_stampede(msg):
+            continue
+        if isinstance(entry, dict):
+            if service_name and entry.get("service") and str(entry.get("service")) != service_name:
+                continue
+            ts_raw = entry.get("timestamp")
+            if ts_raw and w_start_dt is not None and w_end_dt is not None:
+                try:
+                    ev_dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                    if ev_dt < (w_start_dt - timedelta(minutes=5)) or ev_dt > (w_end_dt + timedelta(minutes=5)):
+                        continue
+                except ValueError:
+                    pass
+        matched.append(entry)
+    return matched
 
 
 class EvidenceSufficiencyVerdict(BaseModel):
@@ -305,36 +374,55 @@ def evaluate_evidence_sufficiency(
         )
 
     if fault_type == "redis_cache_stampede":
-        miss_rate = db_ev.get("miss_rate") if db_ok else None
-        misses = db_ev.get("keyspace_misses") if db_ok else None
-        has_sufficient_samples = misses is not None and int(misses) >= MIN_REDIS_STAMPEDE_MISS_SAMPLES
-        has_stampede_metric = (
+        window_valid = db_ev.get("window_valid") is True if db_ok else False
+        counter_reset = db_ev.get("counter_reset_detected") is True if db_ok else False
+        instance_id = db_ev.get("redis_instance_id") if db_ok else None
+        window_start = db_ev.get("window_start") if db_ok else None
+        window_end = db_ev.get("window_end") if db_ok else None
+        win_hits = db_ev.get("window_hits_delta") if db_ok else None
+        win_misses = db_ev.get("window_misses_delta") if db_ok else None
+        win_miss_rate = db_ev.get("window_miss_rate") if db_ok else None
+
+        has_window_identity = bool(
+            window_valid
+            and not counter_reset
+            and instance_id
+            and window_start
+            and window_end
+        )
+        has_sufficient_samples = (
+            win_misses is not None
+            and int(win_misses) >= MIN_REDIS_STAMPEDE_MISS_SAMPLES
+            and (win_hits is None or int(win_hits) >= 0)
+        )
+        has_stampede_metric = bool(
             db_ok
-            and miss_rate is not None
-            and float(miss_rate) >= 0.50
+            and has_window_identity
+            and win_miss_rate is not None
+            and float(win_miss_rate) >= 0.50
             and has_sufficient_samples
         )
-        log_entries = log_ev.get("entries") if (log_ok and isinstance(log_ev.get("entries"), list)) else []
-        has_corroborating_log = bool(
-            log_ok
-            and (
-                log_ev.get("http_504_count_1m")
-                or any(
-                    any(
-                        kw in str(e.get("message", "") if isinstance(e, dict) else e).lower()
-                        for kw in _REDIS_CORROBORATING_LOG_KEYWORDS
-                    )
-                    for e in log_entries
-                )
+        matched_logs = (
+            _extract_corroborating_redis_logs(
+                log_ev,
+                window_start=str(window_start) if window_start else None,
+                window_end=str(window_end) if window_end else None,
             )
+            if log_ok
+            else []
         )
+        has_corroborating_log = len(matched_logs) > 0
         if has_stampede_metric and has_corroborating_log:
             return EvidenceSufficiencyVerdict(
                 sufficient=True,
                 available_sources=avail,
                 unavailable_sources=unavail,
                 independent_supporting_sources=2,
-                reason="Redis 满足最小样本量的高未命中率实测与缓存/网关超时日志相互印证。",
+                reason=(
+                    f"Redis 实例 {instance_id} 同窗口 [{window_start}..{window_end}] "
+                    f"增量未命中率 {win_miss_rate}（misses_delta={win_misses}, hits_delta={win_hits}）"
+                    f"与 {len(matched_logs)} 条缓存/回源异常日志相互印证。"
+                ),
             )
         return EvidenceSufficiencyVerdict(
             sufficient=False,
@@ -342,8 +430,10 @@ def evaluate_evidence_sufficiency(
             unavailable_sources=unavail,
             independent_supporting_sources=int(has_stampede_metric),
             reason=(
-                f"缓存击穿证据不足：miss_rate={miss_rate}, keyspace_misses={misses} "
-                f"（需满足最小样本量 >= {MIN_REDIS_STAMPEDE_MISS_SAMPLES} 且有业务相关缓存/504 超时日志印证）。"
+                f"缓存击穿同窗口证据不足：instance={instance_id}, window_valid={window_valid}, "
+                f"counter_reset={counter_reset}, window_miss_rate={win_miss_rate}, "
+                f"window_misses_delta={win_misses}, correlated_logs={len(matched_logs)} "
+                f"（禁止以历史累计 keyspace_misses 或普通 HTTP 504 替代同窗口增量与缓存/回源关联日志）。"
             ),
         )
 

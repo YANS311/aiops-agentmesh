@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import StrEnum
 import inspect
 import logging
@@ -584,8 +585,18 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
         }
 
     try:
+        window_start_dt = datetime.now(timezone.utc)
+        server_info_1 = await redis_client.info("server")
         mem_info = await redis_client.info("memory")
-        stats_info = await redis_client.info("stats")
+        stats_info_1 = await redis_client.info("stats")
+
+        sample_window_seconds = float(ctx.get("redis_sample_window_seconds", 0.2))
+        if sample_window_seconds > 0:
+            await asyncio.sleep(sample_window_seconds)
+
+        server_info_2 = await redis_client.info("server")
+        stats_info_2 = await redis_client.info("stats")
+        window_end_dt = datetime.now(timezone.utc)
         slowlog = await redis_client.slowlog_get(5)
     except Exception as exc:
         logger.warning("Live Redis7 probe failed: %s", exc)
@@ -597,6 +608,16 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
             "evidence_source": EvidenceSource.LIVE.value,
             "probe_available": False,
             "source": "redis7-live:error",
+            "redis_instance_id": None,
+            "window_start": None,
+            "window_end": None,
+            "window_duration_seconds": None,
+            "window_valid": False,
+            "counter_reset_detected": False,
+            "window_hits_delta": None,
+            "window_misses_delta": None,
+            "window_total_ops": None,
+            "window_miss_rate": None,
             "used_memory_bytes": None,
             "used_memory_human": None,
             "keyspace_hits": None,
@@ -609,10 +630,46 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
             "degraded_reason": f"Redis7 probe error: {type(exc).__name__}",
         }
 
-    hits = int(stats_info.get("keyspace_hits", 0))
-    misses = int(stats_info.get("keyspace_misses", 0))
-    total_ops = hits + misses
-    miss_rate = round(misses / total_ops, 4) if total_ops > 0 else 0.0
+    run_id_1 = str(server_info_1.get("run_id") or "").strip()
+    run_id_2 = str(server_info_2.get("run_id") or "").strip()
+    tcp_port_1 = server_info_1.get("tcp_port")
+    tcp_port_2 = server_info_2.get("tcp_port")
+    redis_instance_id = (
+        f"{run_id_2}:{tcp_port_2}"
+        if (run_id_2 and tcp_port_2 is not None)
+        else (run_id_2 or run_id_1 or None)
+    )
+
+    hits_1 = int(stats_info_1.get("keyspace_hits", 0))
+    misses_1 = int(stats_info_1.get("keyspace_misses", 0))
+    hits_2 = int(stats_info_2.get("keyspace_hits", 0))
+    misses_2 = int(stats_info_2.get("keyspace_misses", 0))
+    total_ops = hits_2 + misses_2
+    miss_rate = round(misses_2 / total_ops, 4) if total_ops > 0 else 0.0
+
+    counter_reset_detected = bool(
+        (run_id_1 and run_id_2 and run_id_1 != run_id_2)
+        or (tcp_port_1 is not None and tcp_port_2 is not None and tcp_port_1 != tcp_port_2)
+        or hits_2 < hits_1
+        or misses_2 < misses_1
+    )
+
+    if counter_reset_detected or not redis_instance_id:
+        window_valid = False
+        window_hits_delta: int | None = None
+        window_misses_delta: int | None = None
+        window_total_ops: int | None = None
+        window_miss_rate: float | None = None
+    else:
+        window_valid = True
+        window_hits_delta = hits_2 - hits_1
+        window_misses_delta = misses_2 - misses_1
+        window_total_ops = window_hits_delta + window_misses_delta
+        window_miss_rate = (
+            round(window_misses_delta / window_total_ops, 4)
+            if window_total_ops > 0
+            else None
+        )
 
     return {
         "mode": "live",
@@ -622,13 +679,25 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
         "evidence_source": EvidenceSource.LIVE.value,
         "probe_available": True,
         "source": "redis7-live:info_and_slowlog",
+        "redis_instance_id": redis_instance_id,
+        "window_start": window_start_dt.isoformat(),
+        "window_end": window_end_dt.isoformat(),
+        "window_duration_seconds": round(
+            max(0.0, (window_end_dt - window_start_dt).total_seconds()), 4
+        ),
+        "window_valid": window_valid,
+        "counter_reset_detected": counter_reset_detected,
+        "window_hits_delta": window_hits_delta,
+        "window_misses_delta": window_misses_delta,
+        "window_total_ops": window_total_ops,
+        "window_miss_rate": window_miss_rate,
         "used_memory_bytes": int(mem_info.get("used_memory", 0)),
         "used_memory_human": str(mem_info.get("used_memory_human", "0B")),
-        "keyspace_hits": hits,
-        "keyspace_misses": misses,
+        "keyspace_hits": hits_2,
+        "keyspace_misses": misses_2,
         "miss_rate": miss_rate,
-        "instantaneous_ops_per_sec": int(stats_info.get("instantaneous_ops_per_sec", 0)),
-        "evicted_keys": int(stats_info.get("evicted_keys", 0)),
+        "instantaneous_ops_per_sec": int(stats_info_2.get("instantaneous_ops_per_sec", 0)),
+        "evicted_keys": int(stats_info_2.get("evicted_keys", 0)),
         "slowlog_count": len(slowlog),
         "slowlog_sample": [
             {

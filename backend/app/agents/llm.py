@@ -791,15 +791,13 @@ class MockLLMProvider:
                     )
                 if agent_id == "LOG_AGENT":
                     log_entries = log_ev.get("entries") if isinstance(log_ev.get("entries"), list) else []
-                    from app.agents.consensus import _REDIS_CORROBORATING_LOG_KEYWORDS
+                    from app.agents.consensus import _extract_corroborating_redis_logs
 
-                    matched = [
-                        e for e in log_entries
-                        if any(
-                            kw in str(e.get("message", "") if isinstance(e, dict) else e).lower()
-                            for kw in _REDIS_CORROBORATING_LOG_KEYWORDS
-                        )
-                    ]
+                    matched = _extract_corroborating_redis_logs(
+                        log_ev,
+                        window_start=db_ev.get("window_start"),
+                        window_end=db_ev.get("window_end"),
+                    )
                     if matched:
                         return DiagnosticHypothesis(
                             agent_id=agent_id,
@@ -807,7 +805,7 @@ class MockLLMProvider:
                             confidence=0.78,
                             weight=1.0,
                             evidence_summary=(
-                                f"Loki 实测检索到 {len(matched)} 条与缓存/网关超时相关的错误日志（未臆造 504 计数）。"
+                                f"Loki 同窗口实测检索到 {len(matched)} 条与缓存击穿/回源异常相关的错误日志。"
                             ),
                         )
                     return DiagnosticHypothesis(
@@ -816,20 +814,26 @@ class MockLLMProvider:
                         confidence=0.20,
                         weight=1.0,
                         evidence_summary=(
-                            f"Loki 检索到 {len(log_entries)} 条非缓存/非网关超时日志，与缓存击穿无直接关联。"
+                            f"Loki 检索到 {len(log_entries)} 条非缓存/无关业务或健康日志，与缓存击穿无直接关联。"
                         ),
                     )
                 if agent_id == "CACHE_AGENT":
-                    miss_rate = db_ev.get("miss_rate")
-                    hits = db_ev.get("keyspace_hits")
-                    misses = db_ev.get("keyspace_misses")
+                    window_valid = db_ev.get("window_valid") is True
+                    counter_reset = db_ev.get("counter_reset_detected") is True
+                    instance_id = db_ev.get("redis_instance_id")
+                    win_hits = db_ev.get("window_hits_delta")
+                    win_misses = db_ev.get("window_misses_delta")
+                    win_miss_rate = db_ev.get("window_miss_rate")
                     from app.agents.consensus import MIN_REDIS_STAMPEDE_MISS_SAMPLES
 
                     if (
-                        miss_rate is None
-                        or float(miss_rate) < 0.50
-                        or misses is None
-                        or int(misses) < MIN_REDIS_STAMPEDE_MISS_SAMPLES
+                        not window_valid
+                        or counter_reset
+                        or not instance_id
+                        or win_miss_rate is None
+                        or float(win_miss_rate) < 0.50
+                        or win_misses is None
+                        or int(win_misses) < MIN_REDIS_STAMPEDE_MISS_SAMPLES
                     ):
                         return DiagnosticHypothesis(
                             agent_id=agent_id,
@@ -837,8 +841,10 @@ class MockLLMProvider:
                             confidence=0.15,
                             weight=1.0,
                             evidence_summary=(
-                                f"Redis 实测累计 keyspace_hits={hits}, keyspace_misses={misses}, "
-                                f"miss_rate={miss_rate}（样本量不足或未观测到缓存击穿特征）。"
+                                f"Redis 实例 {instance_id} 同窗口增量统计不足以确认缓存击穿："
+                                f"window_valid={window_valid}, counter_reset={counter_reset}, "
+                                f"window_hits_delta={win_hits}, window_misses_delta={win_misses}, "
+                                f"window_miss_rate={win_miss_rate}。"
                             ),
                         )
                     return DiagnosticHypothesis(
@@ -847,7 +853,8 @@ class MockLLMProvider:
                         confidence=0.80,
                         weight=1.0,
                         evidence_summary=(
-                            f"Redis 实测 miss_rate={miss_rate}（keyspace_misses={misses}, keyspace_hits={hits}），"
+                            f"Redis 实例 {instance_id} 同窗口实测 window_miss_rate={win_miss_rate}"
+                            f"（window_misses_delta={win_misses}, window_hits_delta={win_hits}），"
                             "存在明显未命中异常信号。"
                         ),
                     )
@@ -1025,13 +1032,24 @@ class MockLLMProvider:
                     f"空召回率 {a2a_ev.get('empty_recall_rate', 0.31)}，需下调 efSearch 并开启 BM25 降级。"
                 )
         else:
+            is_live_redis = (
+                str(db_ev.get("mode") or "").lower() == "live"
+                or str(db_ev.get("evidence_source") or "").upper() == "LIVE"
+                or "window_valid" in db_ev
+            )
             redis_unavail = (
                 not db_ev
                 or db_ev.get("probe_available") is False
                 or db_ev.get("execution_status") in {"EVIDENCE_UNAVAILABLE", "FAILED"}
                 or all(
                     db_ev.get(k) is None
-                    for k in ("expired_hotkey", "miss_rate", "cache_hit_ratio", "db_qps_amplification")
+                    for k in (
+                        "expired_hotkey",
+                        "miss_rate",
+                        "window_miss_rate",
+                        "cache_hit_ratio",
+                        "db_qps_amplification",
+                    )
                 )
             )
             log_unavail = (
@@ -1040,7 +1058,16 @@ class MockLLMProvider:
                 or log_ev.get("log_source_available") is False
             )
             if redis_unavail:
-                redis_clause = "Redis 探针 UNAVAILABLE（数据缺失，未采集到热点 Key 或回源倍数）"
+                redis_clause = "Redis 探针 UNAVAILABLE（数据缺失，未采集到同窗口命中/未命中统计）"
+            elif is_live_redis:
+                redis_clause = (
+                    f"Redis 实例 {db_ev.get('redis_instance_id', 'unknown')} "
+                    f"同窗口 [{db_ev.get('window_start', 'N/A')}..{db_ev.get('window_end', 'N/A')}] "
+                    f"window_miss_rate={db_ev.get('window_miss_rate', 'N/A')} "
+                    f"(window_misses_delta={db_ev.get('window_misses_delta', 'N/A')}, "
+                    f"window_hits_delta={db_ev.get('window_hits_delta', 'N/A')}, "
+                    f"window_valid={db_ev.get('window_valid')})"
+                )
             else:
                 redis_clause = (
                     f"Hot key {db_ev.get('expired_hotkey', 'N/A')} "
@@ -1048,7 +1075,16 @@ class MockLLMProvider:
                     f"db_qps_amplification={db_ev.get('db_qps_amplification', 'N/A')})"
                 )
             if log_unavail:
-                log_clause = "日志源 UNAVAILABLE（数据缺失，未采集到 504 统计）"
+                log_clause = "日志源 UNAVAILABLE（数据缺失，未采集到关联缓存日志）"
+            elif is_live_redis:
+                from app.agents.consensus import _extract_corroborating_redis_logs
+
+                matched_logs = _extract_corroborating_redis_logs(
+                    log_ev,
+                    window_start=db_ev.get("window_start"),
+                    window_end=db_ev.get("window_end"),
+                )
+                log_clause = f"同窗口缓存/回源关联日志 {len(matched_logs)} 条"
             else:
                 log_clause = f"HTTP 504 count (1m): {log_ev.get('http_504_count_1m', 'N/A')}"
             root_cause = f"{service_name} 缓存诊断：{redis_clause}；{log_clause}。"
