@@ -212,11 +212,23 @@ async def test_real_pg16_row_lock_chaos_approval_live_terminate_and_verified_pos
         waiter_unblocked.set()
 
     waiter_task: asyncio.Task[None] | None = None
+    blocker_task: asyncio.Task[None] | None = None
     try:
         blocker_pid = int(await blocker.fetchval("SELECT pg_backend_pid()"))
-        await blocker.execute("BEGIN")
-        await blocker.fetchrow(f"SELECT * FROM {CHAOS_TABLE} WHERE id = 1 FOR UPDATE")
 
+        async def _run_blocker() -> None:
+            try:
+                # Single-statement active blocking query: acquires row lock via FOR UPDATE CTE first,
+                # then sleeps so pg_cancel_backend cancels & rolls back its implicit txn atomically.
+                await blocker.execute(
+                    f"WITH locked AS (SELECT id FROM {CHAOS_TABLE} WHERE id = 1 FOR UPDATE) "
+                    "SELECT pg_sleep(15) FROM locked"
+                )
+            except Exception:
+                pass
+
+        blocker_task = asyncio.create_task(_run_blocker())
+        await asyncio.sleep(0.25)
         waiter_task = asyncio.create_task(_run_waiter())
         await asyncio.sleep(0.25)
 
@@ -274,7 +286,9 @@ async def test_real_pg16_row_lock_chaos_approval_live_terminate_and_verified_pos
         assert final.approval is not None
         exec_res = final.approval.execution_result or {}
         assert exec_res.get("simulated") is False
-        assert blocker_pid in (exec_res.get("terminated_pids") or [])
+        assert exec_res.get("executed_pg_function") == "pg_cancel_backend"
+        assert blocker_pid in (exec_res.get("cancelled_pids") or [])
+        assert exec_res.get("terminated_pids") == []
         assert exec_res.get("execution_outcome") == ExecutionOutcome.VERIFIED.value
         assert exec_res["post_check"]["outcome"] == ExecutionOutcome.VERIFIED.value
         assert exec_res["post_check"]["probe_data"]["remaining_target_pids"] == []
@@ -283,8 +297,9 @@ async def test_real_pg16_row_lock_chaos_approval_live_terminate_and_verified_pos
         assert traj.trajectory_doc["execution_outcome"] == ExecutionOutcome.VERIFIED.value
         assert any(t.event_type == "POST_CHECK_VERIFIED" for t in traces)
     finally:
-        if waiter_task is not None and not waiter_task.done():
-            waiter_task.cancel()
+        for t in (blocker_task, waiter_task):
+            if t is not None and not t.done():
+                t.cancel()
         for conn in (blocker, waiter):
             if not conn.is_closed():
                 try:

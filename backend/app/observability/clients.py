@@ -7,6 +7,7 @@ diagnostic probes in `app.agents.tools`, with strict timeouts and graceful degra
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import json
 import logging
 import time
@@ -94,6 +95,10 @@ class LokiQueryResult(BaseModel):
     query: str
     entries: list[ObservabilityLogEntry] = Field(default_factory=list)
     error: str | None = None
+    truncated: bool = False
+    window_complete: bool = True
+    query_window_start: str | None = None
+    query_window_end: str | None = None
 
 
 def extract_trace_id_from_traceparent(traceparent: str | None) -> str | None:
@@ -463,6 +468,92 @@ class LokiClient:
             direction="backward",
         )
 
+    async def query_error_logs_in_window(
+        self,
+        service_name: str,
+        *,
+        start_iso: str,
+        end_iso: str,
+        limit: int = 200,
+    ) -> LokiQueryResult:
+        """Bounded read-only Loki query strictly scoped to [start_iso, end_iso] and service_name,
+        with explicit truncation detection (queries limit + 1).
+        """
+        safe_svc = service_name.strip().replace('"', "")
+        if not safe_svc:
+            return LokiQueryResult(
+                available=False,
+                query="",
+                entries=[],
+                error="service_name is required for bounded window log query",
+                window_complete=False,
+                query_window_start=start_iso,
+                query_window_end=end_iso,
+            )
+        try:
+            start_dt = datetime.fromisoformat(str(start_iso).strip().replace("Z", "+00:00"))
+            end_dt = datetime.fromisoformat(str(end_iso).strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            return LokiQueryResult(
+                available=False,
+                query="",
+                entries=[],
+                error=f"Invalid window bounds: {exc}",
+                window_complete=False,
+                query_window_start=start_iso,
+                query_window_end=end_iso,
+            )
+        if (
+            start_dt.tzinfo is None
+            or end_dt.tzinfo is None
+            or start_dt.astimezone(timezone.utc) > end_dt.astimezone(timezone.utc)
+        ):
+            return LokiQueryResult(
+                available=False,
+                query="",
+                entries=[],
+                error="Window bounds must be timezone-aware with start <= end",
+                window_complete=False,
+                query_window_start=start_iso,
+                query_window_end=end_iso,
+            )
+
+        start_utc = start_dt.astimezone(timezone.utc)
+        end_utc = end_dt.astimezone(timezone.utc)
+        start_ns = int(start_utc.timestamp()) * 1_000_000_000 + start_utc.microsecond * 1_000
+        end_ns = int(end_utc.timestamp()) * 1_000_000_000 + end_utc.microsecond * 1_000
+        logql = f'{{service_name="{safe_svc}"}} |~ "(?i)(error|exception|timeout|failed|critical|cache|stampede|hotkey|origin)"'
+        eff_limit = max(1, int(limit))
+        res = await self.query_range(
+            logql,
+            start_ns=start_ns,
+            end_ns=end_ns,
+            limit=eff_limit + 1,
+            direction="forward",
+        )
+        if not res.available:
+            return LokiQueryResult(
+                available=False,
+                query=res.query,
+                entries=[],
+                error=res.error,
+                truncated=False,
+                window_complete=False,
+                query_window_start=start_iso,
+                query_window_end=end_iso,
+            )
+        is_truncated = len(res.entries) > eff_limit
+        return LokiQueryResult(
+            available=True,
+            query=res.query,
+            entries=res.entries[:eff_limit],
+            error=None,
+            truncated=is_truncated,
+            window_complete=not is_truncated,
+            query_window_start=start_iso,
+            query_window_end=end_iso,
+        )
+
     @staticmethod
     def _parse_streams(payload: dict[str, Any]) -> list[ObservabilityLogEntry]:
         results = (payload.get("data") or {}).get("result") or []
@@ -496,9 +587,12 @@ class LokiClient:
 
                 if not ts_iso:
                     try:
-                        sec = int(ts_ns) / 1_000_000_000.0
-                        ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sec))
-                    except ValueError:
+                        ns_val = int(ts_ns)
+                        sec_int, rem_ns = divmod(ns_val, 1_000_000_000)
+                        ts_iso = datetime.fromtimestamp(sec_int, tz=timezone.utc).replace(
+                            microsecond=rem_ns // 1_000
+                        ).isoformat()
+                    except (ValueError, OverflowError, OSError):
                         ts_iso = ts_ns
 
                 entries.append(

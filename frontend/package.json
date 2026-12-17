@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "node --test src/api.sse.test.ts",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },

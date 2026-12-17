@@ -795,18 +795,13 @@ class AIOpsOrchestrator:
             )
         )
 
-        session.add_all(
-            [
-                AgentTask(
-                    incident_id=incident.id,
-                    agent_role="LOG_DIAGNOSTICS",
-                    step_order=20,
-                    action_type="READ_ONLY_DIAGNOSE",
-                    status="QUEUED",
-                    input_payload=inject_trace_context(
-                        {"skill_id": skill.skill_id, "tool_hint": plan.log_tool}
-                    ),
-                ),
+        if (
+            incident.fault_type == "redis_cache_stampede"
+            and self.tool_registry.execution_mode == "live"
+        ):
+            # LIVE Redis cache stampede MUST run DB_DIAGNOSTICS (Redis window sampling) FIRST,
+            # then enqueue LOG_DIAGNOSTICS (bounded Loki query) over that exact [window_start, window_end].
+            session.add(
                 AgentTask(
                     incident_id=incident.id,
                     agent_role="DB_DIAGNOSTICS",
@@ -816,9 +811,33 @@ class AIOpsOrchestrator:
                     input_payload=inject_trace_context(
                         {"skill_id": skill.skill_id, "tool_hint": plan.db_tool}
                     ),
-                ),
-            ]
-        )
+                )
+            )
+        else:
+            session.add_all(
+                [
+                    AgentTask(
+                        incident_id=incident.id,
+                        agent_role="LOG_DIAGNOSTICS",
+                        step_order=20,
+                        action_type="READ_ONLY_DIAGNOSE",
+                        status="QUEUED",
+                        input_payload=inject_trace_context(
+                            {"skill_id": skill.skill_id, "tool_hint": plan.log_tool}
+                        ),
+                    ),
+                    AgentTask(
+                        incident_id=incident.id,
+                        agent_role="DB_DIAGNOSTICS",
+                        step_order=20,
+                        action_type="READ_ONLY_DIAGNOSE",
+                        status="QUEUED",
+                        input_payload=inject_trace_context(
+                            {"skill_id": skill.skill_id, "tool_hint": plan.db_tool}
+                        ),
+                    ),
+                ]
+            )
 
         task.status = "COMPLETED"
         task.output_payload = {"matched_skill": skill.skill_id, "summary": plan.summary}
@@ -861,6 +880,8 @@ class AIOpsOrchestrator:
             if isinstance(trace_ctx, dict)
             else None
         )
+        task_in = task.input_payload if isinstance(task.input_payload, dict) else {}
+        existing_db_ev = ((incident.blackboard or {}).get("evidence") or {}).get("db_diagnostics") or {}
         diag_context = {
             "incident_id": str(incident.id),
             "fault_type": incident.fault_type,
@@ -874,6 +895,9 @@ class AIOpsOrchestrator:
             "tempo_client": self.tool_registry.tempo_client,
             "trace_id": incident_trace_id,
             "live_remediation_allowed_app_name": self.tool_registry.live_remediation_allowed_app_name,
+            "redis_window_start": task_in.get("redis_window_start") or existing_db_ev.get("window_start"),
+            "redis_window_end": task_in.get("redis_window_end") or existing_db_ev.get("window_end"),
+            "redis_sampling_round_id": task_in.get("redis_sampling_round_id") or existing_db_ev.get("sampling_round_id"),
         }
         with get_tracer("aiops.tools").start_as_current_span(
             "agent.tool.invoke",
@@ -954,6 +978,13 @@ class AIOpsOrchestrator:
             evidence["a2a_diagnosis"] = tool_output
         else:
             evidence_key = "log_diagnostics" if task.agent_role == "LOG_DIAGNOSTICS" else "db_diagnostics"
+            if (
+                incident.fault_type == "redis_cache_stampede"
+                and task.agent_role == "DB_DIAGNOSTICS"
+                and isinstance(tool_output, dict)
+            ):
+                tool_output = dict(tool_output)
+                tool_output["sampling_round_id"] = str(task.id)
             evidence[evidence_key] = tool_output
 
         if (
@@ -1000,6 +1031,37 @@ class AIOpsOrchestrator:
                 )
             )
         ).scalars().all()
+
+        # For LIVE redis_cache_stampede, enqueue LOG_DIAGNOSTICS only AFTER DB_DIAGNOSTICS finishes,
+        # binding it to the exact verified Redis sampling window and sampling_round_id.
+        if (
+            incident.fault_type == "redis_cache_stampede"
+            and self.tool_registry.execution_mode == "live"
+            and task.agent_role == "DB_DIAGNOSTICS"
+            and not any(r.agent_role == "LOG_DIAGNOSTICS" for r in diag_rows)
+        ):
+            db_ev_saved = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
+            session.add(
+                AgentTask(
+                    incident_id=incident.id,
+                    agent_role="LOG_DIAGNOSTICS",
+                    step_order=25,
+                    action_type="READ_ONLY_DIAGNOSE",
+                    status="QUEUED",
+                    input_payload=inject_trace_context(
+                        {
+                            "skill_id": skill.skill_id,
+                            "tool_hint": skill.diagnostic_tools.log_agent,
+                            "redis_window_start": db_ev_saved.get("window_start"),
+                            "redis_window_end": db_ev_saved.get("window_end"),
+                            "redis_sampling_round_id": db_ev_saved.get("sampling_round_id") or str(task.id),
+                        }
+                    ),
+                )
+            )
+            await session.flush()
+            return True
+
         all_diag_done = len(diag_rows) == 2 and all(r.status == "COMPLETED" for r in diag_rows)
         if not all_diag_done:
             return False
@@ -1039,7 +1101,12 @@ class AIOpsOrchestrator:
         if skill is None:
             raise MalformedLLMOutputError(f"Missing skill for {incident.fault_type}")
 
-        evidence = dict((incident.blackboard or {}).get("evidence") or {})
+        from app.agents.consensus import build_effective_evidence
+
+        raw_evidence = dict((incident.blackboard or {}).get("evidence") or {})
+        effective_mode, effective_evidence = build_effective_evidence(
+            raw_evidence, execution_mode=self.tool_registry.execution_mode
+        )
         with get_tracer("aiops.consensus").start_as_current_span(
             "agent.consensus.arbiter",
             attributes={
@@ -1053,12 +1120,14 @@ class AIOpsOrchestrator:
                 llm_provider=self.llm,
                 fault_type=incident.fault_type,
                 service_name=incident.service_name,
-                evidence=evidence,
+                evidence=effective_evidence,
                 alert_payload=incident.alert_payload or {},
                 skill=skill,
+                execution_mode=effective_mode,
             )
 
         bb = dict(incident.blackboard or {})
+        bb["effective_execution_mode"] = effective_mode
         bb["consensus_report"] = consensus_report.to_json_dict()
         bb["shapley_attribution"] = shapley_report.to_json_dict()
 
@@ -1124,7 +1193,7 @@ class AIOpsOrchestrator:
         proposal = await self.llm.propose_remediation(
             fault_type=incident.fault_type,
             service_name=incident.service_name,
-            blackboard=evidence,
+            blackboard=effective_evidence,
             alert_payload=incident.alert_payload or {},
             skill=skill,
         )
@@ -1148,6 +1217,192 @@ class AIOpsOrchestrator:
         task.output_payload = bb["remediation_proposal"]
         task.completed_at = now
 
+        from app.agents.tools import PG_OPERATION_SPECS
+
+        db_ev = effective_evidence.get("db_diagnostics") if isinstance(effective_evidence.get("db_diagnostics"), dict) else {}
+        db_instance = str(db_ev.get("database_instance") or "") if isinstance(db_ev, dict) else ""
+        db_name = str(db_ev.get("database_name") or "") if isinstance(db_ev, dict) else ""
+        raw_candidates = db_ev.get("candidate_targets") if isinstance(db_ev, dict) else None
+        is_live_db = (
+            self.tool_registry.execution_mode == "live"
+            or str(db_ev.get("mode") or "").lower() == "live"
+            or str(db_ev.get("evidence_source") or "").upper() == "LIVE"
+        )
+
+        canonical_blast_radius = proposal.blast_radius
+        canonical_proposed_command = proposal.proposed_command
+        eligibility_rule = "service_resource"
+        pg_admin_function = ""
+
+        if proposal.tool_name in PG_OPERATION_SPECS:
+            op_spec = PG_OPERATION_SPECS[proposal.tool_name]
+            eligibility_rule = op_spec["eligibility_rule"]
+            pg_admin_function = op_spec["pg_admin_function"]
+            blocking_pid_set = {
+                int(p)
+                for p in (db_ev.get("blocking_pids") or [])
+                if isinstance(p, int) and not isinstance(p, bool)
+            }
+
+            approved_targets = []
+            for t in (raw_candidates or []):
+                if not isinstance(t, dict) or not isinstance(t.get("pid"), int) or isinstance(t.get("pid"), bool):
+                    continue
+                t_rule = str(t.get("eligibility_rule") or "").strip()
+                if t_rule and t_rule != eligibility_rule:
+                    continue
+                t_op = str(t.get("allowed_operation") or "").strip()
+                if t_op and t_op != proposal.tool_name:
+                    continue
+                if eligibility_rule == "blocking_only" and blocking_pid_set and int(t["pid"]) not in blocking_pid_set:
+                    continue
+                t_inst = str(t.get("instance_id") or db_instance).strip()
+                t_db = str(t.get("database_name") or db_name).strip()
+                t_datid = int(t["datid"]) if t.get("datid") is not None and not isinstance(t.get("datid"), bool) else 0
+                t_start = str(t.get("backend_start") or "").strip()
+                t_xact = str(t.get("xact_start") or "").strip()
+                t_app = str(t.get("application_name") or "").strip()
+                t_user = str(t.get("usename") or "").strip()
+                t_waiters = (
+                    sorted(
+                        [
+                            {
+                                "pid": int(w["pid"]),
+                                "backend_start": str(w.get("backend_start") or ""),
+                                "xact_start": str(w.get("xact_start") or ""),
+                            }
+                            for w in (t.get("blocked_waiters") or [])
+                            if isinstance(w, dict) and isinstance(w.get("pid"), int)
+                        ],
+                        key=lambda w: (w["pid"], w["backend_start"]),
+                    )
+                    if isinstance(t.get("blocked_waiters"), list)
+                    else []
+                )
+                t_lock_objs = (
+                    sorted({str(obj) for obj in (t.get("lock_objects") or []) if obj})
+                    if isinstance(t.get("lock_objects"), list)
+                    else []
+                )
+                if is_live_db and not (t_inst and t_db and t_datid > 0 and t_start and t_xact and t_app and t_user):
+                    continue
+                if is_live_db and eligibility_rule == "blocking_only" and not (t_waiters and t_lock_objs):
+                    continue
+                target_entry: dict[str, Any] = {
+                    "instance_id": t_inst,
+                    "datid": t_datid,
+                    "database_name": t_db,
+                    "pid": int(t["pid"]),
+                    "backend_start": t_start,
+                    "xact_start": t_xact,
+                    "application_name": t_app,
+                    "usename": t_user,
+                    "allowed_operation": proposal.tool_name,
+                    "eligibility_rule": eligibility_rule,
+                }
+                if eligibility_rule == "blocking_only":
+                    target_entry["blocked_waiters"] = t_waiters
+                    target_entry["lock_objects"] = t_lock_objs
+                approved_targets.append(target_entry)
+            approved_targets.sort(key=lambda item: int(item["pid"]))
+
+            # P0 Requirement 5 & P2 State Consistency:
+            # Empty targets on live PG high-risk write MUST NOT create PENDING_APPROVAL;
+            # synchronize blackboard.stage with NEEDS_HUMAN_REVIEW and clear stale executable proposal!
+            if is_live_db and not approved_targets:
+                blocked_reason = (
+                    f"Fail-Closed: no eligible PG targets found for `{proposal.tool_name}` "
+                    f"(eligibility_rule={eligibility_rule}, database={db_name or 'unknown'}); "
+                    "routed to NEEDS_HUMAN_REVIEW without creating high-risk approval."
+                )
+                bb["stage"] = "NEEDS_HUMAN_REVIEW"
+                bb["approval_blocked_reason"] = blocked_reason
+                bb["remediation_proposal"] = None
+                incident.blackboard = bb
+                flag_modified(incident, "blackboard")
+                incident.status = "NEEDS_HUMAN_REVIEW"
+                task.status = "COMPLETED"
+                task.output_payload = {
+                    "tool_name": proposal.tool_name,
+                    "approval_created": False,
+                    "blocked_reason": blocked_reason,
+                }
+                task.completed_at = now
+                pending_events.append(
+                    await append_trace_event(
+                        session,
+                        incident_id=incident.id,
+                        agent_role="POLICY_GATE",
+                        event_type="APPROVAL_BLOCKED_EMPTY_TARGETS",
+                        risk_tier="HIGH_RISK_WRITE",
+                        summary=blocked_reason,
+                        payload={
+                            "tool_name": proposal.tool_name,
+                            "eligibility_rule": eligibility_rule,
+                            "database_name": db_name,
+                            "approved_target_count": 0,
+                        },
+                    )
+                )
+                return
+
+            # P0 Requirement 4 & 6: Single authoritative action_plan drives display, blast_radius & command
+            if approved_targets:
+                approved_pids = [int(t["pid"]) for t in approved_targets]
+                if pg_admin_function == "pg_cancel_backend":
+                    canonical_blast_radius = (
+                        f"Cancels {len(approved_pids)} approved blocking session(s) on database "
+                        f"{db_name} (PIDs: {approved_pids}) via pg_cancel_backend."
+                    )
+                    canonical_proposed_command = (
+                        f"SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                        f"WHERE datname = '{db_name}' AND pid = ANY(ARRAY{approved_pids});"
+                    )
+                else:
+                    canonical_blast_radius = (
+                        f"Terminates {len(approved_pids)} approved idle-in-transaction session(s) on database "
+                        f"{db_name} (PIDs: {approved_pids}) via pg_terminate_backend and recycles "
+                        f"{incident.service_name} pool."
+                    )
+                    canonical_proposed_command = (
+                        f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                        f"WHERE datname = '{db_name}' AND pid = ANY(ARRAY{approved_pids});"
+                    )
+        else:
+            approved_targets = [
+                {
+                    "target_resource": incident.service_name,
+                    "allowed_operation": proposal.tool_name,
+                }
+            ]
+
+        bb["remediation_proposal"] = {
+            **bb["remediation_proposal"],
+            "proposed_command": canonical_proposed_command,
+            "blast_radius": canonical_blast_radius,
+        }
+        incident.blackboard = bb
+        task.output_payload = bb["remediation_proposal"]
+
+        action_plan = {
+            "plan_schema_version": 3,
+            "tool_name": proposal.tool_name,
+            "allowed_operation": proposal.tool_name,
+            "eligibility_rule": eligibility_rule,
+            "pg_admin_function": pg_admin_function,
+            "target_resource": incident.service_name,
+            "database_instance": db_instance,
+            "database_name": db_name,
+            "approved_targets": approved_targets,
+            "approved_target_count": len(approved_targets),
+            "blast_radius": canonical_blast_radius,
+            "proposed_command": canonical_proposed_command,
+            "rollback_command": proposal.rollback_command,
+            "rationale": proposal.rationale,
+        }
+        plan_hash = compute_execution_plan_hash(proposal.tool_name, action_plan)
+        expires_at = now + timedelta(seconds=self.approval_ttl_seconds)
+
         executor_task = AgentTask(
             incident_id=incident.id,
             agent_role="EXECUTOR",
@@ -1161,57 +1416,12 @@ class AIOpsOrchestrator:
         session.add(executor_task)
         await session.flush()
 
-        pg_write_tools = {"terminate_idle_in_tx_and_recycle_pool", "cancel_blocking_backend_pid"}
-        db_ev = evidence.get("db_diagnostics") if isinstance(evidence.get("db_diagnostics"), dict) else {}
-        db_instance = str(db_ev.get("database_instance") or "") if isinstance(db_ev, dict) else ""
-        db_name = str(db_ev.get("database_name") or "") if isinstance(db_ev, dict) else ""
-        raw_candidates = db_ev.get("candidate_targets") if isinstance(db_ev, dict) else None
-
-        if proposal.tool_name in pg_write_tools:
-            approved_targets = [
-                {
-                    "instance_id": str(t.get("instance_id") or db_instance),
-                    "datid": int(t["datid"]) if t.get("datid") is not None and not isinstance(t.get("datid"), bool) else 0,
-                    "database_name": str(t.get("database_name") or db_name),
-                    "pid": int(t["pid"]),
-                    "backend_start": str(t.get("backend_start") or ""),
-                    "application_name": str(t.get("application_name") or ""),
-                    "usename": str(t.get("usename") or ""),
-                    "allowed_operation": proposal.tool_name,
-                }
-                for t in (raw_candidates or [])
-                if isinstance(t, dict) and isinstance(t.get("pid"), int)
-            ]
-            approved_targets.sort(key=lambda item: int(item["pid"]))
-        else:
-            approved_targets = [
-                {
-                    "target_resource": incident.service_name,
-                    "allowed_operation": proposal.tool_name,
-                }
-            ]
-
-        action_plan = {
-            "tool_name": proposal.tool_name,
-            "allowed_operation": proposal.tool_name,
-            "target_resource": incident.service_name,
-            "database_instance": db_instance,
-            "database_name": db_name,
-            "approved_targets": approved_targets,
-            "approved_target_count": len(approved_targets),
-            "blast_radius": proposal.blast_radius,
-            "rollback_command": proposal.rollback_command,
-            "rationale": proposal.rationale,
-        }
-        plan_hash = compute_execution_plan_hash(proposal.tool_name, action_plan)
-        expires_at = now + timedelta(seconds=self.approval_ttl_seconds)
-
         approval = RemediationApproval(
             incident_id=incident.id,
             task_id=executor_task.id,
             skill_id=skill.skill_id,
             risk_level=skill.remediation.risk_level,
-            proposed_command=proposal.proposed_command,
+            proposed_command=canonical_proposed_command,
             action_plan=action_plan,
             execution_plan_hash=plan_hash,
             expires_at=expires_at,
@@ -1673,6 +1883,7 @@ class AIOpsOrchestrator:
                 "allowed_operation": plan_snapshot.get("allowed_operation"),
                 "database_instance": plan_snapshot.get("database_instance"),
                 "database_name": plan_snapshot.get("database_name"),
+                "action_plan": plan_snapshot,
             }
             try:
                 spec, exec_result = await self.policy_guard.execute_authorized_async(

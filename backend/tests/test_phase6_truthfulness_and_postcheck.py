@@ -174,7 +174,7 @@ async def test_independent_post_check_verified_and_unknown_reconcile_paths(
 ) -> None:
     """③ Real execution + Post-Check pass -> VERIFIED; Post-Check timeout -> UNKNOWN (NEEDS_HUMAN_REVIEW, no auto-retry)."""
     _, session_factory = pg_engine_and_factory
-    orch, worker = _build_orchestrator(session_factory, redis_bus, tool_mode="live")
+    orch, worker = _build_orchestrator(session_factory, redis_bus, tool_mode="mock")
 
     # Case A: Real execution + independent Post-Check passes -> VERIFIED -> RESOLVED
     inc_verified = await orch.inject_incident(

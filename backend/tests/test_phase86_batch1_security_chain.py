@@ -166,13 +166,24 @@ async def test_sec01_orchestrator_persists_trusted_targets_in_plan_hash_and_exec
         waiter_done.set()
 
     waiter_task: asyncio.Task[None] | None = None
+    blocker_task: asyncio.Task[None] | None = None
     try:
         blocker_pid = int(await blocker.fetchval("SELECT pg_backend_pid()"))
         blocker_start = await blocker.fetchval(
             "SELECT backend_start FROM pg_stat_activity WHERE pid = $1", blocker_pid
         )
-        await blocker.execute("BEGIN")
-        await blocker.fetchrow(f"SELECT * FROM {CHAOS_TABLE} WHERE id = 1 FOR UPDATE")
+
+        async def _blocker_tx() -> None:
+            try:
+                await blocker.execute(
+                    f"WITH locked AS (SELECT id FROM {CHAOS_TABLE} WHERE id = 1 FOR UPDATE) "
+                    "SELECT pg_sleep(15) FROM locked"
+                )
+            except Exception:
+                pass
+
+        blocker_task = asyncio.create_task(_blocker_tx())
+        await asyncio.sleep(0.25)
         waiter_task = asyncio.create_task(_waiter_tx())
         await asyncio.sleep(0.25)
 
@@ -233,10 +244,13 @@ async def test_sec01_orchestrator_persists_trusted_targets_in_plan_hash_and_exec
             final = await get_incident_full(sess, inc.id)
         assert final is not None and final.approval is not None
         assert final.approval.status == "EXECUTED"
-        assert (final.approval.execution_result or {}).get("terminated_pids") == [blocker_pid]
+        assert (final.approval.execution_result or {}).get("executed_pg_function") == "pg_cancel_backend"
+        assert (final.approval.execution_result or {}).get("cancelled_pids") == [blocker_pid]
+        assert (final.approval.execution_result or {}).get("terminated_pids") == []
     finally:
-        if waiter_task is not None and not waiter_task.done():
-            waiter_task.cancel()
+        for t in (blocker_task, waiter_task):
+            if t is not None and not t.done():
+                t.cancel()
         for c in (blocker, waiter):
             if not c.is_closed():
                 try:
@@ -408,11 +422,43 @@ async def test_sec01_blocks_missing_vanished_changed_tampered_and_expanded_targe
                 )
 
         # 6. Real Orchestrator flow: unapproved NEW target appears AFTER approval -> Fail-Closed!
+        # Supply a corroborating live Loki connection-pool log so 2/3 agents (DB + LOG) reach
+        # legitimate multi-agent consensus under Phase 8.8 evidence-sufficiency rules.
+        from app.observability.clients import LokiClient
+
+        def _loki_pool_transport(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "data": {
+                        "resultType": "streams",
+                        "result": [
+                            {
+                                "stream": {"service_name": "payment-core"},
+                                "values": [
+                                    ["1700000000000000000", "ERROR pg.pool.acquire: connection pool exhausted"]
+                                ],
+                            }
+                        ],
+                    },
+                },
+            )
+
+        corroborated_registry = ToolRegistry(
+            execution_mode="live",
+            enable_live_remediation=True,
+            live_remediation_allowed_app_name=TARGET_APP_NAME,
+            loki_client=LokiClient(
+                "http://loki.sec01.test",
+                transport=httpx.MockTransport(_loki_pool_transport),
+            ),
+        )
         orch = AIOpsOrchestrator(
             session_factory=session_factory,
             redis_bus=redis_bus,
             skill_registry=SkillRegistry(SKILLS_DIR),
-            tool_registry=registry,
+            tool_registry=corroborated_registry,
             llm_provider=MockLLMProvider(),
         )
         worker = AgentWorker(orch, worker_id="worker-sec01-expand")
