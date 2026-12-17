@@ -1238,20 +1238,26 @@ class AIOpsOrchestrator:
                 approved_targets.append(target_entry)
             approved_targets.sort(key=lambda item: int(item["pid"]))
 
-            # P0 Requirement 5: Empty targets on live PG high-risk write MUST NOT create PENDING_APPROVAL!
+            # P0 Requirement 5 & P2 State Consistency:
+            # Empty targets on live PG high-risk write MUST NOT create PENDING_APPROVAL;
+            # synchronize blackboard.stage with NEEDS_HUMAN_REVIEW and clear stale executable proposal!
             if is_live_db and not approved_targets:
-                bb["approval_blocked_reason"] = (
+                blocked_reason = (
                     f"Fail-Closed: no eligible PG targets found for `{proposal.tool_name}` "
                     f"(eligibility_rule={eligibility_rule}, database={db_name or 'unknown'}); "
                     "routed to NEEDS_HUMAN_REVIEW without creating high-risk approval."
                 )
+                bb["stage"] = "NEEDS_HUMAN_REVIEW"
+                bb["approval_blocked_reason"] = blocked_reason
+                bb["remediation_proposal"] = None
                 incident.blackboard = bb
+                flag_modified(incident, "blackboard")
                 incident.status = "NEEDS_HUMAN_REVIEW"
                 task.status = "COMPLETED"
                 task.output_payload = {
-                    **bb["remediation_proposal"],
+                    "tool_name": proposal.tool_name,
                     "approval_created": False,
-                    "blocked_reason": bb["approval_blocked_reason"],
+                    "blocked_reason": blocked_reason,
                 }
                 task.completed_at = now
                 pending_events.append(
@@ -1261,7 +1267,7 @@ class AIOpsOrchestrator:
                         agent_role="POLICY_GATE",
                         event_type="APPROVAL_BLOCKED_EMPTY_TARGETS",
                         risk_tier="HIGH_RISK_WRITE",
-                        summary=bb["approval_blocked_reason"],
+                        summary=blocked_reason,
                         payload={
                             "tool_name": proposal.tool_name,
                             "eligibility_rule": eligibility_rule,

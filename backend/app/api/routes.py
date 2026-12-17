@@ -994,6 +994,15 @@ async def stream_incident_events(
         # Create Consumer Group BEFORE reading PG16 history so zero stream entries are missed.
         await redis_bus.ensure_consumer_group(stream_key, group_name, start_id="0")
         last_sent_id = resume_after_id
+
+        async def _backfill_missed_pg_traces() -> list[tuple[int, dict[str, Any]]]:
+            """Authoritative PostgreSQL backfill before emitting terminal `complete`.
+            Propagates DB exceptions so `complete` is NEVER falsely emitted on PG failure.
+            """
+            async with session_factory() as pg_sess:
+                missed = await list_trace_events(pg_sess, incident_id, after_id=last_sent_id)
+            return [(ev.id, serialize_trace_event(ev)) for ev in missed]
+
         try:
             async with session_factory() as session:
                 history = await list_trace_events(session, incident_id, after_id=resume_after_id)
@@ -1009,12 +1018,15 @@ async def stream_incident_events(
                 yield f"id: {ev.id}\nevent: trace\ndata: {json.dumps(payload)}\n\n"
 
             if current_status in TERMINAL_INCIDENT_STATUSES:
-                # Drain any backlog in this ephemeral group cleanly before finishing.
                 backlog = await redis_bus.read_group(
                     stream_key, group_name, consumer_name, count=100, block_ms=None
                 )
                 if backlog:
                     await redis_bus.ack(stream_key, group_name, *(eid for eid, _ in backlog))
+                for ev_id, payload in await _backfill_missed_pg_traces():
+                    if ev_id > last_sent_id:
+                        last_sent_id = ev_id
+                        yield f"id: {ev_id}\nevent: trace\ndata: {json.dumps(payload)}\n\n"
                 yield f"event: complete\ndata: {json.dumps({'status': current_status})}\n\n"
                 return
 
@@ -1042,6 +1054,11 @@ async def stream_incident_events(
                                 last_sent_id = ev_id
                                 yield f"id: {ev_id}\nevent: trace\ndata: {json.dumps(msg)}\n\n"
                             await redis_bus.ack(stream_key, group_name, entry_id)
+                        # Authoritative PG backfill covers Outbox Relay lag before emitting complete
+                        for ev_id, payload in await _backfill_missed_pg_traces():
+                            if ev_id > last_sent_id:
+                                last_sent_id = ev_id
+                                yield f"id: {ev_id}\nevent: trace\ndata: {json.dumps(payload)}\n\n"
                         yield f"event: complete\ndata: {json.dumps({'status': status_now})}\n\n"
                         return
                     yield ": keepalive\n\n"
@@ -1061,6 +1078,10 @@ async def stream_incident_events(
                             "APPROVAL_REJECTED": "REJECTED",
                             "INCIDENT_FAILED": "FAILED",
                         }
+                        for pg_ev_id, payload in await _backfill_missed_pg_traces():
+                            if pg_ev_id > last_sent_id:
+                                last_sent_id = pg_ev_id
+                                yield f"id: {pg_ev_id}\nevent: trace\ndata: {json.dumps(payload)}\n\n"
                         yield (
                             f"event: complete\n"
                             f"data: {json.dumps({'status': terminal_map[ev_type]})}\n\n"

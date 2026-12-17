@@ -713,4 +713,66 @@ describe('NET-02: subscribeIncidentEvents disconnect recovery & event integrity'
     assert.deepEqual(badDelivered, []);
     assert.equal(badCompleted, 0);
   });
+
+  it('16. cancels and releases old open SSE response stream reader when consumer throws and reconnects', async () => {
+    const delivered: number[] = [];
+    let completed = 0;
+    let firstStreamCancelled = 0;
+    let attempt = 0;
+    let threwOnce = false;
+
+    const fakeFetch: typeof fetch = async (input) => {
+      attempt += 1;
+      const url = typeof input === 'string' ? input : input.toString();
+      const afterId = Number(new URL(url, 'http://localhost').searchParams.get('after_id') ?? '0');
+
+      if (attempt === 1) {
+        // Keep first stream open (never calls controller.close()) to verify reader.cancel() is invoked!
+        const encoder = new TextEncoder();
+        const openStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(sseFrame(1, makeTrace(1))));
+            controller.enqueue(encoder.encode(sseFrame(2, makeTrace(2))));
+          },
+          cancel() {
+            firstStreamCancelled += 1;
+          },
+        });
+        return new Response(openStream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+
+      const replay = [makeTrace(1), makeTrace(2), makeTrace(3)].filter((t) => t.id > afterId);
+      return makeSseResponse([
+        ...replay.map((t) => sseFrame(t.id, t)),
+        'event: complete\ndata: {"status":"RESOLVED"}\n\n',
+      ]);
+    };
+
+    const unsub = subscribeIncidentEvents(
+      'inc-sse-001',
+      'tok-1',
+      (ev) => {
+        if (ev.id === 2 && !threwOnce) {
+          threwOnce = true;
+          throw new Error('trigger reconnect on open stream');
+        }
+        delivered.push(ev.id);
+      },
+      () => {
+        completed += 1;
+      },
+      undefined,
+      { fetchFn: fakeFetch, maxRetries: 2, baseRetryDelayMs: 5, pollIntervalMs: 10 }
+    );
+
+    await new Promise((r) => setTimeout(r, 140));
+    unsub();
+
+    assert.equal(firstStreamCancelled, 1, 'Old open SSE stream reader MUST be cancelled before reconnecting!');
+    assert.deepEqual(delivered, [1, 2, 3]);
+    assert.equal(completed, 1);
+  });
 });

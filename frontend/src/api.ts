@@ -381,42 +381,55 @@ export function subscribeIncidentEvents(
         let buffer = '';
         let pendingCR = false;
 
-        while (!controller.signal.aborted) {
-          const { value, done } = await reader.read();
-          if (value) {
-            let chunk = decoder.decode(value, { stream: !done });
-            if (pendingCR) {
-              chunk = '\r' + chunk;
+        try {
+          while (!controller.signal.aborted) {
+            const { value, done } = await reader.read();
+            if (value) {
+              let chunk = decoder.decode(value, { stream: !done });
+              if (pendingCR) {
+                chunk = '\r' + chunk;
+                pendingCR = false;
+              }
+              if (!done && chunk.endsWith('\r')) {
+                pendingCR = true;
+                chunk = chunk.slice(0, -1);
+              }
+              // Normalize CRLF and lone CR line endings per WHATWG SSE specification
+              buffer += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+            } else if (done && pendingCR) {
               pendingCR = false;
+              buffer += '\n';
             }
-            if (!done && chunk.endsWith('\r')) {
-              pendingCR = true;
-              chunk = chunk.slice(0, -1);
-            }
-            // Normalize CRLF and lone CR line endings per WHATWG SSE specification
-            buffer += chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-          } else if (done && pendingCR) {
-            pendingCR = false;
-            buffer += '\n';
-          }
 
-          let boundary = buffer.indexOf('\n\n');
-          while (boundary !== -1) {
-            const frame = buffer.slice(0, boundary);
-            buffer = buffer.slice(boundary + 2);
-            if (await processFrame(frame)) {
+            let boundary = buffer.indexOf('\n\n');
+            while (boundary !== -1) {
+              const frame = buffer.slice(0, boundary);
+              buffer = buffer.slice(boundary + 2);
+              if (await processFrame(frame)) {
+                return;
+              }
+              boundary = buffer.indexOf('\n\n');
+            }
+
+            if (done) {
+              // Per WHATWG SSE spec, any trailing bytes without a blank-line frame delimiter
+              // represent a truncated/incomplete frame and MUST be discarded without advancing lastEventId.
+              if (!completed) {
+                throw new Error('SSE stream closed prematurely before complete event');
+              }
               return;
             }
-            boundary = buffer.indexOf('\n\n');
           }
-
-          if (done) {
-            // Per WHATWG SSE spec, any trailing bytes without a blank-line frame delimiter
-            // represent a truncated/incomplete frame and MUST be discarded without advancing lastEventId.
-            if (!completed) {
-              throw new Error('SSE stream closed prematurely before complete event');
-            }
-            return;
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore stream cancellation errors during cleanup
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore lock release errors
           }
         }
       } catch (err) {
