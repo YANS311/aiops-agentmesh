@@ -631,22 +631,13 @@ class MockLLMProvider:
             err_5m = log_ev.get("error_count_5m")
             log_label = fault_type
             if log_entries is not None and len(log_entries) > 0:
-                joined_msgs = " ".join(
-                    str(e.get("message", "") if isinstance(e, dict) else e).lower()
-                    for e in log_entries
-                )
+                from app.agents.consensus import _message_indicates_pool_exhaustion
+
                 is_pool_specific = any(
-                    kw in joined_msgs
-                    for kw in (
-                        "connection pool exhausted",
-                        "pool exhausted",
-                        "too many clients",
-                        "remaining connection slots",
-                        "idle in transaction",
-                        "pg.pool",
-                        "pool acquire timeout",
-                        "connection pool",
+                    _message_indicates_pool_exhaustion(
+                        str(e.get("message", "") if isinstance(e, dict) else e)
                     )
+                    for e in log_entries
                 )
                 if is_pool_specific:
                     log_conf = 0.82
@@ -657,7 +648,7 @@ class MockLLMProvider:
                     log_conf = 0.25
                     log_label = "insufficient_evidence"
                     log_summary = (
-                        f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 普通错误/超时日志"
+                        f"Loki 实测检索到 {len(log_entries)} 条 {service_name} 普通错误/健康或否定描述日志"
                         "（非明确连接池耗尽日志，不能单独确认连接池耗尽）。"
                     )
             elif log_entries is not None and log_ev.get("log_source_available") is True:
@@ -798,11 +789,48 @@ class MockLLMProvider:
                             "UNAVAILABLE: 未采集独立数据库回源遥测（不得复用单一 Redis 探针伪造多源投票）。"
                         ),
                     )
+                if agent_id == "LOG_AGENT":
+                    log_entries = log_ev.get("entries") if isinstance(log_ev.get("entries"), list) else []
+                    from app.agents.consensus import _REDIS_CORROBORATING_LOG_KEYWORDS
+
+                    matched = [
+                        e for e in log_entries
+                        if any(
+                            kw in str(e.get("message", "") if isinstance(e, dict) else e).lower()
+                            for kw in _REDIS_CORROBORATING_LOG_KEYWORDS
+                        )
+                    ]
+                    if matched:
+                        return DiagnosticHypothesis(
+                            agent_id=agent_id,
+                            root_cause_label=fault_type,
+                            confidence=0.78,
+                            weight=1.0,
+                            evidence_summary=(
+                                f"Loki 实测检索到 {len(matched)} 条与缓存/网关超时相关的错误日志（未臆造 504 计数）。"
+                            ),
+                        )
+                    return DiagnosticHypothesis(
+                        agent_id=agent_id,
+                        root_cause_label="insufficient_evidence",
+                        confidence=0.20,
+                        weight=1.0,
+                        evidence_summary=(
+                            f"Loki 检索到 {len(log_entries)} 条非缓存/非网关超时日志，与缓存击穿无直接关联。"
+                        ),
+                    )
                 if agent_id == "CACHE_AGENT":
                     miss_rate = db_ev.get("miss_rate")
                     hits = db_ev.get("keyspace_hits")
                     misses = db_ev.get("keyspace_misses")
-                    if miss_rate is None or float(miss_rate) < 0.50 or (misses is not None and int(misses) == 0):
+                    from app.agents.consensus import MIN_REDIS_STAMPEDE_MISS_SAMPLES
+
+                    if (
+                        miss_rate is None
+                        or float(miss_rate) < 0.50
+                        or misses is None
+                        or int(misses) < MIN_REDIS_STAMPEDE_MISS_SAMPLES
+                    ):
                         return DiagnosticHypothesis(
                             agent_id=agent_id,
                             root_cause_label="insufficient_evidence",
@@ -810,7 +838,7 @@ class MockLLMProvider:
                             weight=1.0,
                             evidence_summary=(
                                 f"Redis 实测累计 keyspace_hits={hits}, keyspace_misses={misses}, "
-                                f"miss_rate={miss_rate}（未观测到缓存击穿特征，且累计计数不可冒充窗口异常率）。"
+                                f"miss_rate={miss_rate}（样本量不足或未观测到缓存击穿特征）。"
                             ),
                         )
                     return DiagnosticHypothesis(
@@ -961,17 +989,41 @@ class MockLLMProvider:
                     f"WHERE datname = '{db_name}' AND pid = ANY(ARRAY{blocking_pids});"
                 )
         elif fault_type == "guidance_neo4j_slow_cypher":
-            a2a_ev = blackboard.get("a2a_diagnosis", {})
-            root_cause = (
-                f"{service_name} Neo4j 知识图谱出现 {a2a_ev.get('slow_cypher_count_5m', 27)} 次慢 Cypher 查询"
-                f"（连接池使用率 {a2a_ev.get('connection_pool_utilization', 0.94)}），需补建 Concept 索引并限流。"
+            a2a_ev = blackboard.get("a2a_diagnosis", {}) or {}
+            is_live_prop = (
+                str(a2a_ev.get("mode") or "").lower() == "live"
+                or str(a2a_ev.get("evidence_source") or "").upper() == "LIVE"
+                or str(log_ev.get("mode") or "").lower() == "live"
+                or str(log_ev.get("evidence_source") or "").upper() == "LIVE"
             )
+            if is_live_prop:
+                root_cause = (
+                    f"{service_name} Neo4j 诊断（LIVE）：a2a_status={a2a_ev.get('a2a_status', 'UNAVAILABLE')}，"
+                    "暂未开放 LIVE 自动根因确认，需人工核查图谱慢查询与连接池实测数据。"
+                )
+            else:
+                root_cause = (
+                    f"{service_name} Neo4j 知识图谱出现 {a2a_ev.get('slow_cypher_count_5m', 27)} 次慢 Cypher 查询"
+                    f"（连接池使用率 {a2a_ev.get('connection_pool_utilization', 0.94)}），需补建 Concept 索引并限流。"
+                )
         elif fault_type == "guidance_rag_retrieval_degradation":
-            a2a_ev = blackboard.get("a2a_diagnosis", {})
-            root_cause = (
-                f"{service_name} RAG 检索链路 P99 延迟达 {a2a_ev.get('rag_p99_ms', 4910)}ms，"
-                f"空召回率 {a2a_ev.get('empty_recall_rate', 0.31)}，需下调 efSearch 并开启 BM25 降级。"
+            a2a_ev = blackboard.get("a2a_diagnosis", {}) or {}
+            is_live_prop = (
+                str(a2a_ev.get("mode") or "").lower() == "live"
+                or str(a2a_ev.get("evidence_source") or "").upper() == "LIVE"
+                or str(log_ev.get("mode") or "").lower() == "live"
+                or str(log_ev.get("evidence_source") or "").upper() == "LIVE"
             )
+            if is_live_prop:
+                root_cause = (
+                    f"{service_name} RAG 检索诊断（LIVE）：a2a_status={a2a_ev.get('a2a_status', 'UNAVAILABLE')}，"
+                    "暂未开放 LIVE 自动根因确认，需人工核查向量检索延迟与召回率实测数据。"
+                )
+            else:
+                root_cause = (
+                    f"{service_name} RAG 检索链路 P99 延迟达 {a2a_ev.get('rag_p99_ms', 4910)}ms，"
+                    f"空召回率 {a2a_ev.get('empty_recall_rate', 0.31)}，需下调 efSearch 并开启 BM25 降级。"
+                )
         else:
             redis_unavail = (
                 not db_ev

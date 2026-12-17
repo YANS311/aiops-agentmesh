@@ -28,11 +28,39 @@ _POOL_LOG_KEYWORDS: tuple[str, ...] = (
     "pool exhausted",
     "too many clients",
     "remaining connection slots",
-    "pg.pool",
-    "idle in transaction",
     "pool acquire timeout",
-    "connection pool",
+    "timeout acquiring connection",
+    "cannot acquire connection",
+    "unable to acquire connection",
+    "sqlstate 53300",
+    "sorry, too many clients",
 )
+
+_POOL_NEGATION_OR_HEALTHY_PATTERNS: tuple[str, ...] = (
+    "pool healthy",
+    "pool is healthy",
+    "pool normal",
+    "pool ok",
+    "pool status ok",
+    "pool is fine",
+    "not exhausted",
+    "no pool",
+    "without pool",
+    "recovered",
+    "pool available",
+)
+
+_REDIS_CORROBORATING_LOG_KEYWORDS: tuple[str, ...] = (
+    "504",
+    "gateway timeout",
+    "cache miss",
+    "cache stampede",
+    "redis timeout",
+    "hotkey",
+    "cache penetration",
+)
+
+MIN_REDIS_STAMPEDE_MISS_SAMPLES = 50
 
 
 class EvidenceSufficiencyVerdict(BaseModel):
@@ -122,6 +150,13 @@ def _is_live_or_mixed_telemetry(evidence: dict[str, Any]) -> bool:
     return resolve_execution_mode(evidence) == "live"
 
 
+def _message_indicates_pool_exhaustion(message: str) -> bool:
+    low = message.lower()
+    if any(neg in low for neg in _POOL_NEGATION_OR_HEALTHY_PATTERNS):
+        return False
+    return any(kw in low for kw in _POOL_LOG_KEYWORDS)
+
+
 def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any]) -> bool:
     if (
         not log_ev
@@ -133,11 +168,12 @@ def _has_explicit_pool_exhaustion_log(log_ev: dict[str, Any]) -> bool:
     if isinstance(entries, list):
         if not entries:
             return False
-        joined = " ".join(
-            str(e.get("message", "") if isinstance(e, dict) else e).lower()
+        return any(
+            _message_indicates_pool_exhaustion(
+                str(e.get("message", "") if isinstance(e, dict) else e)
+            )
             for e in entries
         )
-        return any(kw in joined for kw in _POOL_LOG_KEYWORDS)
     # Only mock-shape fixtures without `entries` carry `error_count_5m`
     err_5m = log_ev.get("error_count_5m")
     return err_5m is not None and int(err_5m) > 0
@@ -214,22 +250,14 @@ def evaluate_evidence_sufficiency(
                 independent_supporting_sources=max(2, supporting),
                 reason="明确连接池耗尽日志与数据库空闲事务/高占用实测相互印证。",
             )
-        if db_ok and util is not None and util >= 0.80 and has_idle_or_targets:
-            return EvidenceSufficiencyVerdict(
-                sufficient=True,
-                available_sources=avail,
-                unavailable_sources=unavail,
-                independent_supporting_sources=1,
-                reason="数据库高连接占比且观测到明确 idle-in-transaction 目标。",
-            )
         return EvidenceSufficiencyVerdict(
             sufficient=False,
             available_sources=avail,
             unavailable_sources=unavail,
             independent_supporting_sources=supporting,
             reason=(
-                "连接池耗尽证据不足：普通 504/通用错误计数或单靠 PG max_connections 容量占比"
-                "（无 idle-in-transaction/明确连接池获取超时日志）无法确认应用连接池耗尽。"
+                "连接池耗尽证据不足：PG max_connections 容量占比不能直接等同于应用连接池耗尽，"
+                "且普通 504/健康或否定描述日志不能确认连接池耗尽；需明确的连接池获取超时日志与数据库实测印证。"
             ),
         )
 
@@ -262,20 +290,34 @@ def evaluate_evidence_sufficiency(
     if fault_type == "redis_cache_stampede":
         miss_rate = db_ev.get("miss_rate") if db_ok else None
         misses = db_ev.get("keyspace_misses") if db_ok else None
+        has_sufficient_samples = misses is not None and int(misses) >= MIN_REDIS_STAMPEDE_MISS_SAMPLES
         has_stampede_metric = (
             db_ok
             and miss_rate is not None
             and float(miss_rate) >= 0.50
-            and (misses is None or int(misses) > 0)
+            and has_sufficient_samples
         )
-        has_log_support = log_ok and bool(log_ev.get("entries") or log_ev.get("http_504_count_1m"))
-        if has_stampede_metric and has_log_support:
+        log_entries = log_ev.get("entries") if (log_ok and isinstance(log_ev.get("entries"), list)) else []
+        has_corroborating_log = bool(
+            log_ok
+            and (
+                log_ev.get("http_504_count_1m")
+                or any(
+                    any(
+                        kw in str(e.get("message", "") if isinstance(e, dict) else e).lower()
+                        for kw in _REDIS_CORROBORATING_LOG_KEYWORDS
+                    )
+                    for e in log_entries
+                )
+            )
+        )
+        if has_stampede_metric and has_corroborating_log:
             return EvidenceSufficiencyVerdict(
                 sufficient=True,
                 available_sources=avail,
                 unavailable_sources=unavail,
                 independent_supporting_sources=2,
-                reason="Redis 高未命中率实测与上游错误日志相互印证。",
+                reason="Redis 满足最小样本量的高未命中率实测与缓存/网关超时日志相互印证。",
             )
         return EvidenceSufficiencyVerdict(
             sufficient=False,
@@ -283,8 +325,8 @@ def evaluate_evidence_sufficiency(
             unavailable_sources=unavail,
             independent_supporting_sources=int(has_stampede_metric),
             reason=(
-                f"缓存击穿证据不足：miss_rate={miss_rate}, keyspace_misses={misses}，"
-                "正常命中计数或单一探针不足以确认缓存击穿。"
+                f"缓存击穿证据不足：miss_rate={miss_rate}, keyspace_misses={misses} "
+                f"（需满足最小样本量 >= {MIN_REDIS_STAMPEDE_MISS_SAMPLES} 且有业务相关缓存/504 超时日志印证）。"
             ),
         )
 
