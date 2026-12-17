@@ -81,6 +81,29 @@ def _message_indicates_cache_stampede(msg: str) -> bool:
     return any(kw in low for kw in _REDIS_CORROBORATING_LOG_KEYWORDS)
 
 
+def _parse_aware_utc(ts_raw: Any):
+    """Parse an ISO-8601 timestamp strictly as timezone-aware UTC; return None if missing, naive, or invalid."""
+    from datetime import datetime, timezone
+
+    if ts_raw is None:
+        return None
+    if isinstance(ts_raw, datetime):
+        dt = ts_raw
+    elif isinstance(ts_raw, str):
+        s = ts_raw.strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
 def _extract_corroborating_redis_logs(
     log_ev: dict[str, Any],
     *,
@@ -88,7 +111,10 @@ def _extract_corroborating_redis_logs(
     window_end: str | None = None,
     service_name: str | None = None,
 ) -> list[Any]:
-    """Return log entries corroborating cache stampede within the same observation window."""
+    """Return log entries strictly corroborating cache stampede for the same service
+    and strictly within the timezone-aware Redis sampling window [window_start, window_end].
+    Fail-Closed on missing/naive/unparseable timestamps, inverted windows, or missing/mismatched service.
+    """
     if (
         not isinstance(log_ev, dict)
         or log_ev.get("probe_available") is False
@@ -100,34 +126,31 @@ def _extract_corroborating_redis_logs(
     if not isinstance(entries, list) or not entries:
         return []
 
-    from datetime import datetime, timedelta
+    target_service = str(service_name or "").strip()
+    if not target_service:
+        return []
 
-    w_start_dt = None
-    w_end_dt = None
-    if window_start and window_end:
-        try:
-            w_start_dt = datetime.fromisoformat(str(window_start).replace("Z", "+00:00"))
-            w_end_dt = datetime.fromisoformat(str(window_end).replace("Z", "+00:00"))
-        except ValueError:
-            w_start_dt = None
-            w_end_dt = None
+    w_start_dt = _parse_aware_utc(window_start)
+    w_end_dt = _parse_aware_utc(window_end)
+    if w_start_dt is None or w_end_dt is None or w_start_dt > w_end_dt:
+        return []
 
     matched: list[Any] = []
     for entry in entries:
-        msg = str(entry.get("message", "") if isinstance(entry, dict) else entry)
+        if not isinstance(entry, dict):
+            continue
+        msg = str(entry.get("message", ""))
         if not _message_indicates_cache_stampede(msg):
             continue
-        if isinstance(entry, dict):
-            if service_name and entry.get("service") and str(entry.get("service")) != service_name:
-                continue
-            ts_raw = entry.get("timestamp")
-            if ts_raw and w_start_dt is not None and w_end_dt is not None:
-                try:
-                    ev_dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
-                    if ev_dt < (w_start_dt - timedelta(minutes=5)) or ev_dt > (w_end_dt + timedelta(minutes=5)):
-                        continue
-                except ValueError:
-                    pass
+        entry_service = str(entry.get("service") or "").strip()
+        if not entry_service or entry_service != target_service:
+            continue
+        # Strictly require event timestamp (not collection time) within [w_start_dt, w_end_dt].
+        ev_dt = _parse_aware_utc(entry.get("timestamp"))
+        if ev_dt is None:
+            continue
+        if ev_dt < w_start_dt or ev_dt > w_end_dt:
+            continue
         matched.append(entry)
     return matched
 
@@ -308,6 +331,7 @@ def evaluate_evidence_sufficiency(
     evidence: dict[str, Any],
     *,
     execution_mode: str | None = None,
+    service_name: str | None = None,
 ) -> EvidenceSufficiencyVerdict:
     """Deterministic Evidence Sufficiency Gate independent of LLM self-reported confidence."""
     mode = resolve_execution_mode(evidence, execution_mode)
@@ -415,8 +439,27 @@ def evaluate_evidence_sufficiency(
         window_valid = db_ev.get("window_valid") is True if db_ok else False
         counter_reset = db_ev.get("counter_reset_detected") is True if db_ok else False
         instance_id = db_ev.get("redis_instance_id") if db_ok else None
+        instance_id_start = db_ev.get("redis_instance_id_start") if db_ok else None
+        instance_id_end = db_ev.get("redis_instance_id_end") if db_ok else None
+        identity_verified_flag = db_ev.get("instance_identity_verified") if db_ok else None
+        dual_end_ok = (
+            identity_verified_flag is not False
+            and (
+                (instance_id_start is None and instance_id_end is None)
+                or (
+                    bool(instance_id_start)
+                    and bool(instance_id_end)
+                    and str(instance_id_start) == str(instance_id_end)
+                )
+            )
+        )
         window_start = db_ev.get("window_start") if db_ok else None
         window_end = db_ev.get("window_end") if db_ok else None
+        w_start_dt = _parse_aware_utc(window_start)
+        w_end_dt = _parse_aware_utc(window_end)
+        window_bounds_valid = bool(
+            w_start_dt is not None and w_end_dt is not None and w_start_dt <= w_end_dt
+        )
         win_hits = db_ev.get("window_hits_delta") if db_ok else None
         win_misses = db_ev.get("window_misses_delta") if db_ok else None
         win_miss_rate = db_ev.get("window_miss_rate") if db_ok else None
@@ -424,9 +467,9 @@ def evaluate_evidence_sufficiency(
         has_window_identity = bool(
             window_valid
             and not counter_reset
-            and instance_id
-            and window_start
-            and window_end
+            and bool(instance_id)
+            and dual_end_ok
+            and window_bounds_valid
         )
         has_sufficient_samples = (
             win_misses is not None
@@ -445,6 +488,7 @@ def evaluate_evidence_sufficiency(
                 log_ev,
                 window_start=str(window_start) if window_start else None,
                 window_end=str(window_end) if window_end else None,
+                service_name=service_name,
             )
             if log_ok
             else []
@@ -459,7 +503,7 @@ def evaluate_evidence_sufficiency(
                 reason=(
                     f"Redis 实例 {instance_id} 同窗口 [{window_start}..{window_end}] "
                     f"增量未命中率 {win_miss_rate}（misses_delta={win_misses}, hits_delta={win_hits}）"
-                    f"与 {len(matched_logs)} 条缓存/回源异常日志相互印证。"
+                    f"与服务 {service_name} 的 {len(matched_logs)} 条同窗口缓存/回源异常日志相互印证。"
                 ),
             )
         return EvidenceSufficiencyVerdict(
@@ -468,10 +512,11 @@ def evaluate_evidence_sufficiency(
             unavailable_sources=unavail,
             independent_supporting_sources=int(has_stampede_metric),
             reason=(
-                f"缓存击穿同窗口证据不足：instance={instance_id}, window_valid={window_valid}, "
+                f"缓存击穿同窗口同服务证据不足：service={service_name}, instance={instance_id}, "
+                f"dual_end_ok={dual_end_ok}, window_valid={window_valid}, "
                 f"counter_reset={counter_reset}, window_miss_rate={win_miss_rate}, "
                 f"window_misses_delta={win_misses}, correlated_logs={len(matched_logs)} "
-                f"（禁止以历史累计 keyspace_misses 或普通 HTTP 504 替代同窗口增量与缓存/回源关联日志）。"
+                f"（需双端验证 Redis 实例身份、严格落入采样窗口且匹配当前业务服务的缓存/回源异常日志）。"
             ),
         )
 
@@ -787,6 +832,12 @@ def _extract_agent_citations(
                 tool,
                 src,
                 (
+                    "redis_instance_id",
+                    "window_miss_rate",
+                    "window_misses_delta",
+                    "window_hits_delta",
+                    "window_start",
+                    "window_end",
                     "miss_rate",
                     "cache_hit_ratio",
                     "used_memory_human",
@@ -907,7 +958,10 @@ async def run_parallel_diagnosis_and_attribution(
 
     active_arbiter = arbiter or ConsensusArbiter()
     evidence_verdict = evaluate_evidence_sufficiency(
-        fault_type, effective_evidence, execution_mode=mode
+        fault_type,
+        effective_evidence,
+        execution_mode=mode,
+        service_name=service_name,
     )
     consensus = active_arbiter.arbitrate(hypotheses, evidence_verdict=evidence_verdict)
     target_label = consensus.agreed_root_cause or consensus.top_candidate_root_cause

@@ -803,6 +803,7 @@ class MockLLMProvider:
                         log_ev,
                         window_start=db_ev.get("window_start"),
                         window_end=db_ev.get("window_end"),
+                        service_name=service_name,
                     )
                     if matched:
                         return DiagnosticHypothesis(
@@ -1089,6 +1090,7 @@ class MockLLMProvider:
                     log_ev,
                     window_start=db_ev.get("window_start"),
                     window_end=db_ev.get("window_end"),
+                    service_name=service_name,
                 )
                 log_clause = f"同窗口缓存/回源关联日志 {len(matched_logs)} 条"
             else:

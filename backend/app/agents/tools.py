@@ -634,11 +634,30 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
     run_id_2 = str(server_info_2.get("run_id") or "").strip()
     tcp_port_1 = server_info_1.get("tcp_port")
     tcp_port_2 = server_info_2.get("tcp_port")
-    redis_instance_id = (
+
+    instance_id_1 = (
+        f"{run_id_1}:{tcp_port_1}"
+        if (run_id_1 and tcp_port_1 is not None)
+        else (run_id_1 or None)
+    )
+    instance_id_2 = (
         f"{run_id_2}:{tcp_port_2}"
         if (run_id_2 and tcp_port_2 is not None)
-        else (run_id_2 or run_id_1 or None)
+        else (run_id_2 or None)
     )
+    both_run_ids_present = bool(run_id_1 and run_id_2)
+    endpoint_mismatch = bool(
+        (tcp_port_1 is not None and tcp_port_2 is not None and tcp_port_1 != tcp_port_2)
+        or (tcp_port_1 is None) != (tcp_port_2 is None)
+    )
+    instance_identity_verified = bool(
+        both_run_ids_present
+        and run_id_1 == run_id_2
+        and not endpoint_mismatch
+        and instance_id_1 is not None
+        and instance_id_1 == instance_id_2
+    )
+    redis_instance_id = instance_id_2 if instance_identity_verified else None
 
     hits_1 = int(stats_info_1.get("keyspace_hits", 0))
     misses_1 = int(stats_info_1.get("keyspace_misses", 0))
@@ -648,13 +667,13 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
     miss_rate = round(misses_2 / total_ops, 4) if total_ops > 0 else 0.0
 
     counter_reset_detected = bool(
-        (run_id_1 and run_id_2 and run_id_1 != run_id_2)
-        or (tcp_port_1 is not None and tcp_port_2 is not None and tcp_port_1 != tcp_port_2)
+        (both_run_ids_present and run_id_1 != run_id_2)
+        or endpoint_mismatch
         or hits_2 < hits_1
         or misses_2 < misses_1
     )
 
-    if counter_reset_detected or not redis_instance_id:
+    if counter_reset_detected or not instance_identity_verified:
         window_valid = False
         window_hits_delta: int | None = None
         window_misses_delta: int | None = None
@@ -680,6 +699,9 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
         "probe_available": True,
         "source": "redis7-live:info_and_slowlog",
         "redis_instance_id": redis_instance_id,
+        "redis_instance_id_start": instance_id_1,
+        "redis_instance_id_end": instance_id_2,
+        "instance_identity_verified": instance_identity_verified,
         "window_start": window_start_dt.isoformat(),
         "window_end": window_end_dt.isoformat(),
         "window_duration_seconds": round(

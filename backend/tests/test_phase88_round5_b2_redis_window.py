@@ -282,6 +282,7 @@ async def test_r5_b2_valid_same_window_stampede_positive_and_summary_alignment()
             "entries": [
                 {
                     "timestamp": "2026-12-17T10:00:03+00:00",
+                    "service": "catalog-service",
                     "message": "catalog-service cache stampede on hotkey flash_sale causing origin fallback",
                 }
             ],
@@ -289,7 +290,10 @@ async def test_r5_b2_valid_same_window_stampede_positive_and_summary_alignment()
     }
 
     verdict = evaluate_evidence_sufficiency(
-        "redis_cache_stampede", evidence, execution_mode="live"
+        "redis_cache_stampede",
+        evidence,
+        execution_mode="live",
+        service_name="catalog-service",
     )
     assert verdict.sufficient is True, f"Valid same-window stampede should pass: {verdict}"
 
