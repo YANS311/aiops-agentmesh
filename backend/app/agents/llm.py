@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 import json
+import logging
+import time
 from typing import Any, Protocol
 
 import httpx
@@ -8,6 +10,8 @@ from pydantic import BaseModel, Field, ValidationError
 from app.agents.shapley import DiagnosticHypothesis
 from app.config import Settings
 from app.skills.loader import RunbookSkill
+
+logger = logging.getLogger(__name__)
 
 
 class MalformedLLMOutputError(RuntimeError):
@@ -160,6 +164,7 @@ class OpenAICompatibleLLMProvider:
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.transport = transport
+        self.call_history: list[dict[str, Any]] = []
 
     async def _complete_json(
         self,
@@ -167,6 +172,7 @@ class OpenAICompatibleLLMProvider:
         system_prompt: str,
         user_payload: dict[str, Any],
         schema: type[BaseModel],
+        stage: str = "unknown",
     ) -> BaseModel:
         url = f"{self.base_url}/chat/completions"
         headers = {
@@ -182,36 +188,83 @@ class OpenAICompatibleLLMProvider:
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, default=str)},
             ],
         }
+        t0 = time.perf_counter()
+        record: dict[str, Any] = {
+            "stage": stage,
+            "model": self.model,
+            "http_status": None,
+            "latency_ms": 0.0,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "structured_ok": False,
+            "error": None,
+        }
         try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout_seconds,
-                transport=self.transport,
-            ) as client:
-                resp = await client.post(url, headers=headers, json=body)
-        except httpx.HTTPError as exc:
-            raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
+            try:
+                async with httpx.AsyncClient(
+                    timeout=self.timeout_seconds,
+                    transport=self.transport,
+                ) as client:
+                    resp = await client.post(url, headers=headers, json=body)
+            except httpx.HTTPError as exc:
+                record["error"] = f"{type(exc).__name__}: {exc}"
+                raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
 
-        if resp.status_code != 200:
-            raise MalformedLLMOutputError(
-                f"LLM API returned HTTP {resp.status_code}: {resp.text[:300]}"
+            record["http_status"] = resp.status_code
+            if resp.status_code != 200:
+                record["error"] = f"HTTP_{resp.status_code}"
+                raise MalformedLLMOutputError(
+                    f"LLM API returned HTTP {resp.status_code}: {resp.text[:300]}"
+                )
+
+            try:
+                data = resp.json()
+                usage = data.get("usage") if isinstance(data, dict) else None
+                if isinstance(usage, dict):
+                    record["prompt_tokens"] = usage.get("prompt_tokens")
+                    record["completion_tokens"] = usage.get("completion_tokens")
+                    record["total_tokens"] = usage.get("total_tokens")
+                if isinstance(data, dict) and data.get("model"):
+                    record["model"] = str(data["model"])
+                content = data["choices"][0]["message"]["content"]
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                record["error"] = f"envelope_error: {type(exc).__name__}"
+                raise MalformedLLMOutputError(f"Malformed LLM response envelope: {exc}") from exc
+
+            if not isinstance(content, str) or not content.strip():
+                record["error"] = "empty_content"
+                raise MalformedLLMOutputError("LLM returned empty message content.")
+
+            try:
+                parsed_obj = _extract_json_object(content)
+                validated = schema.model_validate(parsed_obj)
+            except (MalformedLLMOutputError, ValidationError) as exc:
+                record["error"] = f"schema_error: {type(exc).__name__}"
+                if isinstance(exc, MalformedLLMOutputError):
+                    raise
+                raise MalformedLLMOutputError(
+                    f"LLM JSON failed Pydantic validation: {exc}"
+                ) from exc
+
+            record["structured_ok"] = True
+            return validated
+        finally:
+            record["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            self.call_history.append(record)
+            logger.info(
+                "LLM call telemetry: stage=%s model=%s http=%s latency_ms=%.1f "
+                "prompt_tokens=%s completion_tokens=%s total_tokens=%s structured_ok=%s error=%s",
+                record["stage"],
+                record["model"],
+                record["http_status"],
+                record["latency_ms"],
+                record["prompt_tokens"],
+                record["completion_tokens"],
+                record["total_tokens"],
+                record["structured_ok"],
+                record["error"],
             )
-
-        try:
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise MalformedLLMOutputError(f"Malformed LLM response envelope: {exc}") from exc
-
-        if not isinstance(content, str) or not content.strip():
-            raise MalformedLLMOutputError("LLM returned empty message content.")
-
-        parsed_obj = _extract_json_object(content)
-        try:
-            return schema.model_validate(parsed_obj)
-        except ValidationError as exc:
-            raise MalformedLLMOutputError(
-                f"LLM JSON failed Pydantic validation: {exc}"
-            ) from exc
 
     async def plan_triage(
         self, *, fault_type: str, service_name: str, alert_payload: dict[str, Any], skill: RunbookSkill
@@ -241,6 +294,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_CoordinatorPlanSchema,
+            stage="plan_triage",
         )
         assert isinstance(validated, _CoordinatorPlanSchema)
         return CoordinatorPlan(
@@ -272,6 +326,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_DiagnosticPlanSchema,
+            stage=f"plan_diagnostic:{agent_role}",
         )
         assert isinstance(validated, _DiagnosticPlanSchema)
         return DiagnosticPlan(
@@ -311,6 +366,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_SpecialistHypothesisSchema,
+            stage=f"diagnose:{agent_id}",
         )
         assert isinstance(validated, _SpecialistHypothesisSchema)
         return DiagnosticHypothesis(
@@ -365,6 +421,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_RemediationProposalSchema,
+            stage="propose_remediation",
         )
         assert isinstance(validated, _RemediationProposalSchema)
         return RemediationProposal(
@@ -406,6 +463,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_NLIncidentDraftSchema,
+            stage="parse_nl_incident",
         )
         assert isinstance(validated, _NLIncidentDraftSchema)
         return NLIncidentDraft(
