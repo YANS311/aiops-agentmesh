@@ -2,7 +2,7 @@ from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, ge
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db.models import AgentTask, Incident, OutboxEvent
+from app.db.models import AgentTask, Incident, OutboxEvent, RemediationApproval
 
 KNOWN_INCIDENT_STATUSES = (
     "OPEN",
@@ -80,6 +80,46 @@ PG_WAITING_LOCKS_GAUGE = Gauge(
     "Current number of ungranted waiting locks observed in PostgreSQL pg_locks",
 )
 
+LLM_REQUESTS_TOTAL = Counter(
+    "aiops_llm_requests_total",
+    "Total number of LLM API requests grouped by model, stage, and low-cardinality outcome",
+    ["model", "stage", "outcome"],
+)
+
+LLM_REQUEST_DURATION_SECONDS = Histogram(
+    "aiops_llm_request_duration_seconds",
+    "Latency of individual LLM API requests in seconds",
+    ["model", "stage"],
+    buckets=(0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 45.0),
+)
+
+LLM_TOKENS_TOTAL = Counter(
+    "aiops_llm_tokens_total",
+    "Total LLM tokens consumed grouped by model and token_type (prompt|completion)",
+    ["model", "token_type"],
+)
+
+TOOL_CALLS_TOTAL = Counter(
+    "aiops_tool_calls_total",
+    "Total agent tool invocations grouped by tool_name and outcome (ok|unavailable|error)",
+    ["tool_name", "outcome"],
+)
+
+TOOL_CALL_DURATION_SECONDS = Histogram(
+    "aiops_tool_call_duration_seconds",
+    "Duration of agent tool invocations in seconds",
+    ["tool_name"],
+    buckets=(0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0),
+)
+
+KNOWN_APPROVAL_STATUSES = ("PENDING", "APPROVED", "REJECTED", "EXPIRED")
+
+APPROVALS_BY_STATUS = Gauge(
+    "aiops_approvals_total",
+    "Current number of remediation approvals grouped by status",
+    ["status"],
+)
+
 
 async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -> None:
     """Refresh live PG16 gauges before rendering Prometheus /metrics."""
@@ -133,6 +173,17 @@ async def refresh_db_gauges(session_factory: async_sessionmaker[AsyncSession]) -
             ).scalar_one()
         )
         PG_WAITING_LOCKS_GAUGE.set(waiting_locks)
+
+        approval_rows = (
+            await session.execute(
+                select(RemediationApproval.status, func.count(RemediationApproval.id)).group_by(
+                    RemediationApproval.status
+                )
+            )
+        ).all()
+        app_counts = {row[0]: int(row[1]) for row in approval_rows}
+        for app_st in KNOWN_APPROVAL_STATUSES:
+            APPROVALS_BY_STATUS.labels(status=app_st).set(app_counts.get(app_st, 0))
 
 
 def render_prometheus_metrics() -> tuple[bytes, str]:

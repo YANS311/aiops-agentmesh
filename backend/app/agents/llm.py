@@ -188,6 +188,13 @@ class OpenAICompatibleLLMProvider:
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, default=str)},
             ],
         }
+        from app.observability.metrics import (
+            LLM_REQUEST_DURATION_SECONDS,
+            LLM_REQUESTS_TOTAL,
+            LLM_TOKENS_TOTAL,
+        )
+        from app.observability.telemetry import get_tracer, sanitize_span_attributes
+
         t0 = time.perf_counter()
         record: dict[str, Any] = {
             "stage": stage,
@@ -200,71 +207,117 @@ class OpenAICompatibleLLMProvider:
             "structured_ok": False,
             "error": None,
         }
-        try:
+        outcome_label = "error"
+        with get_tracer("aiops.llm").start_as_current_span(
+            "llm.chat.completions",
+            attributes=sanitize_span_attributes(
+                {
+                    "aiops.stage": True,
+                    "aiops.stage_name": f"LLM 调用 ({stage})",
+                    "llm.stage": stage,
+                    "llm.model": self.model,
+                }
+            ),
+        ) as span:
             try:
-                async with httpx.AsyncClient(
-                    timeout=self.timeout_seconds,
-                    transport=self.transport,
-                ) as client:
-                    resp = await client.post(url, headers=headers, json=body)
-            except httpx.HTTPError as exc:
-                record["error"] = f"{type(exc).__name__}: {exc}"
-                raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
+                try:
+                    async with httpx.AsyncClient(
+                        timeout=self.timeout_seconds,
+                        transport=self.transport,
+                    ) as client:
+                        resp = await client.post(url, headers=headers, json=body)
+                except httpx.TimeoutException as exc:
+                    outcome_label = "timeout"
+                    record["error"] = f"{type(exc).__name__}: {exc}"
+                    raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
+                except httpx.HTTPError as exc:
+                    outcome_label = "http_error"
+                    record["error"] = f"{type(exc).__name__}: {exc}"
+                    raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
 
-            record["http_status"] = resp.status_code
-            if resp.status_code != 200:
-                record["error"] = f"HTTP_{resp.status_code}"
-                raise MalformedLLMOutputError(
-                    f"LLM API returned HTTP {resp.status_code}: {resp.text[:300]}"
+                record["http_status"] = resp.status_code
+                span.set_attribute("llm.http_status", resp.status_code)
+                if resp.status_code != 200:
+                    outcome_label = "http_error"
+                    record["error"] = f"HTTP_{resp.status_code}"
+                    raise MalformedLLMOutputError(
+                        f"LLM API returned HTTP {resp.status_code}: {resp.text[:300]}"
+                    )
+
+                try:
+                    data = resp.json()
+                    usage = data.get("usage") if isinstance(data, dict) else None
+                    if isinstance(usage, dict):
+                        record["prompt_tokens"] = usage.get("prompt_tokens")
+                        record["completion_tokens"] = usage.get("completion_tokens")
+                        record["total_tokens"] = usage.get("total_tokens")
+                    if isinstance(data, dict) and data.get("model"):
+                        record["model"] = str(data["model"])
+                    content = data["choices"][0]["message"]["content"]
+                except (ValueError, KeyError, IndexError, TypeError) as exc:
+                    outcome_label = "schema_error"
+                    record["error"] = f"envelope_error: {type(exc).__name__}"
+                    raise MalformedLLMOutputError(f"Malformed LLM response envelope: {exc}") from exc
+
+                if not isinstance(content, str) or not content.strip():
+                    outcome_label = "schema_error"
+                    record["error"] = "empty_content"
+                    raise MalformedLLMOutputError("LLM returned empty message content.")
+
+                try:
+                    parsed_obj = _extract_json_object(content)
+                    validated = schema.model_validate(parsed_obj)
+                except (MalformedLLMOutputError, ValidationError) as exc:
+                    outcome_label = "schema_error"
+                    record["error"] = f"schema_error: {type(exc).__name__}"
+                    if isinstance(exc, MalformedLLMOutputError):
+                        raise
+                    raise MalformedLLMOutputError(
+                        f"LLM JSON failed Pydantic validation: {exc}"
+                    ) from exc
+
+                outcome_label = "ok"
+                record["structured_ok"] = True
+                return validated
+            finally:
+                elapsed_s = max(0.0, time.perf_counter() - t0)
+                record["latency_ms"] = round(elapsed_s * 1000.0, 2)
+                self.call_history.append(record)
+                low_card_stage = stage.split(":", 1)[0]
+                LLM_REQUESTS_TOTAL.labels(
+                    model=record["model"], stage=low_card_stage, outcome=outcome_label
+                ).inc()
+                LLM_REQUEST_DURATION_SECONDS.labels(
+                    model=record["model"], stage=low_card_stage
+                ).observe(elapsed_s)
+                if isinstance(record["prompt_tokens"], int) and record["prompt_tokens"] > 0:
+                    LLM_TOKENS_TOTAL.labels(model=record["model"], token_type="prompt").inc(
+                        record["prompt_tokens"]
+                    )
+                    span.set_attribute("llm.prompt_tokens", record["prompt_tokens"])
+                if isinstance(record["completion_tokens"], int) and record["completion_tokens"] > 0:
+                    LLM_TOKENS_TOTAL.labels(model=record["model"], token_type="completion").inc(
+                        record["completion_tokens"]
+                    )
+                    span.set_attribute("llm.completion_tokens", record["completion_tokens"])
+                if isinstance(record["total_tokens"], int):
+                    span.set_attribute("llm.total_tokens", record["total_tokens"])
+                span.set_attribute("llm.model", record["model"])
+                span.set_attribute("llm.structured_ok", record["structured_ok"])
+                span.set_attribute("llm.outcome", outcome_label)
+                logger.info(
+                    "LLM call telemetry: stage=%s model=%s http=%s latency_ms=%.1f "
+                    "prompt_tokens=%s completion_tokens=%s total_tokens=%s structured_ok=%s error=%s",
+                    record["stage"],
+                    record["model"],
+                    record["http_status"],
+                    record["latency_ms"],
+                    record["prompt_tokens"],
+                    record["completion_tokens"],
+                    record["total_tokens"],
+                    record["structured_ok"],
+                    record["error"],
                 )
-
-            try:
-                data = resp.json()
-                usage = data.get("usage") if isinstance(data, dict) else None
-                if isinstance(usage, dict):
-                    record["prompt_tokens"] = usage.get("prompt_tokens")
-                    record["completion_tokens"] = usage.get("completion_tokens")
-                    record["total_tokens"] = usage.get("total_tokens")
-                if isinstance(data, dict) and data.get("model"):
-                    record["model"] = str(data["model"])
-                content = data["choices"][0]["message"]["content"]
-            except (ValueError, KeyError, IndexError, TypeError) as exc:
-                record["error"] = f"envelope_error: {type(exc).__name__}"
-                raise MalformedLLMOutputError(f"Malformed LLM response envelope: {exc}") from exc
-
-            if not isinstance(content, str) or not content.strip():
-                record["error"] = "empty_content"
-                raise MalformedLLMOutputError("LLM returned empty message content.")
-
-            try:
-                parsed_obj = _extract_json_object(content)
-                validated = schema.model_validate(parsed_obj)
-            except (MalformedLLMOutputError, ValidationError) as exc:
-                record["error"] = f"schema_error: {type(exc).__name__}"
-                if isinstance(exc, MalformedLLMOutputError):
-                    raise
-                raise MalformedLLMOutputError(
-                    f"LLM JSON failed Pydantic validation: {exc}"
-                ) from exc
-
-            record["structured_ok"] = True
-            return validated
-        finally:
-            record["latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
-            self.call_history.append(record)
-            logger.info(
-                "LLM call telemetry: stage=%s model=%s http=%s latency_ms=%.1f "
-                "prompt_tokens=%s completion_tokens=%s total_tokens=%s structured_ok=%s error=%s",
-                record["stage"],
-                record["model"],
-                record["http_status"],
-                record["latency_ms"],
-                record["prompt_tokens"],
-                record["completion_tokens"],
-                record["total_tokens"],
-                record["structured_ok"],
-                record["error"],
-            )
 
     async def plan_triage(
         self, *, fault_type: str, service_name: str, alert_payload: dict[str, Any], skill: RunbookSkill
