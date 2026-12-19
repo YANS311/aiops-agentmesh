@@ -99,6 +99,12 @@ LLM_TOKENS_TOTAL = Counter(
     ["model", "token_type"],
 )
 
+LLM_RETRIES_TOTAL = Counter(
+    "aiops_llm_retries_total",
+    "Total bounded transient LLM retry attempts grouped by model, stage, and error_class",
+    ["model", "stage", "error_class"],
+)
+
 TOOL_CALLS_TOTAL = Counter(
     "aiops_tool_calls_total",
     "Total agent tool invocations grouped by tool_name and outcome (ok|unavailable|error)",

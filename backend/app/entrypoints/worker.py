@@ -69,6 +69,13 @@ async def run_worker_service(
         enabled=cfg.otel_enabled,
         otlp_endpoint=cfg.otel_exporter_otlp_endpoint,
     )
+    metrics_port_raw = os.environ.get("WORKER_METRICS_PORT", "").strip()
+    if metrics_port_raw.isdigit() and int(metrics_port_raw) > 0:
+        from prometheus_client import start_http_server
+
+        m_port = int(metrics_port_raw)
+        start_http_server(m_port, addr="0.0.0.0")
+        logger.info("Worker internal Prometheus /metrics server listening on 0.0.0.0:%d", m_port)
     engine, session_factory = create_engine_and_sessionmaker(resolved_db)
     redis_client = aioredis.from_url(resolved_redis, decode_responses=True)
     redis_bus = RedisEventBus(redis_client)

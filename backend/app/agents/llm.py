@@ -1,6 +1,8 @@
+import asyncio
 from dataclasses import dataclass
 import json
 import logging
+import random
 import time
 from typing import Any, Protocol
 
@@ -156,6 +158,10 @@ class OpenAICompatibleLLMProvider:
         model: str,
         timeout_seconds: float = 45.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_retries: int = 2,
+        retry_base_delay_seconds: float = 0.4,
+        retry_max_delay_seconds: float = 4.0,
+        total_deadline_seconds: float | None = None,
     ) -> None:
         if not api_key.strip():
             raise ValueError("LLM_API_KEY must be non-empty for OpenAICompatibleLLMProvider.")
@@ -164,7 +170,25 @@ class OpenAICompatibleLLMProvider:
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.transport = transport
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
+        self.retry_max_delay_seconds = max(self.retry_base_delay_seconds, float(retry_max_delay_seconds))
+        self.total_deadline_seconds = (
+            float(total_deadline_seconds)
+            if total_deadline_seconds is not None
+            else min(max(timeout_seconds * 2.0, timeout_seconds), 60.0)
+        )
         self.call_history: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _parse_retry_after(header_val: str | None) -> float | None:
+        if not header_val:
+            return None
+        try:
+            val = float(header_val.strip())
+            return max(0.0, val)
+        except ValueError:
+            return None
 
     async def _complete_json(
         self,
@@ -191,11 +215,14 @@ class OpenAICompatibleLLMProvider:
         from app.observability.metrics import (
             LLM_REQUEST_DURATION_SECONDS,
             LLM_REQUESTS_TOTAL,
+            LLM_RETRIES_TOTAL,
             LLM_TOKENS_TOTAL,
         )
         from app.observability.telemetry import get_tracer, sanitize_span_attributes
 
         t0 = time.perf_counter()
+        deadline = t0 + self.total_deadline_seconds
+        low_card_stage = stage.split(":", 1)[0]
         record: dict[str, Any] = {
             "stage": stage,
             "model": self.model,
@@ -205,6 +232,10 @@ class OpenAICompatibleLLMProvider:
             "completion_tokens": None,
             "total_tokens": None,
             "structured_ok": False,
+            "attempts": 0,
+            "retries": 0,
+            "error_class": None,
+            "outcome_uncertain": False,
             "error": None,
         }
         outcome_label = "error"
@@ -220,30 +251,107 @@ class OpenAICompatibleLLMProvider:
             ),
         ) as span:
             try:
-                try:
-                    async with httpx.AsyncClient(
-                        timeout=self.timeout_seconds,
-                        transport=self.transport,
-                    ) as client:
-                        resp = await client.post(url, headers=headers, json=body)
-                except httpx.TimeoutException as exc:
-                    outcome_label = "timeout"
-                    record["error"] = f"{type(exc).__name__}: {exc}"
-                    raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
-                except httpx.HTTPError as exc:
-                    outcome_label = "http_error"
-                    record["error"] = f"{type(exc).__name__}: {exc}"
-                    raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
+                resp: httpx.Response | None = None
+                max_attempts = 1 + self.max_retries
+                for attempt in range(1, max_attempts + 1):
+                    record["attempts"] = attempt
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        outcome_label = "timeout"
+                        record["error_class"] = "deadline_exceeded"
+                        record["error"] = "LLM total deadline exceeded before attempt"
+                        raise MalformedLLMOutputError("LLM total deadline exceeded.")
 
-                record["http_status"] = resp.status_code
-                span.set_attribute("llm.http_status", resp.status_code)
-                if resp.status_code != 200:
-                    outcome_label = "http_error"
-                    record["error"] = f"HTTP_{resp.status_code}"
-                    raise MalformedLLMOutputError(
-                        f"LLM API returned HTTP {resp.status_code}: {resp.text[:300]}"
+                    per_req_timeout = min(self.timeout_seconds, max(0.001, remaining))
+                    retryable_err_class: str | None = None
+                    retry_after_s: float | None = None
+                    last_exc: Exception | None = None
+
+                    try:
+                        async with httpx.AsyncClient(
+                            timeout=per_req_timeout,
+                            transport=self.transport,
+                        ) as client:
+                            resp = await client.post(url, headers=headers, json=body)
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        outcome_label = "timeout" if isinstance(exc, httpx.ConnectTimeout) else "http_error"
+                        retryable_err_class = "connect_timeout" if isinstance(exc, httpx.ConnectTimeout) else "connect_error"
+                        record["outcome_uncertain"] = False
+                        record["error_class"] = retryable_err_class
+                        record["error"] = f"{type(exc).__name__}: {exc}"
+                        last_exc = exc
+                    except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout, httpx.RemoteProtocolError) as exc:
+                        outcome_label = "timeout" if isinstance(exc, httpx.TimeoutException) else "http_error"
+                        retryable_err_class = "read_timeout" if isinstance(exc, httpx.TimeoutException) else "protocol_error"
+                        # Request may have been received by server before timeout/reset
+                        record["outcome_uncertain"] = True
+                        record["error_class"] = retryable_err_class
+                        record["error"] = f"{type(exc).__name__}: {exc}"
+                        last_exc = exc
+                    except httpx.HTTPError as exc:
+                        outcome_label = "http_error"
+                        record["error_class"] = "http_error"
+                        record["error"] = f"{type(exc).__name__}: {exc}"
+                        raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
+
+                    if resp is not None:
+                        record["http_status"] = resp.status_code
+                        span.set_attribute("llm.http_status", resp.status_code)
+                        if resp.status_code == 200:
+                            break
+                        if resp.status_code == 429:
+                            outcome_label = "http_429"
+                            retryable_err_class = "http_429"
+                            retry_after_s = self._parse_retry_after(resp.headers.get("Retry-After"))
+                            record["outcome_uncertain"] = False
+                            record["error_class"] = "http_429"
+                            record["error"] = f"HTTP 429: {resp.text[:200]}"
+                        elif resp.status_code in {500, 502, 503, 504}:
+                            outcome_label = "http_5xx"
+                            retryable_err_class = "http_5xx"
+                            retry_after_s = self._parse_retry_after(resp.headers.get("Retry-After"))
+                            record["outcome_uncertain"] = True
+                            record["error_class"] = "http_5xx"
+                            record["error"] = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                        else:
+                            outcome_label = "http_error"
+                            record["error_class"] = f"http_{resp.status_code}"
+                            record["error"] = f"HTTP_{resp.status_code}"
+                            raise MalformedLLMOutputError(
+                                f"LLM API returned HTTP {resp.status_code}: {resp.text[:300]}"
+                            )
+
+                    if retryable_err_class is None or attempt >= max_attempts:
+                        if last_exc is not None:
+                            raise MalformedLLMOutputError(f"LLM HTTP request failed after {attempt} attempt(s): {last_exc}") from last_exc
+                        raise MalformedLLMOutputError(
+                            f"LLM API returned transient error after {attempt} attempt(s): {record['error']}"
+                        )
+
+                    # Bounded exponential backoff with jitter, honoring Retry-After and remaining deadline
+                    exp_delay = min(
+                        self.retry_max_delay_seconds,
+                        self.retry_base_delay_seconds * (2 ** (attempt - 1)),
                     )
+                    jittered = exp_delay * random.uniform(0.75, 1.25)
+                    sleep_s = retry_after_s if retry_after_s is not None else jittered
+                    rem_after = deadline - time.perf_counter()
+                    if rem_after <= 0.01 or (retry_after_s is not None and retry_after_s >= rem_after):
+                        outcome_label = "timeout"
+                        record["error_class"] = "deadline_exceeded"
+                        if last_exc is not None:
+                            raise MalformedLLMOutputError(f"LLM deadline exhausted before retry: {last_exc}") from last_exc
+                        raise MalformedLLMOutputError(f"LLM deadline exhausted before retry: {record['error']}")
+                    sleep_s = min(sleep_s, max(0.0, rem_after - 0.01))
+                    record["retries"] += 1
+                    LLM_RETRIES_TOTAL.labels(
+                        model=record["model"], stage=low_card_stage, error_class=retryable_err_class
+                    ).inc()
+                    resp = None
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
 
+                assert resp is not None
                 try:
                     data = resp.json()
                     usage = data.get("usage") if isinstance(data, dict) else None
@@ -256,11 +364,13 @@ class OpenAICompatibleLLMProvider:
                     content = data["choices"][0]["message"]["content"]
                 except (ValueError, KeyError, IndexError, TypeError) as exc:
                     outcome_label = "schema_error"
+                    record["error_class"] = "envelope_error"
                     record["error"] = f"envelope_error: {type(exc).__name__}"
                     raise MalformedLLMOutputError(f"Malformed LLM response envelope: {exc}") from exc
 
                 if not isinstance(content, str) or not content.strip():
                     outcome_label = "schema_error"
+                    record["error_class"] = "empty_content"
                     record["error"] = "empty_content"
                     raise MalformedLLMOutputError("LLM returned empty message content.")
 
@@ -269,6 +379,7 @@ class OpenAICompatibleLLMProvider:
                     validated = schema.model_validate(parsed_obj)
                 except (MalformedLLMOutputError, ValidationError) as exc:
                     outcome_label = "schema_error"
+                    record["error_class"] = "schema_error"
                     record["error"] = f"schema_error: {type(exc).__name__}"
                     if isinstance(exc, MalformedLLMOutputError):
                         raise
@@ -277,13 +388,14 @@ class OpenAICompatibleLLMProvider:
                     ) from exc
 
                 outcome_label = "ok"
+                record["error_class"] = None
+                record["error"] = None
                 record["structured_ok"] = True
                 return validated
             finally:
                 elapsed_s = max(0.0, time.perf_counter() - t0)
                 record["latency_ms"] = round(elapsed_s * 1000.0, 2)
                 self.call_history.append(record)
-                low_card_stage = stage.split(":", 1)[0]
                 LLM_REQUESTS_TOTAL.labels(
                     model=record["model"], stage=low_card_stage, outcome=outcome_label
                 ).inc()
@@ -305,9 +417,12 @@ class OpenAICompatibleLLMProvider:
                 span.set_attribute("llm.model", record["model"])
                 span.set_attribute("llm.structured_ok", record["structured_ok"])
                 span.set_attribute("llm.outcome", outcome_label)
+                span.set_attribute("llm.attempts", record["attempts"])
+                span.set_attribute("llm.retries", record["retries"])
                 logger.info(
                     "LLM call telemetry: stage=%s model=%s http=%s latency_ms=%.1f "
-                    "prompt_tokens=%s completion_tokens=%s total_tokens=%s structured_ok=%s error=%s",
+                    "prompt_tokens=%s completion_tokens=%s total_tokens=%s structured_ok=%s "
+                    "attempts=%s retries=%s error_class=%s error=%s",
                     record["stage"],
                     record["model"],
                     record["http_status"],
@@ -316,6 +431,9 @@ class OpenAICompatibleLLMProvider:
                     record["completion_tokens"],
                     record["total_tokens"],
                     record["structured_ok"],
+                    record["attempts"],
+                    record["retries"],
+                    record["error_class"],
                     record["error"],
                 )
 

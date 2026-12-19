@@ -18,6 +18,12 @@ scrape_configs:
       - targets:
           - backend-api:8016
 
+  - job_name: aiops-backend-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - backend-worker:8017
+
   - job_name: otel-collector
     metrics_path: /metrics
     static_configs:
