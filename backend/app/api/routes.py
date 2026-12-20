@@ -48,6 +48,13 @@ from app.api.schemas import (
     DLQItemOut,
     DLQListResponse,
     DLQReplayResponse,
+    CopilotCapabilitiesOut,
+    CopilotConversationCreateRequest,
+    CopilotConversationDetailOut,
+    CopilotConversationSummaryOut,
+    CopilotMessageCreateRequest,
+    CopilotMessageOut,
+    CopilotTurnResponse,
     GuidanceConnectionOut,
     GuidanceDependencyStatus,
     HealthResponse,
@@ -1672,4 +1679,177 @@ async def replay_dlq_item(
         incident_id=replayed_incident_id,
         replayed_by=actor.actor_id,
         new_status=new_status,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.0 Stage 1: Interactive AIOps Copilot Endpoints (Read-Only MVP)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/copilot/capabilities", response_model=CopilotCapabilitiesOut)
+async def get_copilot_capabilities_endpoint(
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotCapabilitiesOut:
+    from app.copilot.service import get_copilot_capabilities
+
+    orch = _get_orchestrator(request)
+    data = get_copilot_capabilities(
+        request.app.state.skill_registry,
+        orch.tool_registry,
+        request.app.state.settings,
+    )
+    return CopilotCapabilitiesOut(**data)
+
+
+@router.post(
+    "/copilot/conversations",
+    response_model=CopilotConversationSummaryOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_copilot_conversation_endpoint(
+    body: CopilotConversationCreateRequest,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotConversationSummaryOut:
+    from app.copilot.service import create_conversation
+
+    orch = _get_orchestrator(request)
+    conv = await create_conversation(orch.session_factory, actor, title=body.title)
+    return CopilotConversationSummaryOut.model_validate(conv)
+
+
+@router.get("/copilot/conversations", response_model=list[CopilotConversationSummaryOut])
+async def list_copilot_conversations_endpoint(
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> list[CopilotConversationSummaryOut]:
+    from app.copilot.service import list_conversations
+
+    orch = _get_orchestrator(request)
+    convs = await list_conversations(orch.session_factory, actor)
+    return [CopilotConversationSummaryOut.model_validate(c) for c in convs]
+
+
+@router.get(
+    "/copilot/conversations/{conversation_id}",
+    response_model=CopilotConversationDetailOut,
+)
+async def get_copilot_conversation_endpoint(
+    conversation_id: UUID,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotConversationDetailOut:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotNotFoundError,
+        get_conversation_detail,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        conv, incident = await get_conversation_detail(
+            orch.session_factory, conversation_id, actor
+        )
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+
+    return CopilotConversationDetailOut(
+        **CopilotConversationSummaryOut.model_validate(conv).model_dump(),
+        pending_context=dict(conv.pending_context or {}),
+        messages=[CopilotMessageOut.model_validate(m) for m in (conv.messages or [])],
+        incident=IncidentDetailOut.model_validate(incident) if incident is not None else None,
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/messages",
+    response_model=CopilotTurnResponse,
+)
+async def post_copilot_message_endpoint(
+    conversation_id: UUID,
+    body: CopilotMessageCreateRequest,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotTurnResponse:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotNotFoundError,
+        handle_user_message,
+    )
+
+    orch = _get_orchestrator(request)
+    peers = await list_a2a_peers(request, actor)
+    available_peers = [
+        {"base_url": p.base_url, "card": p.card}
+        for p in peers
+        if p.enabled and p.card is not None
+    ]
+    try:
+        conv, user_msg, asst_msg, incident = await handle_user_message(
+            orch=orch,
+            skill_registry=request.app.state.skill_registry,
+            settings=request.app.state.settings,
+            conversation_id=conversation_id,
+            actor=actor,
+            content=body.content,
+            available_peers=available_peers,
+        )
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    return CopilotTurnResponse(
+        conversation=CopilotConversationSummaryOut.model_validate(conv),
+        user_message=CopilotMessageOut.model_validate(user_msg),
+        assistant_message=CopilotMessageOut.model_validate(asst_msg),
+        incident=IncidentSummaryOut.model_validate(incident) if incident is not None else None,
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/sync",
+    response_model=CopilotConversationDetailOut,
+)
+async def sync_copilot_conversation_endpoint(
+    conversation_id: UUID,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotConversationDetailOut:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotNotFoundError,
+        sync_conversation_with_incident,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        conv, incident = await sync_conversation_with_incident(
+            orch.session_factory, conversation_id, actor
+        )
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+
+    return CopilotConversationDetailOut(
+        **CopilotConversationSummaryOut.model_validate(conv).model_dump(),
+        pending_context=dict(conv.pending_context or {}),
+        messages=[CopilotMessageOut.model_validate(m) for m in (conv.messages or [])],
+        incident=IncidentDetailOut.model_validate(incident) if incident is not None else None,
     )

@@ -323,3 +323,63 @@ class DLQReplayResponse(BaseModel):
     incident_id: UUID
     replayed_by: str
     new_status: str
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.0 Stage 1: Interactive AIOps Copilot Schemas
+# ---------------------------------------------------------------------------
+
+
+class CopilotCapabilitiesOut(BaseModel):
+    mode: str
+    authorized_services: list[str] = Field(default_factory=list)
+    read_only_tools: list[str] = Field(default_factory=list)
+    runbooks: list[dict[str, Any]] = Field(default_factory=list)
+    safety_policy: dict[str, Any] = Field(default_factory=dict)
+
+
+class CopilotConversationCreateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=120)
+
+
+class CopilotMessageCreateRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+
+
+class CopilotMessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    conversation_id: UUID
+    role: str
+    message_type: str
+    content: str
+    incident_id: UUID | None = None
+    metadata_json: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class CopilotConversationSummaryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    owner_actor_id: str
+    owner_role: str
+    title: str
+    status: str
+    active_incident_id: UUID | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CopilotConversationDetailOut(CopilotConversationSummaryOut):
+    pending_context: dict[str, Any] = Field(default_factory=dict)
+    messages: list[CopilotMessageOut] = Field(default_factory=list)
+    incident: IncidentDetailOut | None = None
+
+
+class CopilotTurnResponse(BaseModel):
+    conversation: CopilotConversationSummaryOut
+    user_message: CopilotMessageOut
+    assistant_message: CopilotMessageOut
+    incident: IncidentSummaryOut | None = None
