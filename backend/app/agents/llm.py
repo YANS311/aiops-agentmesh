@@ -1,5 +1,10 @@
+import asyncio
 from dataclasses import dataclass
 import json
+import logging
+import random
+import re
+import time
 from typing import Any, Protocol
 
 import httpx
@@ -8,6 +13,8 @@ from pydantic import BaseModel, Field, ValidationError
 from app.agents.shapley import DiagnosticHypothesis
 from app.config import Settings
 from app.skills.loader import RunbookSkill
+
+logger = logging.getLogger(__name__)
 
 
 class MalformedLLMOutputError(RuntimeError):
@@ -123,6 +130,28 @@ class LLMProvider(Protocol):
     ) -> NLIncidentDraft: ...
 
 
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_REQUEST_ID_HEADERS: tuple[str, ...] = (
+    "x-request-id",
+    "request-id",
+    "openai-request-id",
+    "x-amzn-requestid",
+    "cf-ray",
+)
+
+
+def _extract_safe_request_id(headers: httpx.Headers) -> str | None:
+    """Extract and strictly allowlist-validate an upstream request ID header."""
+    for name in _REQUEST_ID_HEADERS:
+        raw = headers.get(name)
+        if not raw:
+            continue
+        cleaned = raw.strip()
+        if _SAFE_REQUEST_ID_RE.fullmatch(cleaned):
+            return cleaned
+    return None
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     text = raw_text.strip()
     if text.startswith("```"):
@@ -134,10 +163,12 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
         text = "\n".join(lines).strip()
     try:
         parsed = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise MalformedLLMOutputError(f"LLM returned invalid JSON: {exc}") from exc
+    except json.JSONDecodeError:
+        raise MalformedLLMOutputError("LLM returned invalid JSON (error_class=schema_error)") from None
     if not isinstance(parsed, dict):
-        raise MalformedLLMOutputError("LLM JSON output must be a JSON object.")
+        raise MalformedLLMOutputError(
+            "LLM JSON output must be a JSON object (error_class=schema_error)"
+        )
     return parsed
 
 
@@ -152,6 +183,10 @@ class OpenAICompatibleLLMProvider:
         model: str,
         timeout_seconds: float = 45.0,
         transport: httpx.AsyncBaseTransport | None = None,
+        max_retries: int = 2,
+        retry_base_delay_seconds: float = 0.4,
+        retry_max_delay_seconds: float = 4.0,
+        total_deadline_seconds: float | None = None,
     ) -> None:
         if not api_key.strip():
             raise ValueError("LLM_API_KEY must be non-empty for OpenAICompatibleLLMProvider.")
@@ -160,6 +195,25 @@ class OpenAICompatibleLLMProvider:
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.transport = transport
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay_seconds = max(0.0, float(retry_base_delay_seconds))
+        self.retry_max_delay_seconds = max(self.retry_base_delay_seconds, float(retry_max_delay_seconds))
+        self.total_deadline_seconds = (
+            float(total_deadline_seconds)
+            if total_deadline_seconds is not None
+            else min(max(timeout_seconds * 2.0, timeout_seconds), 60.0)
+        )
+        self.call_history: list[dict[str, Any]] = []
+
+    @staticmethod
+    def _parse_retry_after(header_val: str | None) -> float | None:
+        if not header_val:
+            return None
+        try:
+            val = float(header_val.strip())
+            return max(0.0, val)
+        except ValueError:
+            return None
 
     async def _complete_json(
         self,
@@ -167,6 +221,7 @@ class OpenAICompatibleLLMProvider:
         system_prompt: str,
         user_payload: dict[str, Any],
         schema: type[BaseModel],
+        stage: str = "unknown",
     ) -> BaseModel:
         url = f"{self.base_url}/chat/completions"
         headers = {
@@ -182,36 +237,333 @@ class OpenAICompatibleLLMProvider:
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False, default=str)},
             ],
         }
-        try:
-            async with httpx.AsyncClient(
-                timeout=self.timeout_seconds,
-                transport=self.transport,
-            ) as client:
-                resp = await client.post(url, headers=headers, json=body)
-        except httpx.HTTPError as exc:
-            raise MalformedLLMOutputError(f"LLM HTTP request failed: {exc}") from exc
+        from app.observability.metrics import (
+            LLM_REQUEST_DURATION_SECONDS,
+            LLM_REQUESTS_TOTAL,
+            LLM_RETRIES_TOTAL,
+            LLM_TOKENS_TOTAL,
+        )
+        from app.observability.telemetry import get_tracer, sanitize_span_attributes
 
-        if resp.status_code != 200:
-            raise MalformedLLMOutputError(
-                f"LLM API returned HTTP {resp.status_code}: {resp.text[:300]}"
-            )
+        t0 = time.perf_counter()
+        deadline = t0 + self.total_deadline_seconds
 
-        try:
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise MalformedLLMOutputError(f"Malformed LLM response envelope: {exc}") from exc
+        def _remaining() -> float:
+            return deadline - time.perf_counter()
 
-        if not isinstance(content, str) or not content.strip():
-            raise MalformedLLMOutputError("LLM returned empty message content.")
+        low_card_stage = stage.split(":", 1)[0]
+        record: dict[str, Any] = {
+            "stage": stage,
+            "model": self.model,
+            "http_status": None,
+            "request_id": None,
+            "latency_ms": 0.0,
+            "prompt_tokens": None,
+            "completion_tokens": None,
+            "total_tokens": None,
+            "structured_ok": False,
+            "attempts": 0,
+            "retries": 0,
+            "error_class": None,
+            "outcome_uncertain": False,
+            "error": None,
+        }
+        outcome_label = "error"
+        with get_tracer("aiops.llm").start_as_current_span(
+            "llm.chat.completions",
+            attributes=sanitize_span_attributes(
+                {
+                    "aiops.stage": True,
+                    "aiops.stage_name": f"LLM 调用 ({stage})",
+                    "llm.stage": stage,
+                    "llm.model": self.model,
+                }
+            ),
+        ) as span:
+            try:
+                raw_body: bytes | None = None
+                req_id: str | None = None
+                req_suffix = ""
+                max_attempts = 1 + self.max_retries
 
-        parsed_obj = _extract_json_object(content)
-        try:
-            return schema.model_validate(parsed_obj)
-        except ValidationError as exc:
-            raise MalformedLLMOutputError(
-                f"LLM JSON failed Pydantic validation: {exc}"
-            ) from exc
+                async def _attempt_request(
+                    per_req_timeout: float,
+                ) -> tuple[int, str | None, float | None, bytes]:
+                    async with httpx.AsyncClient(
+                        timeout=httpx.Timeout(per_req_timeout),
+                        transport=self.transport,
+                    ) as client:
+                        async with client.stream("POST", url, headers=headers, json=body) as stream_resp:
+                            status_code = stream_resp.status_code
+                            safe_rid = _extract_safe_request_id(stream_resp.headers)
+                            retry_after = self._parse_retry_after(stream_resp.headers.get("Retry-After"))
+                            if status_code != 200:
+                                # P1-2: Never read external error response bodies.
+                                return status_code, safe_rid, retry_after, b""
+                            chunks = bytearray()
+                            async for chunk in stream_resp.aiter_bytes():
+                                if _remaining() <= 0:
+                                    raise asyncio.TimeoutError()
+                                chunks.extend(chunk)
+                                if _remaining() <= 0:
+                                    raise asyncio.TimeoutError()
+                            return status_code, safe_rid, retry_after, bytes(chunks)
+
+                for attempt in range(1, max_attempts + 1):
+                    record["attempts"] = attempt
+                    remaining = _remaining()
+                    if remaining <= 0:
+                        outcome_label = "timeout"
+                        record["outcome_uncertain"] = attempt > 1 or bool(record["outcome_uncertain"])
+                        record["error_class"] = "deadline_exceeded"
+                        record["error"] = "deadline_exceeded"
+                        raise MalformedLLMOutputError(
+                            f"LLM total deadline exceeded (error_class=deadline_exceeded{req_suffix})"
+                        ) from None
+
+                    per_req_timeout = min(self.timeout_seconds, max(0.001, remaining))
+                    retryable_err_class: str | None = None
+                    retry_after_s: float | None = None
+                    saw_transport_err = False
+                    http_status: int | None = None
+
+                    try:
+                        http_status, req_id, retry_after_s, body_bytes = await asyncio.wait_for(
+                            _attempt_request(per_req_timeout),
+                            timeout=per_req_timeout,
+                        )
+                    except (asyncio.TimeoutError, TimeoutError):
+                        outcome_label = "timeout"
+                        record["outcome_uncertain"] = True
+                        if _remaining() <= 0.005:
+                            record["error_class"] = "deadline_exceeded"
+                            record["error"] = "deadline_exceeded"
+                            raise MalformedLLMOutputError(
+                                f"LLM total deadline exceeded (error_class=deadline_exceeded{req_suffix})"
+                            ) from None
+                        retryable_err_class = "read_timeout"
+                        record["error_class"] = retryable_err_class
+                        record["error"] = "read_timeout (TimeoutError)"
+                        saw_transport_err = True
+                    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                        outcome_label = "timeout" if isinstance(exc, httpx.ConnectTimeout) else "http_error"
+                        retryable_err_class = (
+                            "connect_timeout" if isinstance(exc, httpx.ConnectTimeout) else "connect_error"
+                        )
+                        record["outcome_uncertain"] = False
+                        record["error_class"] = retryable_err_class
+                        record["error"] = f"{retryable_err_class} ({type(exc).__name__})"
+                        saw_transport_err = True
+                    except (
+                        httpx.ReadTimeout,
+                        httpx.WriteTimeout,
+                        httpx.PoolTimeout,
+                        httpx.RemoteProtocolError,
+                    ) as exc:
+                        outcome_label = "timeout" if isinstance(exc, httpx.TimeoutException) else "http_error"
+                        retryable_err_class = (
+                            "read_timeout" if isinstance(exc, httpx.TimeoutException) else "protocol_error"
+                        )
+                        # Request may have been received by server before timeout/reset
+                        record["outcome_uncertain"] = True
+                        record["error_class"] = retryable_err_class
+                        record["error"] = f"{retryable_err_class} ({type(exc).__name__})"
+                        saw_transport_err = True
+                    except httpx.HTTPError as exc:
+                        outcome_label = "http_error"
+                        record["error_class"] = "http_error"
+                        record["error"] = f"http_error ({type(exc).__name__})"
+                        raise MalformedLLMOutputError(
+                            f"LLM HTTP request failed (error_class=http_error, exc_type={type(exc).__name__})"
+                        ) from None
+
+                    if http_status is not None:
+                        record["http_status"] = http_status
+                        record["request_id"] = req_id
+                        req_suffix = f", request_id={req_id}" if req_id else ""
+                        span.set_attribute("llm.http_status", http_status)
+                        if req_id:
+                            span.set_attribute("llm.request_id", req_id)
+                        if http_status == 200:
+                            raw_body = body_bytes
+                            break
+                        if http_status == 429:
+                            outcome_label = "http_429"
+                            retryable_err_class = "http_429"
+                            record["outcome_uncertain"] = False
+                            record["error_class"] = "http_429"
+                            record["error"] = f"HTTP 429 (error_class=http_429{req_suffix})"
+                        elif http_status in {500, 502, 503, 504}:
+                            outcome_label = "http_5xx"
+                            retryable_err_class = "http_5xx"
+                            record["outcome_uncertain"] = True
+                            record["error_class"] = "http_5xx"
+                            record["error"] = f"HTTP {http_status} (error_class=http_5xx{req_suffix})"
+                        else:
+                            outcome_label = "http_error"
+                            record["error_class"] = f"http_{http_status}"
+                            record["error"] = f"HTTP {http_status} (error_class=http_{http_status}{req_suffix})"
+                            raise MalformedLLMOutputError(
+                                f"LLM API returned HTTP {http_status} (error_class=http_{http_status}{req_suffix})"
+                            ) from None
+
+                    if retryable_err_class is None or attempt >= max_attempts:
+                        if saw_transport_err:
+                            raise MalformedLLMOutputError(
+                                f"LLM HTTP request failed after {attempt} attempt(s) "
+                                f"(error_class={record['error_class']})"
+                            ) from None
+                        raise MalformedLLMOutputError(
+                            f"LLM API returned transient error after {attempt} attempt(s): "
+                            f"HTTP {record['http_status']} (error_class={record['error_class']}{req_suffix})"
+                        ) from None
+
+                    # Bounded exponential backoff with jitter, honoring Retry-After and absolute deadline
+                    exp_delay = min(
+                        self.retry_max_delay_seconds,
+                        self.retry_base_delay_seconds * (2 ** (attempt - 1)),
+                    )
+                    jittered = exp_delay * random.uniform(0.75, 1.25)
+                    sleep_s = retry_after_s if retry_after_s is not None else jittered
+                    rem_after = _remaining()
+                    if (
+                        rem_after <= 0.01
+                        or (retry_after_s is not None and retry_after_s >= rem_after)
+                        or sleep_s >= rem_after
+                    ):
+                        outcome_label = "timeout"
+                        record["error_class"] = "deadline_exceeded"
+                        record["error"] = (
+                            f"deadline_exceeded (last_error_class={retryable_err_class}{req_suffix})"
+                        )
+                        raise MalformedLLMOutputError(
+                            f"LLM deadline exhausted before retry "
+                            f"(error_class=deadline_exceeded, last_error_class={retryable_err_class}{req_suffix})"
+                        ) from None
+                    record["retries"] += 1
+                    LLM_RETRIES_TOTAL.labels(
+                        model=record["model"], stage=low_card_stage, error_class=retryable_err_class
+                    ).inc()
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
+
+                assert raw_body is not None
+                if _remaining() <= 0:
+                    outcome_label = "timeout"
+                    record["outcome_uncertain"] = True
+                    record["error_class"] = "deadline_exceeded"
+                    record["error"] = "deadline_exceeded"
+                    raise MalformedLLMOutputError(
+                        f"LLM total deadline exceeded (error_class=deadline_exceeded{req_suffix})"
+                    ) from None
+
+                try:
+                    data = json.loads(raw_body)
+                    usage = data.get("usage") if isinstance(data, dict) else None
+                    if isinstance(usage, dict):
+                        record["prompt_tokens"] = usage.get("prompt_tokens")
+                        record["completion_tokens"] = usage.get("completion_tokens")
+                        record["total_tokens"] = usage.get("total_tokens")
+                    if isinstance(data, dict) and data.get("model"):
+                        record["model"] = str(data["model"])
+                    content = data["choices"][0]["message"]["content"]
+                except (ValueError, KeyError, IndexError, TypeError) as exc:
+                    outcome_label = "schema_error"
+                    record["error_class"] = "envelope_error"
+                    record["error"] = f"envelope_error ({type(exc).__name__})"
+                    raise MalformedLLMOutputError(
+                        f"Malformed LLM response envelope (error_class=envelope_error, exc_type={type(exc).__name__})"
+                    ) from None
+
+                if not isinstance(content, str) or not content.strip():
+                    outcome_label = "schema_error"
+                    record["error_class"] = "empty_content"
+                    record["error"] = "empty_content"
+                    raise MalformedLLMOutputError(
+                        "LLM returned empty message content (error_class=empty_content)"
+                    )
+
+                try:
+                    parsed_obj = _extract_json_object(content)
+                    validated = schema.model_validate(parsed_obj)
+                except MalformedLLMOutputError:
+                    outcome_label = "schema_error"
+                    record["error_class"] = "schema_error"
+                    record["error"] = "schema_error (MalformedLLMOutputError)"
+                    raise
+                except ValidationError as exc:
+                    outcome_label = "schema_error"
+                    record["error_class"] = "schema_error"
+                    record["error"] = f"schema_error (ValidationError, count={len(exc.errors())})"
+                    raise MalformedLLMOutputError(
+                        f"LLM JSON failed Pydantic validation "
+                        f"(error_class=schema_error, error_count={len(exc.errors())})"
+                    ) from None
+
+                if _remaining() <= 0:
+                    outcome_label = "timeout"
+                    record["outcome_uncertain"] = True
+                    record["error_class"] = "deadline_exceeded"
+                    record["error"] = "deadline_exceeded"
+                    record["structured_ok"] = False
+                    raise MalformedLLMOutputError(
+                        f"LLM total deadline exceeded (error_class=deadline_exceeded{req_suffix})"
+                    ) from None
+
+                outcome_label = "ok"
+                record["error_class"] = None
+                record["error"] = None
+                record["structured_ok"] = True
+                return validated
+            finally:
+                elapsed_s = max(0.0, time.perf_counter() - t0)
+                record["latency_ms"] = round(elapsed_s * 1000.0, 2)
+                self.call_history.append(record)
+                LLM_REQUESTS_TOTAL.labels(
+                    model=record["model"], stage=low_card_stage, outcome=outcome_label
+                ).inc()
+                LLM_REQUEST_DURATION_SECONDS.labels(
+                    model=record["model"], stage=low_card_stage
+                ).observe(elapsed_s)
+                if isinstance(record["prompt_tokens"], int) and record["prompt_tokens"] > 0:
+                    LLM_TOKENS_TOTAL.labels(model=record["model"], token_type="prompt").inc(
+                        record["prompt_tokens"]
+                    )
+                    span.set_attribute("llm.prompt_tokens", record["prompt_tokens"])
+                if isinstance(record["completion_tokens"], int) and record["completion_tokens"] > 0:
+                    LLM_TOKENS_TOTAL.labels(model=record["model"], token_type="completion").inc(
+                        record["completion_tokens"]
+                    )
+                    span.set_attribute("llm.completion_tokens", record["completion_tokens"])
+                if isinstance(record["total_tokens"], int):
+                    span.set_attribute("llm.total_tokens", record["total_tokens"])
+                span.set_attribute("llm.model", record["model"])
+                span.set_attribute("llm.structured_ok", record["structured_ok"])
+                span.set_attribute("llm.outcome", outcome_label)
+                span.set_attribute("llm.attempts", record["attempts"])
+                span.set_attribute("llm.retries", record["retries"])
+                if record["request_id"]:
+                    span.set_attribute("llm.request_id", record["request_id"])
+                if record["error_class"]:
+                    span.set_attribute("llm.error_class", record["error_class"])
+                logger.info(
+                    "LLM call telemetry: stage=%s model=%s http=%s request_id=%s latency_ms=%.1f "
+                    "prompt_tokens=%s completion_tokens=%s total_tokens=%s structured_ok=%s "
+                    "attempts=%s retries=%s error_class=%s error=%s",
+                    record["stage"],
+                    record["model"],
+                    record["http_status"],
+                    record["request_id"],
+                    record["latency_ms"],
+                    record["prompt_tokens"],
+                    record["completion_tokens"],
+                    record["total_tokens"],
+                    record["structured_ok"],
+                    record["attempts"],
+                    record["retries"],
+                    record["error_class"],
+                    record["error"],
+                )
 
     async def plan_triage(
         self, *, fault_type: str, service_name: str, alert_payload: dict[str, Any], skill: RunbookSkill
@@ -241,6 +593,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_CoordinatorPlanSchema,
+            stage="plan_triage",
         )
         assert isinstance(validated, _CoordinatorPlanSchema)
         return CoordinatorPlan(
@@ -272,6 +625,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_DiagnosticPlanSchema,
+            stage=f"plan_diagnostic:{agent_role}",
         )
         assert isinstance(validated, _DiagnosticPlanSchema)
         return DiagnosticPlan(
@@ -311,6 +665,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_SpecialistHypothesisSchema,
+            stage=f"diagnose:{agent_id}",
         )
         assert isinstance(validated, _SpecialistHypothesisSchema)
         return DiagnosticHypothesis(
@@ -365,6 +720,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_RemediationProposalSchema,
+            stage="propose_remediation",
         )
         assert isinstance(validated, _RemediationProposalSchema)
         return RemediationProposal(
@@ -406,6 +762,7 @@ class OpenAICompatibleLLMProvider:
             system_prompt=system_prompt,
             user_payload=user_payload,
             schema=_NLIncidentDraftSchema,
+            stage="parse_nl_incident",
         )
         assert isinstance(validated, _NLIncidentDraftSchema)
         return NLIncidentDraft(
@@ -1173,10 +1530,15 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
             raise ValueError(
                 f"LLM_API_KEY must be configured when LLM_PROVIDER={settings.llm_provider!r}."
             )
+        bounded_deadline = min(
+            settings.llm_timeout_seconds,
+            max(5.0, settings.task_lease_seconds - 5.0),
+        )
         return OpenAICompatibleLLMProvider(
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key,
             model=settings.llm_model,
             timeout_seconds=settings.llm_timeout_seconds,
+            total_deadline_seconds=bounded_deadline,
         )
     raise ValueError(f"Unsupported LLM_PROVIDER={settings.llm_provider!r}")

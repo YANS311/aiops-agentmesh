@@ -18,6 +18,7 @@ services:
       OTEL_SERVICE_NAME: aiops-worker
       TEMPO_BASE_URL: http://tempo:3200
       LOKI_BASE_URL: http://loki:3100
+      WORKER_METRICS_PORT: "8017"
     depends_on:
       otel-collector:
         condition: service_started
