@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import StrEnum
 import inspect
 import logging
@@ -154,11 +155,109 @@ def _inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+PG_OPERATION_SPECS: dict[str, dict[str, str]] = {
+    "cancel_blocking_backend_pid": {
+        "eligibility_rule": "blocking_only",
+        "pg_admin_function": "pg_cancel_backend",
+    },
+    "terminate_idle_in_tx_and_recycle_pool": {
+        "eligibility_rule": "idle_in_tx_only",
+        "pg_admin_function": "pg_terminate_backend",
+    },
+}
+
+
+def get_pg_operation_spec(operation: str | None) -> dict[str, str]:
+    """Single source of truth for PG write-operation eligibility & admin function."""
+    if not operation or operation not in PG_OPERATION_SPECS:
+        raise ValueError(
+            f"Unsupported or missing PG remediation operation {operation!r}; "
+            f"expected one of {sorted(PG_OPERATION_SPECS)}."
+        )
+    return PG_OPERATION_SPECS[operation]
+
+
+async def _collect_pg_lock_relation_for_pid(
+    session: AsyncSession,
+    blocker_pid: int,
+    datid: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Collect stable waiter identities and lock object identifiers for a current-DB blocker PID."""
+    waiter_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT
+                    w.pid AS pid,
+                    w.backend_start AS backend_start,
+                    w.xact_start AS xact_start
+                FROM pg_stat_activity w
+                WHERE w.datname = current_database()
+                  AND w.datid = :datid
+                  AND w.wait_event_type = 'Lock'
+                  AND :bpid = ANY(pg_blocking_pids(w.pid))
+                ORDER BY w.pid ASC
+                LIMIT 20
+                """
+            ),
+            {"datid": datid, "bpid": blocker_pid},
+        )
+    ).all()
+
+    waiters = [
+        {
+            "pid": int(w.pid),
+            "backend_start": w.backend_start.isoformat() if w.backend_start else "",
+            "xact_start": w.xact_start.isoformat() if w.xact_start else "",
+        }
+        for w in waiter_rows
+    ]
+    waiter_pids = [w["pid"] for w in waiters]
+    if not waiter_pids:
+        return [], []
+
+    rel_rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT
+                    COALESCE(
+                        lh.relation::regclass::text,
+                        lw.locktype || ':' || COALESCE(lw.relation::text, lw.objid::text, 'lock')
+                    ) AS lock_obj
+                FROM pg_locks lw
+                LEFT JOIN pg_locks lh
+                  ON lh.pid = :bpid
+                 AND lh.granted
+                 AND lh.relation IS NOT NULL
+                 AND lh.relation = lw.relation
+                WHERE lw.pid = ANY(:wpids)
+                  AND (NOT lw.granted OR lh.relation IS NOT NULL)
+                  AND (lh.relation IS NOT NULL OR lw.relation IS NOT NULL OR NOT lw.granted)
+                ORDER BY lock_obj ASC
+                LIMIT 20
+                """
+            ),
+            {"bpid": blocker_pid, "wpids": waiter_pids},
+        )
+    ).scalars().all()
+    lock_objects = sorted({str(obj) for obj in rel_rows if obj})
+    return waiters, lock_objects
+
+
 async def _collect_live_pg_remediation_targets(
     session: AsyncSession,
     allowed_app: str,
+    *,
+    operation: str | None = None,
 ) -> tuple[str, str, list[dict[str, Any]]]:
-    """Read-only collector for trusted PG16 candidate remediation target identities."""
+    """Read-only collector for trusted PG16 candidate remediation target identities,
+    strictly scoped by `operation` (`blocking_only` vs `idle_in_tx_only`) and binding
+    transaction (`xact_start`) + lock-relation (`blocked_waiters`, `lock_objects`).
+    """
+    op_spec = get_pg_operation_spec(operation)
+    eligibility_rule = op_spec["eligibility_rule"]
+
     meta = (
         await session.execute(
             text(
@@ -174,15 +273,31 @@ async def _collect_live_pg_remediation_targets(
     db_name = str(meta.db_name)
     instance_id = str(meta.instance_id)
 
+    if eligibility_rule == "blocking_only":
+        eligibility_clause = """
+                  AND EXISTS (
+                      SELECT 1 FROM pg_stat_activity w
+                      WHERE w.datname = current_database()
+                        AND w.datid = a.datid
+                        AND w.wait_event_type = 'Lock'
+                        AND a.pid = ANY(pg_blocking_pids(w.pid))
+                  )
+        """
+    else:
+        eligibility_clause = """
+                  AND a.state = 'idle in transaction'
+        """
+
     rows = (
         await session.execute(
             text(
-                """
+                f"""
                 SELECT
                     a.pid AS pid,
                     a.datid AS datid,
                     COALESCE(a.datname, '') AS datname,
                     a.backend_start AS backend_start,
+                    a.xact_start AS xact_start,
                     COALESCE(a.application_name, '') AS application_name,
                     COALESCE(a.usename, '') AS usename
                 FROM pg_stat_activity a
@@ -191,13 +306,7 @@ async def _collect_live_pg_remediation_targets(
                   AND a.application_name = :app_name
                   AND a.pid <> pg_backend_pid()
                   AND COALESCE(r.rolsuper, true) = false
-                  AND (
-                      a.state = 'idle in transaction'
-                      OR EXISTS (
-                          SELECT 1 FROM pg_stat_activity w
-                          WHERE a.pid = ANY(pg_blocking_pids(w.pid))
-                      )
-                  )
+                  {eligibility_clause}
                 ORDER BY a.pid ASC
                 LIMIT 20
                 """
@@ -206,18 +315,28 @@ async def _collect_live_pg_remediation_targets(
         )
     ).all()
 
-    targets = [
-        {
+    targets: list[dict[str, Any]] = []
+    for r in rows:
+        datid_val = int(r.datid) if r.datid is not None else 0
+        target: dict[str, Any] = {
             "instance_id": instance_id,
-            "datid": int(r.datid) if r.datid is not None else 0,
+            "datid": datid_val,
             "database_name": str(r.datname),
             "pid": int(r.pid),
             "backend_start": r.backend_start.isoformat() if r.backend_start else "",
+            "xact_start": r.xact_start.isoformat() if r.xact_start else "",
             "application_name": str(r.application_name),
             "usename": str(r.usename),
+            "allowed_operation": operation,
+            "eligibility_rule": eligibility_rule,
         }
-        for r in rows
-    ]
+        if eligibility_rule == "blocking_only" and datid_val > 0:
+            waiters, lock_objs = await _collect_pg_lock_relation_for_pid(
+                session, int(r.pid), datid_val
+            )
+            target["blocked_waiters"] = waiters
+            target["lock_objects"] = lock_objs
+        targets.append(target)
     return instance_id, db_name, targets
 
 
@@ -283,7 +402,7 @@ async def _live_inspect_pg_stat_activity(ctx: dict[str, Any]) -> dict[str, Any]:
             )
         ).scalars().all()
         instance_id, db_name, candidate_targets = await _collect_live_pg_remediation_targets(
-            session, allowed_app
+            session, allowed_app, operation="terminate_idle_in_tx_and_recycle_pool"
         )
     except Exception as exc:
         logger.warning("Live PG16 pg_stat_activity probe failed: %s", exc)
@@ -369,10 +488,14 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             await session.execute(
                 text(
                     """
-                    SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS blocker_pid
-                    FROM pg_stat_activity
-                    WHERE datname = current_database()
-                      AND wait_event_type = 'Lock'
+                    SELECT DISTINCT b.pid AS blocker_pid
+                    FROM pg_stat_activity w
+                    CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS bp(pid)
+                    JOIN pg_stat_activity b ON b.pid = bp.pid
+                    WHERE w.datname = current_database()
+                      AND w.wait_event_type = 'Lock'
+                      AND b.datname = current_database()
+                      AND b.datid = w.datid
                     LIMIT 10
                     """
                 )
@@ -394,7 +517,7 @@ async def _live_inspect_pg_locks(ctx: dict[str, Any]) -> dict[str, Any]:
             )
         ).all()
         instance_id, db_name, candidate_targets = await _collect_live_pg_remediation_targets(
-            session, allowed_app
+            session, allowed_app, operation="cancel_blocking_backend_pid"
         )
     except Exception as exc:
         logger.warning("Live PG16 pg_locks probe failed: %s", exc)
@@ -462,8 +585,23 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
         }
 
     try:
+        window_start_dt = datetime.now(timezone.utc)
+        server_info_1 = await redis_client.info("server")
         mem_info = await redis_client.info("memory")
-        stats_info = await redis_client.info("stats")
+        stats_info_1 = await redis_client.info("stats")
+
+        alert_payload = ctx.get("alert_payload") or {}
+        raw_win = ctx.get(
+            "redis_sample_window_seconds",
+            alert_payload.get("redis_sample_window_seconds", 0.2),
+        )
+        sample_window_seconds = max(0.0, min(5.0, float(raw_win)))
+        if sample_window_seconds > 0:
+            await asyncio.sleep(sample_window_seconds)
+
+        server_info_2 = await redis_client.info("server")
+        stats_info_2 = await redis_client.info("stats")
+        window_end_dt = datetime.now(timezone.utc)
         slowlog = await redis_client.slowlog_get(5)
     except Exception as exc:
         logger.warning("Live Redis7 probe failed: %s", exc)
@@ -475,6 +613,16 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
             "evidence_source": EvidenceSource.LIVE.value,
             "probe_available": False,
             "source": "redis7-live:error",
+            "redis_instance_id": None,
+            "window_start": None,
+            "window_end": None,
+            "window_duration_seconds": None,
+            "window_valid": False,
+            "counter_reset_detected": False,
+            "window_hits_delta": None,
+            "window_misses_delta": None,
+            "window_total_ops": None,
+            "window_miss_rate": None,
             "used_memory_bytes": None,
             "used_memory_human": None,
             "keyspace_hits": None,
@@ -487,10 +635,65 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
             "degraded_reason": f"Redis7 probe error: {type(exc).__name__}",
         }
 
-    hits = int(stats_info.get("keyspace_hits", 0))
-    misses = int(stats_info.get("keyspace_misses", 0))
-    total_ops = hits + misses
-    miss_rate = round(misses / total_ops, 4) if total_ops > 0 else 0.0
+    run_id_1 = str(server_info_1.get("run_id") or "").strip()
+    run_id_2 = str(server_info_2.get("run_id") or "").strip()
+    tcp_port_1 = server_info_1.get("tcp_port")
+    tcp_port_2 = server_info_2.get("tcp_port")
+
+    instance_id_1 = (
+        f"{run_id_1}:{tcp_port_1}"
+        if (run_id_1 and tcp_port_1 is not None)
+        else (run_id_1 or None)
+    )
+    instance_id_2 = (
+        f"{run_id_2}:{tcp_port_2}"
+        if (run_id_2 and tcp_port_2 is not None)
+        else (run_id_2 or None)
+    )
+    both_run_ids_present = bool(run_id_1 and run_id_2)
+    endpoint_mismatch = bool(
+        (tcp_port_1 is not None and tcp_port_2 is not None and tcp_port_1 != tcp_port_2)
+        or (tcp_port_1 is None) != (tcp_port_2 is None)
+    )
+    instance_identity_verified = bool(
+        both_run_ids_present
+        and run_id_1 == run_id_2
+        and not endpoint_mismatch
+        and instance_id_1 is not None
+        and instance_id_1 == instance_id_2
+    )
+    redis_instance_id = instance_id_2 if instance_identity_verified else None
+
+    hits_1 = int(stats_info_1.get("keyspace_hits", 0))
+    misses_1 = int(stats_info_1.get("keyspace_misses", 0))
+    hits_2 = int(stats_info_2.get("keyspace_hits", 0))
+    misses_2 = int(stats_info_2.get("keyspace_misses", 0))
+    total_ops = hits_2 + misses_2
+    miss_rate = round(misses_2 / total_ops, 4) if total_ops > 0 else 0.0
+
+    counter_reset_detected = bool(
+        (both_run_ids_present and run_id_1 != run_id_2)
+        or endpoint_mismatch
+        or hits_2 < hits_1
+        or misses_2 < misses_1
+    )
+
+    if counter_reset_detected or not instance_identity_verified:
+        window_valid = False
+        window_hits_delta: int | None = None
+        window_misses_delta: int | None = None
+        window_total_ops: int | None = None
+        window_miss_rate: float | None = None
+    else:
+        window_valid = True
+        window_hits_delta = hits_2 - hits_1
+        window_misses_delta = misses_2 - misses_1
+        window_total_ops = window_hits_delta + window_misses_delta
+        window_miss_rate = (
+            round(window_misses_delta / window_total_ops, 4)
+            if window_total_ops > 0
+            else None
+        )
 
     return {
         "mode": "live",
@@ -500,13 +703,28 @@ async def _live_inspect_redis_hotkeys(ctx: dict[str, Any]) -> dict[str, Any]:
         "evidence_source": EvidenceSource.LIVE.value,
         "probe_available": True,
         "source": "redis7-live:info_and_slowlog",
+        "redis_instance_id": redis_instance_id,
+        "redis_instance_id_start": instance_id_1,
+        "redis_instance_id_end": instance_id_2,
+        "instance_identity_verified": instance_identity_verified,
+        "window_start": window_start_dt.isoformat(),
+        "window_end": window_end_dt.isoformat(),
+        "window_duration_seconds": round(
+            max(0.0, (window_end_dt - window_start_dt).total_seconds()), 4
+        ),
+        "window_valid": window_valid,
+        "counter_reset_detected": counter_reset_detected,
+        "window_hits_delta": window_hits_delta,
+        "window_misses_delta": window_misses_delta,
+        "window_total_ops": window_total_ops,
+        "window_miss_rate": window_miss_rate,
         "used_memory_bytes": int(mem_info.get("used_memory", 0)),
         "used_memory_human": str(mem_info.get("used_memory_human", "0B")),
-        "keyspace_hits": hits,
-        "keyspace_misses": misses,
+        "keyspace_hits": hits_2,
+        "keyspace_misses": misses_2,
         "miss_rate": miss_rate,
-        "instantaneous_ops_per_sec": int(stats_info.get("instantaneous_ops_per_sec", 0)),
-        "evicted_keys": int(stats_info.get("evicted_keys", 0)),
+        "instantaneous_ops_per_sec": int(stats_info_2.get("instantaneous_ops_per_sec", 0)),
+        "evicted_keys": int(stats_info_2.get("evicted_keys", 0)),
         "slowlog_count": len(slowlog),
         "slowlog_sample": [
             {
@@ -620,14 +838,110 @@ async def _live_query_slow_sql_logs(ctx: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _live_query_gateway_latency_logs(ctx: dict[str, Any]) -> dict[str, Any]:
-    """Live gateway log probe: queries Loki via LokiClient; zero synthetic fabrication on outage."""
-    service = str(ctx.get("service_name", "catalog-gateway"))
-    redis_live = await _live_inspect_redis_hotkeys(ctx) if ctx.get("redis_client") is not None else None
-    result = await _query_loki_live_entries(ctx, service=service)
-    if redis_live is not None:
-        result["live_redis_ops_per_sec"] = redis_live.get("instantaneous_ops_per_sec")
-        result["live_redis_used_memory"] = redis_live.get("used_memory_human")
-    return result
+    """Live gateway/cache log probe: queries Loki strictly over the verified Redis sampling window
+    [redis_window_start, redis_window_end] for the exact incident service_name (zero cross-service merge).
+    """
+    service = str(ctx.get("service_name", "catalog-gateway")).strip()
+    loki_client: LokiClient | None = ctx.get("loki_client")
+    win_start = ctx.get("redis_window_start")
+    win_end = ctx.get("redis_window_end")
+    sampling_round_id = ctx.get("redis_sampling_round_id")
+
+    if loki_client is None:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:unconfigured",
+            "service": service,
+            "log_source_available": False,
+            "window_complete": False,
+            "truncated": False,
+            "query_window_start": win_start,
+            "query_window_end": win_end,
+            "redis_sampling_round_id": sampling_round_id,
+            "entries": [],
+            "degraded_reason": (
+                "No live LokiClient configured; returning empty entries "
+                "without synthetic log fabrication."
+            ),
+        }
+
+    if not win_start or not win_end:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:missing_redis_window",
+            "service": service,
+            "log_source_available": False,
+            "window_complete": False,
+            "truncated": False,
+            "query_window_start": None,
+            "query_window_end": None,
+            "redis_sampling_round_id": sampling_round_id,
+            "entries": [],
+            "degraded_reason": (
+                "Redis sampling window [window_start, window_end] not available before Loki query; "
+                "Fail-Closed to prevent misaligned log correlation."
+            ),
+        }
+
+    bounded_res = await loki_client.query_error_logs_in_window(
+        service_name=service,
+        start_iso=str(win_start),
+        end_iso=str(win_end),
+        limit=200,
+    )
+    if not bounded_res.available:
+        return {
+            "mode": "live",
+            "evidence_source": EvidenceSource.LIVE.value,
+            "log_source": "loki",
+            "source": "loki-live:unreachable",
+            "service": service,
+            "logql": bounded_res.query,
+            "log_source_available": False,
+            "window_complete": False,
+            "truncated": False,
+            "query_window_start": bounded_res.query_window_start,
+            "query_window_end": bounded_res.query_window_end,
+            "redis_sampling_round_id": sampling_round_id,
+            "entries": [],
+            "degraded_reason": bounded_res.error or "Loki unreachable or timed out.",
+        }
+
+    return {
+        "mode": "live",
+        "evidence_source": EvidenceSource.LIVE.value,
+        "execution_status": (
+            ExecutionStatus.EXECUTED.value
+            if bounded_res.window_complete
+            else "DEGRADED"
+        ),
+        "log_source": "loki",
+        "source": "loki-live:query_window",
+        "service": service,
+        "logql": bounded_res.query,
+        "log_source_available": True,
+        "window_complete": bounded_res.window_complete,
+        "truncated": bounded_res.truncated,
+        "query_window_start": bounded_res.query_window_start,
+        "query_window_end": bounded_res.query_window_end,
+        "redis_sampling_round_id": sampling_round_id,
+        "error_count": len(bounded_res.entries),
+        "entries": [
+            {
+                "timestamp": e.timestamp_iso,
+                "service": e.service_name,
+                "level": e.level,
+                "message": e.message,
+                "trace_id": e.trace_id,
+                "span_id": e.span_id,
+            }
+            for e in bounded_res.entries
+        ],
+    }
 
 
 def _query_tempo_bottlenecks(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -810,16 +1124,73 @@ async def _live_pg_terminate_whitelisted_backends(
             f"Fail-Closed: approved allowed_operation={ctx_allowed_op!r} does not permit `{tool_name}`."
         )
 
+    try:
+        op_spec = get_pg_operation_spec(tool_name)
+    except ValueError as exc:
+        raise PolicyViolationError(f"Fail-Closed: {exc}") from exc
+    eligibility_rule = op_spec["eligibility_rule"]
+    pg_admin_fn = op_spec["pg_admin_function"]
+
+    # 1b. Display-vs-plan consistency check (when approval / action_plan is provided)
+    approval_obj = ctx.get("_approval")
+    action_plan = ctx.get("action_plan")
+    if action_plan is None and approval_obj is not None and isinstance(getattr(approval_obj, "action_plan", None), dict):
+        action_plan = approval_obj.action_plan
+
+    if isinstance(action_plan, dict):
+        plan_op = str(action_plan.get("allowed_operation") or "").strip()
+        if plan_op and plan_op != tool_name:
+            raise PolicyViolationError(
+                f"Fail-Closed: action_plan allowed_operation={plan_op!r} mismatch with `{tool_name}`."
+            )
+        plan_rule = str(action_plan.get("eligibility_rule") or "").strip()
+        if plan_rule and plan_rule != eligibility_rule:
+            raise PolicyViolationError(
+                f"Fail-Closed: action_plan eligibility_rule={plan_rule!r} mismatch with `{eligibility_rule}`."
+            )
+        plan_fn = str(action_plan.get("pg_admin_function") or "").strip()
+        if plan_fn and plan_fn != pg_admin_fn:
+            raise PolicyViolationError(
+                f"Fail-Closed: action_plan pg_admin_function={plan_fn!r} mismatch with `{pg_admin_fn}`."
+            )
+        if approval_obj is not None and action_plan.get("proposed_command") is not None:
+            if str(approval_obj.proposed_command or "").strip() != str(action_plan.get("proposed_command") or "").strip():
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DISPLAY_PLAN_MISMATCH").inc()
+                raise PolicyViolationError(
+                    "Fail-Closed: approval display proposed_command mismatch with hash-bound "
+                    "action_plan.proposed_command; re-approval required."
+                )
+        if "approved_targets" in action_plan:
+            missing_v3: list[str] = []
+            if int(action_plan.get("plan_schema_version") or 0) < 3:
+                missing_v3.append("plan_schema_version>=3")
+            if not action_plan.get("eligibility_rule"):
+                missing_v3.append("eligibility_rule")
+            if not action_plan.get("pg_admin_function"):
+                missing_v3.append("pg_admin_function")
+            if not action_plan.get("proposed_command"):
+                missing_v3.append("proposed_command")
+            if missing_v3:
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="LEGACY_PLAN_REJECTED").inc()
+                raise PolicyViolationError(
+                    f"Fail-Closed: legacy action_plan rejected (missing {', '.join(missing_v3)}); "
+                    "re-diagnosis and fresh approval required."
+                )
+
     live_instance_id, current_db, live_candidates = await _collect_live_pg_remediation_targets(
-        session, allowed_app
+        session, allowed_app, operation=tool_name
     )
 
     candidate_pids: list[int] = []
     expected_backend_starts: dict[int, str] = {}
+    expected_xact_starts: dict[int, str] = {}
+    expected_waiters: dict[int, list[dict[str, Any]]] = {}
+    expected_lock_objects: dict[int, list[str]] = {}
     expected_usenames: dict[int, str] = {}
     expected_apps: dict[int, str] = {}
     expected_dbs: dict[int, str] = {}
     expected_datids: dict[int, int] = {}
+    require_v3_tx_binding = isinstance(action_plan, dict) and int(action_plan.get("plan_schema_version") or 0) >= 3
 
     for item in approved_targets:
         if not isinstance(item, dict):
@@ -856,6 +1227,28 @@ async def _live_pg_terminate_whitelisted_backends(
         candidate_pids.append(raw_pid)
         expected_backend_starts[raw_pid] = t_start
         expected_dbs[raw_pid] = t_db
+        t_xact = str(item.get("xact_start") or "").strip()
+        if t_xact:
+            expected_xact_starts[raw_pid] = t_xact
+        elif require_v3_tx_binding:
+            raise PolicyViolationError(
+                f"Fail-Closed: approved target PID {raw_pid} missing mandatory `xact_start` transaction binding."
+            )
+        if eligibility_rule == "blocking_only":
+            raw_waiters = item.get("blocked_waiters")
+            raw_locks = item.get("lock_objects")
+            if isinstance(raw_waiters, list) and raw_waiters:
+                expected_waiters[raw_pid] = raw_waiters
+            elif require_v3_tx_binding:
+                raise PolicyViolationError(
+                    f"Fail-Closed: approved lock target PID {raw_pid} missing mandatory `blocked_waiters` binding."
+                )
+            if isinstance(raw_locks, list) and raw_locks:
+                expected_lock_objects[raw_pid] = [str(x) for x in raw_locks if x]
+            elif require_v3_tx_binding:
+                raise PolicyViolationError(
+                    f"Fail-Closed: approved lock target PID {raw_pid} missing mandatory `lock_objects` binding."
+                )
         if item.get("datid") is not None and not isinstance(item.get("datid"), bool):
             expected_datids[raw_pid] = int(item["datid"])
         if item.get("usename"):
@@ -877,12 +1270,16 @@ async def _live_pg_terminate_whitelisted_backends(
                         COALESCE(a.application_name, '') AS application_name,
                         COALESCE(a.usename, '') AS usename,
                         a.backend_start AS backend_start,
+                        a.xact_start AS xact_start,
                         COALESCE(r.rolsuper, true) AS is_superuser,
                         COALESCE(a.state, '') AS state,
                         (a.pid = pg_backend_pid()) AS is_self,
                         EXISTS (
                             SELECT 1 FROM pg_stat_activity w
-                            WHERE a.pid = ANY(pg_blocking_pids(w.pid))
+                            WHERE w.datname = current_database()
+                              AND w.datid = a.datid
+                              AND w.wait_event_type = 'Lock'
+                              AND a.pid = ANY(pg_blocking_pids(w.pid))
                         ) AS is_blocking
                     FROM pg_stat_activity a
                     LEFT JOIN pg_roles r ON r.rolname = a.usename
@@ -928,22 +1325,62 @@ async def _live_pg_terminate_whitelisted_backends(
             )
         elif bool(info.is_superuser):
             rejection_reason = f"PID {pid} belongs to PostgreSQL superuser role {info.usename!r}."
-        elif str(info.state) != "idle in transaction" and not bool(info.is_blocking):
+        elif eligibility_rule == "blocking_only" and not bool(info.is_blocking):
             rejection_reason = (
-                f"PID {pid} is neither 'idle in transaction' nor actively blocking "
-                f"(state={info.state!r}, is_blocking={info.is_blocking})."
+                f"PID {pid} failed blocking_only lock eligibility (state={info.state!r}, "
+                f"is_blocking={info.is_blocking}); local lock cleared or cross-DB only; re-approval required."
             )
+        elif eligibility_rule == "idle_in_tx_only" and str(info.state) != "idle in transaction":
+            rejection_reason = (
+                f"PID {pid} failed idle_in_tx_only eligibility (state={info.state!r}); re-approval required."
+            )
+        elif pid in expected_xact_starts and (
+            info.xact_start is None or info.xact_start.isoformat() != expected_xact_starts[pid]
+        ):
+            rejection_reason = (
+                f"PID {pid} xact_start changed (approved={expected_xact_starts[pid]!r}, "
+                f"live={info.xact_start.isoformat() if info.xact_start else None!r}); "
+                "new transaction on same session; re-approval required."
+            )
+
+        if rejection_reason is None and eligibility_rule == "blocking_only" and (
+            pid in expected_waiters or pid in expected_lock_objects
+        ):
+            live_waiters, live_lock_objs = await _collect_pg_lock_relation_for_pid(
+                session, pid, int(info.datid)
+            )
+            if pid in expected_waiters:
+                exp_w_set = {
+                    (int(w["pid"]), str(w.get("backend_start") or ""))
+                    for w in expected_waiters[pid]
+                    if isinstance(w, dict) and isinstance(w.get("pid"), int)
+                }
+                live_w_set = {(int(w["pid"]), str(w.get("backend_start") or "")) for w in live_waiters}
+                if live_w_set != exp_w_set:
+                    rejection_reason = (
+                        f"PID {pid} blocked_waiters changed (approved={sorted(exp_w_set)}, "
+                        f"live={sorted(live_w_set)}); blocking relationship changed; re-approval required."
+                    )
+            if rejection_reason is None and pid in expected_lock_objects:
+                exp_l_set = set(expected_lock_objects[pid])
+                live_l_set = set(live_lock_objs)
+                if live_l_set != exp_l_set:
+                    rejection_reason = (
+                        f"PID {pid} lock_objects changed (approved={sorted(exp_l_set)}, "
+                        f"live={sorted(live_l_set)}); lock target changed; re-approval required."
+                    )
 
         if rejection_reason is not None:
             FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="PG_TERMINATE_WHITELIST_REJECTED").inc()
             logger.warning(
-                "Security audit: Fail-Closed pg_terminate_backend rejected pid=%s tool=%s reason=%s",
+                "Security audit: Fail-Closed %s rejected pid=%s tool=%s reason=%s",
+                pg_admin_fn,
                 pid,
                 tool_name,
                 rejection_reason,
             )
             raise PolicyViolationError(
-                f"Fail-Closed whitelist guard blocked pg_terminate_backend({pid}): {rejection_reason}"
+                f"Fail-Closed whitelist guard blocked {pg_admin_fn}({pid}): {rejection_reason}"
             )
         verified_pids.append(pid)
 
@@ -957,28 +1394,36 @@ async def _live_pg_terminate_whitelisted_backends(
             "approval (target_count expanded); re-approval required."
         )
 
-    # 4. Execute real pg_terminate_backend ONLY after ALL target identity & expansion checks pass
-    terminated: list[int] = []
+    # 4. Execute exact authorized PG admin function ONLY (NEVER escalate cancel -> terminate!)
+    acted_pids: list[int] = []
+    sql_stmt = (
+        text("SELECT pg_cancel_backend(:pid)")
+        if pg_admin_fn == "pg_cancel_backend"
+        else text("SELECT pg_terminate_backend(:pid)")
+    )
     for pid in verified_pids:
-        ok = (
-            await session.execute(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
-        ).scalar_one()
+        ok = (await session.execute(sql_stmt, {"pid": pid})).scalar_one()
         if ok:
-            terminated.append(pid)
+            acted_pids.append(pid)
 
     logger.info(
-        "Live remediation `%s` terminated whitelisted PG16 PIDs=%s (app=%s)",
+        "Live remediation `%s` executed %s on whitelisted PG16 PIDs=%s (app=%s)",
         tool_name,
-        terminated,
+        pg_admin_fn,
+        acted_pids,
         allowed_app,
     )
     return {
         "executed_tool": tool_name,
+        "executed_pg_function": pg_admin_fn,
+        "eligibility_rule": eligibility_rule,
         "simulated": False,
         "evidence_source": EvidenceSource.LIVE.value,
         "allowed_application_name": allowed_app,
-        "terminated_pids": terminated,
-        "terminated_total": len(terminated),
+        "cancelled_pids": acted_pids if pg_admin_fn == "pg_cancel_backend" else [],
+        "terminated_pids": acted_pids if pg_admin_fn == "pg_terminate_backend" else [],
+        "terminated_total": len(acted_pids) if pg_admin_fn == "pg_terminate_backend" else 0,
+        "cancelled_total": len(acted_pids) if pg_admin_fn == "pg_cancel_backend" else 0,
         "execution_outcome": "PENDING_POST_CHECK",
         "status": "EXECUTED",
     }
@@ -1066,11 +1511,14 @@ async def run_remediation_post_check(
 
     # Real PG16 Post-Check for terminated whitelisted backend PIDs:
     # Independently poll pg_stat_activity & pg_locks until target PIDs vanish and waiting locks == 0.
-    terminated_pids = execution_result.get("terminated_pids")
+    terminated_pids = execution_result.get("terminated_pids") or []
+    cancelled_pids = execution_result.get("cancelled_pids") or []
+    acted_pids = list(terminated_pids) if terminated_pids else list(cancelled_pids)
+    is_cancel_only = bool(cancelled_pids) and not bool(terminated_pids)
     session = context.get("db_session")
     if (
-        isinstance(terminated_pids, list)
-        and terminated_pids
+        isinstance(acted_pids, list)
+        and acted_pids
         and session is not None
         and not execution_result.get("simulated", True)
     ):
@@ -1081,26 +1529,52 @@ async def run_remediation_post_check(
         )
         timeout_s = float(context.get("post_check_timeout_seconds", 3.0))
         deadline = time.monotonic() + max(0.2, timeout_s)
-        remaining_pids: list[int] = list(terminated_pids)
+        remaining_pids: list[int] = list(acted_pids)
         waiting_locks = -1
 
         while True:
             # Clear PostgreSQL per-transaction stats cache so pg_stat_activity reflects live state!
             await session.execute(text("SELECT pg_stat_clear_snapshot()"))
-            remaining_pids = [
-                int(p)
-                for p in (
-                    await session.execute(
-                        text(
-                            "SELECT pid FROM pg_stat_activity "
-                            "WHERE datname = current_database() AND pid = ANY(:pids)"
-                        ),
-                        {"pids": [int(p) for p in terminated_pids]},
+            if is_cancel_only:
+                remaining_pids = [
+                    int(p)
+                    for p in (
+                        await session.execute(
+                            text(
+                                """
+                                SELECT a.pid FROM pg_stat_activity a
+                                WHERE a.datname = current_database()
+                                  AND a.pid = ANY(:pids)
+                                  AND EXISTS (
+                                      SELECT 1 FROM pg_stat_activity w
+                                      WHERE w.datname = current_database()
+                                        AND w.datid = a.datid
+                                        AND w.wait_event_type = 'Lock'
+                                        AND a.pid = ANY(pg_blocking_pids(w.pid))
+                                  )
+                                """
+                            ),
+                            {"pids": [int(p) for p in acted_pids]},
+                        )
                     )
-                )
-                .scalars()
-                .all()
-            ]
+                    .scalars()
+                    .all()
+                ]
+            else:
+                remaining_pids = [
+                    int(p)
+                    for p in (
+                        await session.execute(
+                            text(
+                                "SELECT pid FROM pg_stat_activity "
+                                "WHERE datname = current_database() AND pid = ANY(:pids)"
+                            ),
+                            {"pids": [int(p) for p in acted_pids]},
+                        )
+                    )
+                    .scalars()
+                    .all()
+                ]
             waiting_locks = int(
                 (
                     await session.execute(
@@ -1123,12 +1597,14 @@ async def run_remediation_post_check(
                     "outcome": ExecutionOutcome.VERIFIED.value,
                     "evidence_source": EvidenceSource.LIVE.value,
                     "summary": (
-                        f"Independent PG16 Post-Check verified: terminated PIDs {terminated_pids} "
-                        f"are gone and waiting_locks=0 for application_name={allowed_app!r}."
+                        f"Independent PG16 Post-Check verified: "
+                        f"{'cancelled blocking' if is_cancel_only else 'terminated'} PIDs {acted_pids} "
+                        f"are cleared and waiting_locks=0 for application_name={allowed_app!r}."
                     ),
                     "probe_data": {
                         "verified_via": "pg16-live:pg_stat_activity+pg_locks",
-                        "terminated_pids": terminated_pids,
+                        "terminated_pids": list(terminated_pids),
+                        "cancelled_pids": list(cancelled_pids),
                         "remaining_target_pids": remaining_pids,
                         "waiting_locks": waiting_locks,
                         "allowed_application_name": allowed_app,
@@ -1544,7 +2020,8 @@ class PolicyGuard:
         )
         if use_live_read or use_live_write:
             assert spec.live_handler is not None
-            res = spec.live_handler(context)
+            exec_ctx = {**context, "_approval": approval} if approval is not None else context
+            res = spec.live_handler(exec_ctx)
             if inspect.isawaitable(res):
                 return spec, await res
             return spec, res

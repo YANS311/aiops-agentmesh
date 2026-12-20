@@ -141,7 +141,7 @@ async def test_sec_cross_db_same_app_name_excluded_from_collection_and_execution
 
             async with session_factory() as probe_session:
                 inst_id, collected_db, targets = await _collect_live_pg_remediation_targets(
-                    probe_session, app_name
+                    probe_session, app_name, operation="terminate_idle_in_tx_and_recycle_pool"
                 )
                 assert collected_db == auth_db_name
                 collected_pids = [t["pid"] for t in targets]
@@ -595,6 +595,16 @@ async def test_sec_orchestrator_action_plan_preserves_datid_in_approved_targets(
                     text(f"CREATE ROLE {role_name} LOGIN PASSWORD 'p87_test_pass' NOSUPERUSER")
                 )
             await admin_conn.execute(text(f'GRANT CONNECT ON DATABASE "{auth_db_name}" TO {role_name}'))
+            await admin_conn.execute(
+                text("CREATE TABLE IF NOT EXISTS p87_datid_lock (id INT PRIMARY KEY, val TEXT)")
+            )
+            await admin_conn.execute(
+                text(
+                    "INSERT INTO p87_datid_lock (id, val) VALUES (1, 'v0') "
+                    "ON CONFLICT (id) DO UPDATE SET val = 'v0'"
+                )
+            )
+            await admin_conn.execute(text(f"GRANT SELECT, UPDATE ON TABLE p87_datid_lock TO {role_name}"))
 
         parsed_auth = urlparse(auth_db_url)
         host_port = parsed_auth.hostname + (f":{parsed_auth.port}" if parsed_auth.port else "")
@@ -621,33 +631,46 @@ async def test_sec_orchestrator_action_plan_preserves_datid_in_approved_targets(
         app = create_app(settings=settings, start_worker=False, auto_init_db=False)
         approver_h = {"Authorization": f"Bearer {settings.rbac_approver_token}"}
 
-        async with idle_engine.connect() as idle_conn:
-            await idle_conn.execute(text("SELECT 1"))
+        async with idle_engine.connect() as idle_conn, idle_engine.connect() as waiter_conn:
+            await idle_conn.execute(text("UPDATE p87_datid_lock SET val = 'v1' WHERE id = 1"))
             idle_pid = int((await idle_conn.execute(text("SELECT pg_backend_pid()"))).scalar_one())
 
-            async with LifespanManager(app):
-                orch: AIOpsOrchestrator = app.state.orchestrator
-                transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-                    r_inj = await client.post(
-                        "/api/v1/incidents/inject",
-                        headers=approver_h,
-                        json={"scenario": "db_connection_pool_exhaustion", "service_name": app_name},
-                    )
-                    assert r_inj.status_code == 201
-                    inc_id = r_inj.json()["id"]
-                    while await orch.process_one_task("worker-datid"):
-                        pass
+            async def _blocked_waiter() -> None:
+                try:
+                    await waiter_conn.execute(text("UPDATE p87_datid_lock SET val = 'v2' WHERE id = 1"))
+                except Exception:
+                    pass
 
-                    r_det = await client.get(f"/api/v1/incidents/{inc_id}", headers=approver_h)
-                    assert r_det.status_code == 200
-                    targets = r_det.json()["approval"]["action_plan"]["approved_targets"]
-                    matched = [t for t in targets if t["pid"] == idle_pid]
-                    assert len(matched) == 1
-                    assert matched[0].get("datid") == auth_datid, (
-                        f"Orchestrator action_plan dropped `datid`: {matched[0]}"
-                    )
-                    assert matched[0]["database_name"] == auth_db_name
+            waiter_task = asyncio.create_task(_blocked_waiter())
+            try:
+                await asyncio.sleep(0.4)
+                async with LifespanManager(app):
+                    orch: AIOpsOrchestrator = app.state.orchestrator
+                    transport = httpx.ASGITransport(app=app)
+                    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+                        r_inj = await client.post(
+                            "/api/v1/incidents/inject",
+                            headers=approver_h,
+                            json={"fault_type": "slow_sql_lock_contention", "service_name": app_name},
+                        )
+                        assert r_inj.status_code == 201
+                        inc_id = r_inj.json()["id"]
+                        while await orch.process_one_task("worker-datid"):
+                            pass
+
+                        r_det = await client.get(f"/api/v1/incidents/{inc_id}", headers=approver_h)
+                        assert r_det.status_code == 200
+                        targets = r_det.json()["approval"]["action_plan"]["approved_targets"]
+                        matched = [t for t in targets if t["pid"] == idle_pid]
+                        assert len(matched) == 1
+                        assert matched[0].get("datid") == auth_datid, (
+                            f"Orchestrator action_plan dropped `datid`: {matched[0]}"
+                        )
+                        assert matched[0]["database_name"] == auth_db_name
+            finally:
+                await idle_conn.rollback()
+                await asyncio.wait_for(waiter_task, timeout=5.0)
+                await waiter_conn.rollback()
     finally:
         if idle_engine is not None:
             await idle_engine.dispose()
