@@ -32,7 +32,7 @@ async def pg_engine_and_factory() -> AsyncIterator[
     async with engine.begin() as conn:
         await conn.execute(
             text(
-                "TRUNCATE TABLE safety_write_controls, eval_case_results, eval_runs, a2a_peers, outbox_events, "
+                "TRUNCATE TABLE copilot_messages, copilot_conversations, safety_write_controls, eval_case_results, eval_runs, a2a_peers, outbox_events, "
                 "incident_trajectories, trace_events, remediation_approvals, agent_tasks, incidents "
                 "RESTART IDENTITY CASCADE"
             )

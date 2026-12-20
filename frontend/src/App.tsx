@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Archive,
   BarChart3,
+  Bot,
   CheckCircle2,
   Database,
   FlaskConical,
@@ -38,6 +39,7 @@ import {
 import { A2AConsolePage } from './components/A2AConsolePage';
 import { AgentEvalPanel } from './components/AgentEvalPanel';
 import { AuditAndObservabilityPage } from './components/AuditAndObservabilityPage';
+import { CopilotPage } from './components/CopilotPage';
 import { MathFormula } from './components/MathFormula';
 import { ObservabilityPanel } from './components/ObservabilityPanel';
 import { PaginationBar } from './components/PaginationBar';
@@ -557,6 +559,20 @@ export default function App() {
             <span>故障排障控制台</span>
           </NavLink>
           <NavLink
+            to="/copilot"
+            data-testid="nav-copilot"
+            className={({ isActive }) =>
+              `inline-flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition ${
+                isActive
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
+              }`
+            }
+          >
+            <Bot className="h-4 w-4 shrink-0" />
+            <span>AI 排障 Copilot</span>
+          </NavLink>
+          <NavLink
             to="/eval"
             data-testid="nav-eval"
             className={({ isActive }) =>
@@ -624,6 +640,22 @@ export default function App() {
 
           <Routes>
             <Route path="/" element={<Navigate to="/incidents" replace />} />
+            <Route
+              path="/copilot"
+              element={
+                <CopilotPage
+                  token={activeToken}
+                  activeRole={activeRole}
+                  actorInfo={actorInfo}
+                  onOpenTokenModal={openTokenModal}
+                  onOpenIncidentForApproval={(incId) => {
+                    setSelectedId(incId);
+                    void refreshListAndDetail(incId);
+                    navigate('/incidents');
+                  }}
+                />
+              }
+            />
             <Route
               path="/eval"
               element={

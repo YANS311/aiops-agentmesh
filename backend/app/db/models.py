@@ -353,3 +353,75 @@ class SafetyWriteControl(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class CopilotConversation(Base):
+    """Persistent multi-turn conversation for the Interactive AIOps Copilot (Stage 1)."""
+
+    __tablename__ = "copilot_conversations"
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    owner_actor_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    owner_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="新排障会话", server_default=text("'新排障会话'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, index=True, default="ACTIVE", server_default=text("'ACTIVE'")
+    )
+    active_incident_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    pending_context: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    messages: Mapped[list["CopilotMessage"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="CopilotMessage.id",
+    )
+
+    __table_args__ = (
+        Index("ix_copilot_conversations_owner_updated", "owner_actor_id", "updated_at", "id"),
+    )
+
+
+class CopilotMessage(Base):
+    """Single persisted message inside a CopilotConversation."""
+
+    __tablename__ = "copilot_messages"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
+    conversation_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("copilot_conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    message_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="text", server_default=text("'text'")
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    incident_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    conversation: Mapped[CopilotConversation] = relationship(back_populates="messages")
+
+    __table_args__ = (
+        Index("ix_copilot_messages_conv_id_id", "conversation_id", "id"),
+    )
