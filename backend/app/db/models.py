@@ -39,6 +39,13 @@ class Incident(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     severity: Mapped[str] = mapped_column(String(32), nullable=False)
     service_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    team_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="default-sre-team",
+        server_default=text("'default-sre-team'"),
+        index=True,
+    )
     fault_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True, default="OPEN")
     alert_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
@@ -364,6 +371,13 @@ class CopilotConversation(Base):
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
     owner_actor_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     owner_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    team_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="default-sre-team",
+        server_default=text("'default-sre-team'"),
+        index=True,
+    )
     title: Mapped[str] = mapped_column(
         String(255), nullable=False, default="新排障会话", server_default=text("'新排障会话'")
     )

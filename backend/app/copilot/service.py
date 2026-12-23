@@ -288,17 +288,51 @@ def _extract_service_decision(
 
 
 def _check_owner(conv: CopilotConversation, actor: Actor) -> None:
-    if conv.owner_actor_id != actor.actor_id:
+    if conv.owner_actor_id != actor.actor_id or conv.team_id != actor.team_id:
         FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_CROSS_ACTOR_ACCESS").inc()
         logger.warning(
-            "Copilot session access denied: actor=%s attempted conv=%s owned_by=%s",
+            "Copilot session access denied: actor=%s team=%s attempted conv=%s owned_by=%s team=%s",
             actor.actor_id,
+            actor.team_id,
             conv.id,
             conv.owner_actor_id,
+            conv.team_id,
         )
         raise CopilotAccessDeniedError(
             "Access denied: you do not own this Copilot conversation."
         )
+
+
+def build_shared_diagnostic_envelope(
+    *,
+    service_name: str,
+    fault_type: str,
+    severity: str,
+    matched_runbook: str,
+    runbook_title: str,
+    planned_read_only_tools: list[str],
+    target_a2a_peer: str | None,
+    suggested_skill: str | None,
+    actor: Actor,
+) -> dict[str, Any]:
+    """Build explicit allowlist-only envelope safe for team-shared Incident/Trace/Outbox records.
+
+    NEVER includes raw user message text, PII, conversation_id, actor_id, or free-form LLM summary.
+    """
+    return {
+        "source_channel": "copilot_readonly",
+        "shared_title": f"[{severity}] {runbook_title} on {service_name} ({fault_type})",
+        "service_name": service_name,
+        "fault_type": fault_type,
+        "severity": severity,
+        "matched_runbook": matched_runbook,
+        "runbook_title": runbook_title,
+        "planned_read_only_tools": list(planned_read_only_tools),
+        "target_a2a_peer": target_a2a_peer,
+        "suggested_skill": suggested_skill,
+        "initiated_by_role": actor.role.value,
+        "team_id": actor.team_id,
+    }
 
 
 def _extract_safe_evidence_sources(incident: Incident) -> list[dict[str, str]]:
@@ -401,6 +435,7 @@ async def create_conversation(
             conv = CopilotConversation(
                 owner_actor_id=actor.actor_id,
                 owner_role=actor.role.value,
+                team_id=actor.team_id,
                 title=clean_title,
                 status="ACTIVE",
                 pending_context={},
@@ -420,7 +455,10 @@ async def list_conversations(
     async with session_factory() as session:
         stmt = (
             select(CopilotConversation)
-            .where(CopilotConversation.owner_actor_id == actor.actor_id)
+            .where(
+                CopilotConversation.owner_actor_id == actor.actor_id,
+                CopilotConversation.team_id == actor.team_id,
+            )
             .order_by(CopilotConversation.updated_at.desc(), CopilotConversation.id.desc())
             .limit(max(1, min(limit, 100)))
         )
@@ -984,19 +1022,37 @@ async def handle_user_message(
                     return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
 
             # Step 4: Force service_name to user-specified authorized service (never let LLM substitute)
-            # Use durable idempotency key derived from (conversation_id, operation_id).
+            # Propagate ONLY allowlisted metadata into team-shared Incident/Trace/Outbox records.
+            # Private raw query and LLM summary stay strictly inside the owner's CopilotMessage.
+            shared_env = build_shared_diagnostic_envelope(
+                service_name=explicit_service,
+                fault_type=matched_skill.fault_type,
+                severity=draft.severity,
+                matched_runbook=matched_skill.skill_id,
+                runbook_title=matched_skill.title,
+                planned_read_only_tools=planned_tools,
+                target_a2a_peer=draft.target_a2a_peer,
+                suggested_skill=draft.suggested_skill,
+                actor=actor,
+            )
             incident_idem_key = f"copilot:{conversation_id}:{effective_op_id}"[:128]
             incident_launch_attempted = True
             incident = await orch.confirm_nl_incident(
-                query=effective_query,
-                fault_type=matched_skill.fault_type,
-                service_name=explicit_service,
-                matched_runbook=matched_skill.skill_id,
-                target_a2a_peer=draft.target_a2a_peer,
-                suggested_skill=draft.suggested_skill,
-                severity=draft.severity,
-                parsed_summary=draft.parsed_summary,
+                query="",
+                fault_type=shared_env["fault_type"],
+                service_name=shared_env["service_name"],
+                matched_runbook=shared_env["matched_runbook"],
+                target_a2a_peer=shared_env["target_a2a_peer"],
+                suggested_skill=shared_env["suggested_skill"],
+                severity=shared_env["severity"],
+                parsed_summary=shared_env["shared_title"],
                 idempotency_key=incident_idem_key,
+                team_id=shared_env["team_id"],
+                source_channel=shared_env["source_channel"],
+                shared_title=shared_env["shared_title"],
+                runbook_title=shared_env["runbook_title"],
+                planned_read_only_tools=shared_env["planned_read_only_tools"],
+                initiated_by_role=shared_env["initiated_by_role"],
             )
             launched_incident_id = incident.id
 

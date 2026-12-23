@@ -212,6 +212,7 @@ class AIOpsOrchestrator:
         service_name: str | None = None,
         alert_payload: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
+        team_id: str = "default-sre-team",
     ) -> Incident:
         skill = self.skill_registry.match_for_fault(fault_type)
         resolved_severity = severity or (skill.default_severity if skill else "P1")
@@ -243,6 +244,7 @@ class AIOpsOrchestrator:
                     title=resolved_title,
                     severity=resolved_severity,
                     service_name=resolved_service,
+                    team_id=team_id,
                     fault_type=fault_type,
                     status="OPEN",
                     alert_payload=payload,
@@ -292,18 +294,68 @@ class AIOpsOrchestrator:
         severity: str,
         parsed_summary: str,
         idempotency_key: str | None = None,
+        team_id: str = "default-sre-team",
+        source_channel: str = "natural_language",
+        shared_title: str | None = None,
+        runbook_title: str | None = None,
+        planned_read_only_tools: list[str] | None = None,
+        initiated_by_role: str | None = None,
     ) -> Incident:
-        """Confirm a parsed natural-language troubleshooting draft and launch the pipeline."""
-        resolved_title = f"[{severity}] {parsed_summary[:180]}"
-        payload: dict[str, Any] = {
-            "source": "natural_language",
-            "nl_query": query,
-            "fault_type": fault_type,
-            "service_name": service_name,
-            "matched_runbook": matched_runbook,
-            "target_a2a_peer": target_a2a_peer,
-            "suggested_skill": suggested_skill,
-        }
+        """Confirm a parsed natural-language troubleshooting draft and launch the pipeline.
+
+        When `source_channel == 'copilot_readonly'`, strictly stores an allowlisted diagnostic
+        envelope in shared Incident/Trace/Outbox records — NEVER raw private user queries,
+        PII, or free-form LLM summary text derived from private chat history.
+        """
+        is_copilot_private = source_channel == "copilot_readonly"
+        if is_copilot_private:
+            resolved_title = (
+                shared_title
+                or f"[{severity}] {runbook_title or matched_runbook} on {service_name} ({fault_type})"
+            )[:180]
+            payload: dict[str, Any] = {
+                "source": "copilot_readonly",
+                "fault_type": fault_type,
+                "service_name": service_name,
+                "severity": severity,
+                "matched_runbook": matched_runbook,
+                "runbook_title": runbook_title or matched_runbook,
+                "planned_read_only_tools": list(planned_read_only_tools or []),
+                "target_a2a_peer": target_a2a_peer,
+                "suggested_skill": suggested_skill,
+                "initiated_by_role": initiated_by_role or "UNKNOWN",
+                "team_id": team_id,
+            }
+            nl_intent_bb: dict[str, Any] = dict(payload)
+            trace_confirmed_summary = (
+                f"Copilot read-only diagnostic launched -> Runbook `{matched_runbook}` "
+                f"(service={service_name}, peer={target_a2a_peer or 'auto'})"
+            )
+            trace_alert_summary = f"Shared diagnostic incident created: {resolved_title}"
+        else:
+            resolved_title = f"[{severity}] {parsed_summary[:180]}"
+            payload = {
+                "source": "natural_language",
+                "nl_query": query,
+                "fault_type": fault_type,
+                "service_name": service_name,
+                "matched_runbook": matched_runbook,
+                "target_a2a_peer": target_a2a_peer,
+                "suggested_skill": suggested_skill,
+            }
+            nl_intent_bb = {
+                "query": query,
+                "matched_runbook": matched_runbook,
+                "target_a2a_peer": target_a2a_peer,
+                "suggested_skill": suggested_skill,
+                "parsed_summary": parsed_summary,
+            }
+            trace_confirmed_summary = (
+                f"User confirmed NL intent -> Runbook `{matched_runbook}` "
+                f"(peer={target_a2a_peer or 'auto'})"
+            )
+            trace_alert_summary = f"NL fault incident created: {resolved_title}"
+
         pending_events: list[TraceEvent] = []
         created_new = False
         async with self.session_factory() as session:
@@ -327,6 +379,7 @@ class AIOpsOrchestrator:
                     title=resolved_title,
                     severity=severity,
                     service_name=service_name,
+                    team_id=team_id,
                     fault_type=fault_type,
                     status="OPEN",
                     alert_payload=payload,
@@ -334,13 +387,7 @@ class AIOpsOrchestrator:
                         "stage": "OPEN",
                         "evidence": {},
                         "_trace_context": trace_ctx,
-                        "nl_intent": {
-                            "query": query,
-                            "matched_runbook": matched_runbook,
-                            "target_a2a_peer": target_a2a_peer,
-                            "suggested_skill": suggested_skill,
-                            "parsed_summary": parsed_summary,
-                        },
+                        "nl_intent": nl_intent_bb,
                     },
                 )
                 session.add(incident)
@@ -353,8 +400,12 @@ class AIOpsOrchestrator:
                         agent_role="SYSTEM",
                         event_type="ALERT_INJECTED",
                         risk_tier="NONE",
-                        summary=f"NL fault incident created: {resolved_title}",
-                        payload={"fault_type": fault_type, "service_name": service_name},
+                        summary=trace_alert_summary,
+                        payload={
+                            "fault_type": fault_type,
+                            "service_name": service_name,
+                            "source": payload["source"],
+                        },
                     )
                 )
                 pending_events.append(
@@ -364,7 +415,7 @@ class AIOpsOrchestrator:
                         agent_role="SYSTEM",
                         event_type="NL_INCIDENT_CONFIRMED",
                         risk_tier="NONE",
-                        summary=f"User confirmed NL intent -> Runbook `{matched_runbook}` (peer={target_a2a_peer or 'auto'})",
+                        summary=trace_confirmed_summary,
                         payload=payload,
                     )
                 )
@@ -376,7 +427,7 @@ class AIOpsOrchestrator:
                         action_type="ORCHESTRATE",
                         status="QUEUED",
                         input_payload=inject_trace_context(
-                            {"fault_type": fault_type, "source": "natural_language"}
+                            {"fault_type": fault_type, "source": payload["source"]}
                         ),
                     )
                 )

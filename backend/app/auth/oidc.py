@@ -258,4 +258,6 @@ class OIDCAuthProvider:
         actor_id = str(
             claims.get("preferred_username") or claims.get("email") or claims.get("sub")
         ).strip()
-        return Actor(actor_id=actor_id, role=role)
+        raw_team = claims.get("team_id") or claims.get("tenant_id") or "default-sre-team"
+        team_id = str(raw_team).strip()[:64] or "default-sre-team"
+        return Actor(actor_id=actor_id, role=role, team_id=team_id)

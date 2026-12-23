@@ -134,9 +134,12 @@ async def list_incidents(
     *,
     fault_type: str | None = None,
     blackboard_contains: dict[str, Any] | None = None,
+    team_id: str | None = None,
     limit: int = 50,
 ) -> list[Incident]:
     stmt = select(Incident).order_by(Incident.created_at.desc()).limit(limit)
+    if team_id is not None:
+        stmt = stmt.where(Incident.team_id == team_id)
     if fault_type:
         stmt = stmt.where(Incident.fault_type == fault_type)
     if blackboard_contains:
@@ -172,13 +175,16 @@ async def list_trace_events(
 
 
 async def list_trajectories(
-    session: AsyncSession, limit: int = 50
+    session: AsyncSession,
+    *,
+    team_id: str | None = None,
+    limit: int = 50,
 ) -> list[IncidentTrajectory]:
-    stmt = (
-        select(IncidentTrajectory)
-        .order_by(IncidentTrajectory.created_at.desc())
-        .limit(limit)
-    )
+    stmt = select(IncidentTrajectory).order_by(IncidentTrajectory.created_at.desc()).limit(limit)
+    if team_id is not None:
+        stmt = stmt.join(Incident, Incident.id == IncidentTrajectory.incident_id).where(
+            Incident.team_id == team_id
+        )
     result = await session.execute(stmt)
     return list(result.scalars().all())
 

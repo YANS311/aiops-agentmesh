@@ -556,6 +556,38 @@ async def get_skills(
     ]
 
 
+def _assert_incident_team_access(incident_team_id: str, actor: Actor) -> None:
+    """Enforce single-team shared Incident boundary (fail-closed HTTP 403 cross-team)."""
+    if incident_team_id != actor.team_id:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+        logger.warning(
+            "Cross-team access blocked: actor=%s actor_team=%s resource_team=%s",
+            actor.actor_id,
+            actor.team_id,
+            incident_team_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "CROSS_TEAM_ACCESS_DENIED",
+                "message": "Access denied: resource belongs to another team.",
+            },
+        )
+
+
+async def _ensure_incident_team_or_404(
+    session_factory: Any, incident_id: UUID, actor: Actor
+) -> str:
+    async with session_factory() as session:
+        team_id = (
+            await session.execute(select(Incident.team_id).where(Incident.id == incident_id))
+        ).scalar_one_or_none()
+    if team_id is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    _assert_incident_team_access(str(team_id), actor)
+    return str(team_id)
+
+
 @router.post("/incidents/inject", response_model=IncidentSummaryOut, status_code=status.HTTP_201_CREATED)
 async def inject_incident(
     body: InjectIncidentRequest,
@@ -579,6 +611,7 @@ async def inject_incident(
         service_name=body.service_name,
         alert_payload=body.alert_payload,
         idempotency_key=body.idempotency_key,
+        team_id=actor.team_id,
     )
     return IncidentSummaryOut.model_validate(incident)
 
@@ -629,6 +662,7 @@ async def confirm_nl_incident_intent(
         suggested_skill=body.suggested_skill,
         severity=body.severity,
         parsed_summary=body.parsed_summary,
+        team_id=actor.team_id,
     )
     return IncidentSummaryOut.model_validate(incident)
 
@@ -840,7 +874,10 @@ async def get_incidents(
 
     async with request.app.state.session_factory() as session:
         rows = await list_incidents(
-            session, fault_type=fault_type, blackboard_contains=parsed_bb
+            session,
+            fault_type=fault_type,
+            blackboard_contains=parsed_bb,
+            team_id=actor.team_id,
         )
     return [IncidentSummaryOut.model_validate(r) for r in rows]
 
@@ -865,7 +902,7 @@ async def get_incidents_paged(
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
     _actor: Actor = Depends(require_authenticated),
 ) -> PaginatedResponse[IncidentSummaryOut]:
-    stmt = select(Incident)
+    stmt = select(Incident).where(Incident.team_id == _actor.team_id)
     if status_filter and status_filter.strip():
         stmt = stmt.where(Incident.status == status_filter.strip())
     if fault_type and fault_type.strip():
@@ -910,7 +947,11 @@ async def get_traces_paged(
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
     _actor: Actor = Depends(require_authenticated),
 ) -> PaginatedResponse[TraceEventOut]:
-    stmt = select(TraceEvent)
+    stmt = (
+        select(TraceEvent)
+        .join(Incident, Incident.id == TraceEvent.incident_id)
+        .where(Incident.team_id == _actor.team_id)
+    )
     if incident_id is not None:
         stmt = stmt.where(TraceEvent.incident_id == incident_id)
     if event_type and event_type.strip():
@@ -953,6 +994,7 @@ async def get_incident_detail(
         incident = await get_incident_full(session, incident_id)
     if incident is None:
         raise HTTPException(status_code=404, detail="Incident not found")
+    _assert_incident_team_access(incident.team_id, actor)
     return IncidentDetailOut.model_validate(incident)
 
 
@@ -963,12 +1005,8 @@ async def get_incident_traces(
     after_id: int = Query(default=0, ge=0),
     actor: Actor = Depends(require_authenticated),
 ) -> list[TraceEventOut]:
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     async with request.app.state.session_factory() as session:
-        exists = (
-            await session.execute(select(Incident.id).where(Incident.id == incident_id))
-        ).scalar_one_or_none()
-        if exists is None:
-            raise HTTPException(status_code=404, detail="Incident not found")
         traces = await list_trace_events(session, incident_id, after_id=after_id)
     return [TraceEventOut.model_validate(t) for t in traces]
 
@@ -983,12 +1021,7 @@ async def stream_incident_events(
     session_factory = request.app.state.session_factory
     redis_bus = request.app.state.redis_bus
 
-    async with session_factory() as session:
-        exists = (
-            await session.execute(select(Incident.id).where(Incident.id == incident_id))
-        ).scalar_one_or_none()
-        if exists is None:
-            raise HTTPException(status_code=404, detail="Incident not found")
+    await _ensure_incident_team_or_404(session_factory, incident_id, actor)
 
     header_last_id = request.headers.get("last-event-id")
     parsed_header_id = int(header_last_id) if header_last_id and header_last_id.isdigit() else 0
@@ -1141,6 +1174,7 @@ async def approve_incident(
     actor: Actor = Depends(require_sre_approver),
 ) -> IncidentDetailOut:
     orch = _get_orchestrator(request)
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     try:
         incident = await orch.approve_remediation(
             incident_id,
@@ -1183,6 +1217,7 @@ async def reject_incident(
     actor: Actor = Depends(require_sre_approver),
 ) -> IncidentDetailOut:
     orch = _get_orchestrator(request)
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     try:
         incident = await orch.reject_remediation(
             incident_id,
@@ -1224,6 +1259,7 @@ async def execute_incident_remediation(
     actor: Actor = Depends(require_sre_approver),
 ) -> IncidentDetailOut:
     orch = _get_orchestrator(request)
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     try:
         incident = await orch.execute_remediation_direct(
             incident_id,
@@ -1270,7 +1306,7 @@ async def get_trajectories(
     actor: Actor = Depends(require_authenticated),
 ) -> list[TrajectoryOut]:
     async with request.app.state.session_factory() as session:
-        rows = await list_trajectories(session)
+        rows = await list_trajectories(session, team_id=actor.team_id)
     return [TrajectoryOut.model_validate(r) for r in rows]
 
 
@@ -1280,6 +1316,7 @@ async def get_trajectory(
     request: Request,
     actor: Actor = Depends(require_authenticated),
 ) -> TrajectoryOut:
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     async with request.app.state.session_factory() as session:
         row = await get_trajectory_by_incident(session, incident_id)
     if row is None:
@@ -1301,6 +1338,7 @@ async def get_incident_observability(
         ).scalar_one_or_none()
     if incident is None:
         raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    _assert_incident_team_access(incident.team_id, actor)
 
     trace_ctx = (incident.blackboard or {}).get("_trace_context")
     traceparent = trace_ctx.get("traceparent") if isinstance(trace_ctx, dict) else None

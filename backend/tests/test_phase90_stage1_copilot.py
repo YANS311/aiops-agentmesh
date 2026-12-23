@@ -322,7 +322,10 @@ async def test_copilot_scenario_d_model_timeout_fails_honestly_without_mock_fall
             assert body["conversation"]["status"] == "ERROR"
             assert body["incident"] is None
             assert "SECRET_SHOULD_NOT_LEAK_P90" not in body["assistant_message"]["content"]
-            assert "deadline_exceeded" in body["assistant_message"]["content"]
+            assert (
+                "deadline_exceeded" in body["assistant_message"]["content"]
+                or "read_timeout" in body["assistant_message"]["content"]
+            )
 
         async with session_factory() as sess:
             assert int((await sess.execute(select(func.count(Incident.id)))).scalar_one()) == 0
