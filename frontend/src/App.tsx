@@ -131,7 +131,16 @@ export default function App() {
   const [approvalComment, setApprovalComment] = useState<string>(
     '已核对只读诊断证据，确认安全并放行执行。'
   );
-  const [activeRole, setActiveRole] = useState<RoleType>('VIEWER');
+  const [activeRole, setActiveRole] = useState<RoleType>(() => {
+    if (typeof window === 'undefined') return 'VIEWER';
+    const saved = window.sessionStorage.getItem('aiops_active_role');
+    return saved === 'SRE_APPROVER' || saved === 'VIEWER' ? saved : 'VIEWER';
+  });
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.setItem('aiops_active_role', activeRole);
+    }
+  }, [activeRole]);
   const [actorInfo, setActorInfo] = useState<ActorInfo | null>(null);
   const [rbacBanner, setRbacBanner] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
@@ -648,6 +657,7 @@ export default function App() {
                   activeRole={activeRole}
                   actorInfo={actorInfo}
                   onOpenTokenModal={openTokenModal}
+                  onSwitchRole={(role) => setActiveRole(role)}
                   onOpenIncidentForApproval={(incId) => {
                     setSelectedId(incId);
                     void refreshListAndDetail(incId);

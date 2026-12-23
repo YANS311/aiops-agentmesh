@@ -32,6 +32,13 @@ import {
 import type { ActorInfo, ConsensusReport, RoleType, TraceEvent } from '../types';
 import { CopilotSessionController, isAbortError } from '../copilot/sessionGuard';
 import { SubmitDeduplicator } from '../copilot/idempotency';
+import {
+  SSE_STATUS_LABEL,
+  isIncidentStreamingActive,
+  resolveInitialConversationSelection,
+  transitionSseStatus,
+  type SseStatus,
+} from '../copilot/sseLifecycle';
 
 const LAST_CONV_STORAGE_KEY = 'aiops_copilot_last_conversation_id';
 
@@ -63,6 +70,7 @@ interface CopilotPageProps {
   activeRole: RoleType;
   actorInfo: ActorInfo | null;
   onOpenTokenModal: () => void;
+  onSwitchRole?: (role: RoleType) => void;
   onOpenIncidentForApproval: (incidentId: string) => void;
 }
 
@@ -88,6 +96,7 @@ export function CopilotPage({
   activeRole,
   actorInfo,
   onOpenTokenModal,
+  onSwitchRole,
   onOpenIncidentForApproval,
 }: CopilotPageProps) {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -100,8 +109,10 @@ export function CopilotPage({
   const [sending, setSending] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [sseConnected, setSseConnected] = useState<boolean>(false);
+  const [sseStatus, setSseStatus] = useState<SseStatus>('synced');
+  const [preservedUrlConvId, setPreservedUrlConvId] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const maxTraceIdRef = useRef<number>(0);
   const sessionCtrlRef = useRef<CopilotSessionController | null>(null);
   if (sessionCtrlRef.current === null) {
     sessionCtrlRef.current = new CopilotSessionController(activeRole);
@@ -125,8 +136,10 @@ export function CopilotPage({
       if (!ctrl) return;
       const { snapshot: snap, signal } = ctrl.beginContextSwitch(convId, activeRole);
       setActiveConvId(convId);
+      setPreservedUrlConvId(null);
       setDetail(null);
       setTraces([]);
+      maxTraceIdRef.current = 0;
       setLoading(true);
       setErrorMsg(null);
       setSearchParams({ conversation: convId }, { replace: true });
@@ -181,18 +194,30 @@ export function CopilotPage({
 
       const urlId = searchParams.get('conversation');
       const storedId = localStorage.getItem(LAST_CONV_STORAGE_KEY);
-      const preferred =
-        (urlId && list.some((c) => c.id === urlId) ? urlId : null) ??
-        (storedId && list.some((c) => c.id === storedId) ? storedId : null) ??
-        list[0]?.id ??
-        null;
+      const selection = resolveInitialConversationSelection({
+        urlConvId: urlId,
+        storedConvId: storedId,
+        ownedConvIds: list.map((c) => c.id),
+      });
 
-      if (preferred) {
-        await selectConversation(preferred);
+      if (selection.mode === 'identity_recovery_required') {
+        // NEVER silently switch to another user's conversation or overwrite the URL!
+        setPreservedUrlConvId(selection.preservedUrlConvId);
+        setActiveConvId(null);
+        setDetail(null);
+        setTraces([]);
+        maxTraceIdRef.current = 0;
+        return;
+      }
+
+      setPreservedUrlConvId(null);
+      if (selection.mode === 'load') {
+        await selectConversation(selection.convId);
       } else {
         setActiveConvId(null);
         setDetail(null);
         setTraces([]);
+        maxTraceIdRef.current = 0;
       }
     } catch (err) {
       if (isAbortError(err) || ctrl.isStale(snap)) return;
@@ -205,39 +230,46 @@ export function CopilotPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, activeRole]);
 
+  // Track latest trace ID in a ref so SSE re-mounts never replay from 0
+  useEffect(() => {
+    let maxId = 0;
+    for (const t of traces) {
+      if (t.id > maxId) maxId = t.id;
+    }
+    maxTraceIdRef.current = maxId;
+  }, [traces]);
+
+  const isStreamingActive = isIncidentStreamingActive(
+    detail?.active_incident_id,
+    detail?.incident?.status
+  );
+
   // Subscribe to SSE for linked active Incident (reuses battle-tested NET-02 SSE client)
+  // Depends on `isStreamingActive` (NOT raw intermediate status) so OPEN -> TRIAGING -> DIAGNOSING
+  // keeps one continuous SSE connection without teardown/reopen churn.
   useEffect(() => {
     const ctrl = sessionCtrlRef.current;
     const incId = detail?.active_incident_id;
-    const incStatus = detail?.incident?.status;
-    if (!ctrl || !incId || !token || !activeConvId || detail?.id !== activeConvId) {
-      setSseConnected(false);
-      return;
-    }
-    if (
-      incStatus &&
-      ['PENDING_APPROVAL', 'NEEDS_HUMAN_REVIEW', 'RESOLVED', 'REJECTED', 'FAILED'].includes(
-        incStatus
-      )
-    ) {
-      setSseConnected(false);
+    if (!ctrl || !incId || !token || !activeConvId || detail?.id !== activeConvId || !isStreamingActive) {
+      setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
       return;
     }
 
     const sseSnap = ctrl.snapshot();
     if (sseSnap.activeConvId !== activeConvId || sseSnap.activeRole !== activeRole) {
-      setSseConnected(false);
+      setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
       return;
     }
 
     let cancelled = false;
     const syncAbort = ctrl.trackAbortController('sync');
-    setSseConnected(true);
+    setSseStatus((prev) => transitionSseStatus(prev, 'subscribe_started'));
     const unsub = subscribeIncidentEvents(
       incId,
       token,
       (ev) => {
         if (cancelled || ctrl.isStale(sseSnap) || ev.incident_id !== incId) return;
+        if (ev.id > maxTraceIdRef.current) maxTraceIdRef.current = ev.id;
         setTraces((prev) => {
           if (prev.some((t) => t.id === ev.id)) return prev;
           return [...prev, ev].sort((a, b) => a.id - b.id);
@@ -268,7 +300,7 @@ export function CopilotPage({
       },
       () => {
         if (cancelled || ctrl.isStale(sseSnap)) return;
-        setSseConnected(false);
+        setSseStatus((prev) => transitionSseStatus(prev, 'stream_completed'));
         void syncCopilotConversation(activeConvId, token, syncAbort.signal)
           .then((updated) => {
             if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
@@ -285,17 +317,19 @@ export function CopilotPage({
       },
       () => {
         if (cancelled || ctrl.isStale(sseSnap)) return;
-        setSseConnected(false);
-      }
+        // Explicitly surface degraded REST polling fallback (never show '已同步')
+        setSseStatus((prev) => transitionSseStatus(prev, 'sse_error_fallback_polling'));
+      },
+      { initialLastEventId: maxTraceIdRef.current }
     );
 
     return () => {
       cancelled = true;
       syncAbort.abort();
       unsub();
-      setSseConnected(false);
+      setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
     };
-  }, [detail?.id, detail?.active_incident_id, detail?.incident?.status, token, activeConvId, activeRole]);
+  }, [detail?.id, detail?.active_incident_id, isStreamingActive, token, activeConvId, activeRole]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -546,6 +580,52 @@ export function CopilotPage({
           )}
         </div>
 
+        {preservedUrlConvId && (
+          <div
+            data-testid="copilot-identity-recovery-banner"
+            className="mx-4 mt-3 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-2.5 text-xs text-amber-100 space-y-2"
+          >
+            <div className="font-semibold flex items-center gap-1.5">
+              <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0" />
+              需要恢复身份以访问原会话（已保留 URL）
+            </div>
+            <div className="text-[11px] text-amber-100/90 leading-relaxed">
+              当前身份（<span className="font-mono">{activeRole}</span>）无权访问会话{' '}
+              <span className="font-mono break-all">{preservedUrlConvId}</span>
+              。为防止静默串线，系统未自动跳转至其他会话。
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {onSwitchRole && (
+                <button
+                  type="button"
+                  data-testid="copilot-recovery-switch-role-btn"
+                  onClick={() => onSwitchRole(activeRole === 'VIEWER' ? 'SRE_APPROVER' : 'VIEWER')}
+                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                >
+                  切换至 {activeRole === 'VIEWER' ? 'SRE_APPROVER' : 'VIEWER'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenTokenModal}
+                className="px-2.5 py-1 rounded border border-amber-400/50 bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 text-[11px] font-semibold cursor-pointer"
+              >
+                认证配置
+              </button>
+              {conversations.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="copilot-recovery-open-own-btn"
+                  onClick={() => void selectConversation(conversations[0].id)}
+                  className="px-2.5 py-1 rounded border border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] cursor-pointer"
+                >
+                  打开我的最新会话
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="mx-4 mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200 flex items-center justify-between gap-2">
             <span>{errorMsg}</span>
@@ -699,13 +779,16 @@ export function CopilotPage({
               Agent 可观测性
             </h2>
             <span
+              data-testid="copilot-sse-status"
               className={`text-[10px] px-2 py-0.5 rounded-full border ${
-                sseConnected
+                sseStatus === 'live'
                   ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                  : 'bg-slate-800 text-slate-400 border-slate-700'
+                  : sseStatus === 'polling'
+                    ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
               }`}
             >
-              {sseConnected ? 'SSE 实时订阅中' : '已同步'}
+              {SSE_STATUS_LABEL[sseStatus]}
             </span>
           </div>
 
