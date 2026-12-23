@@ -30,6 +30,7 @@ import {
   type CopilotMessage,
 } from '../api/copilot';
 import type { ActorInfo, ConsensusReport, RoleType, TraceEvent } from '../types';
+import { CopilotSessionController, isAbortError } from '../copilot/sessionGuard';
 
 const LAST_CONV_STORAGE_KEY = 'aiops_copilot_last_conversation_id';
 
@@ -100,41 +101,79 @@ export function CopilotPage({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sseConnected, setSseConnected] = useState<boolean>(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const sessionCtrlRef = useRef<CopilotSessionController | null>(null);
+  if (sessionCtrlRef.current === null) {
+    sessionCtrlRef.current = new CopilotSessionController(activeRole);
+  }
+
+  useEffect(() => {
+    const ctrl = new CopilotSessionController(activeRole);
+    sessionCtrlRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+    };
+    // Dispose only on unmount; role switches update the same controller cleanly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const selectConversation = useCallback(
     async (convId: string) => {
       if (!token) return;
+      const ctrl = sessionCtrlRef.current;
+      if (!ctrl) return;
+      const { snapshot: snap, signal } = ctrl.beginContextSwitch(convId, activeRole);
+      setActiveConvId(convId);
+      setDetail(null);
+      setTraces([]);
       setLoading(true);
       setErrorMsg(null);
+      setSearchParams({ conversation: convId }, { replace: true });
+      localStorage.setItem(LAST_CONV_STORAGE_KEY, convId);
       try {
-        const d = await getCopilotConversation(convId, token);
-        setActiveConvId(convId);
+        const d = await getCopilotConversation(convId, token, signal);
+        if (ctrl.isStale(snap)) return;
         setDetail(d);
-        setSearchParams({ conversation: convId }, { replace: true });
-        localStorage.setItem(LAST_CONV_STORAGE_KEY, convId);
         if (d.active_incident_id) {
-          const hist = await fetchCopilotIncidentTraces(d.active_incident_id, token, 0).catch(() => []);
+          const traceAbort = ctrl.trackAbortController('traces');
+          const hist = await fetchCopilotIncidentTraces(
+            d.active_incident_id,
+            token,
+            0,
+            traceAbort.signal
+          ).catch(() => []);
+          if (ctrl.isStale(snap)) return;
           setTraces(hist);
         } else {
           setTraces([]);
         }
       } catch (err) {
+        if (isAbortError(err) || ctrl.isStale(snap)) return;
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (!ctrl.isStale(snap)) {
+          setLoading(false);
+        }
       }
     },
-    [token, setSearchParams]
+    [token, activeRole, setSearchParams]
   );
 
   const loadInitial = useCallback(async () => {
     if (!token) return;
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+    const { snapshot: snap, signal } = ctrl.beginContextSwitch(null, activeRole);
+    setActiveConvId(null);
+    setDetail(null);
+    setTraces([]);
+    setConversations([]);
     setErrorMsg(null);
     try {
       const [caps, list] = await Promise.all([
-        fetchCopilotCapabilities(token),
-        listCopilotConversations(token),
+        fetchCopilotCapabilities(token, signal),
+        listCopilotConversations(token, signal),
       ]);
+      if (ctrl.isStale(snap)) return;
       setCapabilities(caps);
       setConversations(list);
 
@@ -154,20 +193,22 @@ export function CopilotPage({
         setTraces([]);
       }
     } catch (err) {
+      if (isAbortError(err) || ctrl.isStale(snap)) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, [token, searchParams, selectConversation]);
+  }, [token, activeRole, searchParams, selectConversation]);
 
   useEffect(() => {
     void loadInitial();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, [token, activeRole]);
 
   // Subscribe to SSE for linked active Incident (reuses battle-tested NET-02 SSE client)
   useEffect(() => {
+    const ctrl = sessionCtrlRef.current;
     const incId = detail?.active_incident_id;
     const incStatus = detail?.incident?.status;
-    if (!incId || !token || !activeConvId) {
+    if (!ctrl || !incId || !token || !activeConvId || detail?.id !== activeConvId) {
       setSseConnected(false);
       return;
     }
@@ -181,11 +222,20 @@ export function CopilotPage({
       return;
     }
 
+    const sseSnap = ctrl.snapshot();
+    if (sseSnap.activeConvId !== activeConvId || sseSnap.activeRole !== activeRole) {
+      setSseConnected(false);
+      return;
+    }
+
+    let cancelled = false;
+    const syncAbort = ctrl.trackAbortController('sync');
     setSseConnected(true);
     const unsub = subscribeIncidentEvents(
       incId,
       token,
       (ev) => {
+        if (cancelled || ctrl.isStale(sseSnap) || ev.incident_id !== incId) return;
         setTraces((prev) => {
           if (prev.some((t) => t.id === ev.id)) return prev;
           return [...prev, ev].sort((a, b) => a.id - b.id);
@@ -199,8 +249,9 @@ export function CopilotPage({
             'INCIDENT_RESOLVED',
           ].includes(ev.event_type)
         ) {
-          void syncCopilotConversation(activeConvId, token)
+          void syncCopilotConversation(activeConvId, token, syncAbort.signal)
             .then((updated) => {
+              if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
               setDetail(updated);
               setConversations((prev) =>
                 prev.map((c) =>
@@ -214,9 +265,11 @@ export function CopilotPage({
         }
       },
       () => {
+        if (cancelled || ctrl.isStale(sseSnap)) return;
         setSseConnected(false);
-        void syncCopilotConversation(activeConvId, token)
+        void syncCopilotConversation(activeConvId, token, syncAbort.signal)
           .then((updated) => {
+            if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
             setDetail(updated);
             setConversations((prev) =>
               prev.map((c) =>
@@ -229,15 +282,18 @@ export function CopilotPage({
           .catch(() => {});
       },
       () => {
+        if (cancelled || ctrl.isStale(sseSnap)) return;
         setSseConnected(false);
       }
     );
 
     return () => {
+      cancelled = true;
+      syncAbort.abort();
       unsub();
       setSseConnected(false);
     };
-  }, [detail?.active_incident_id, detail?.incident?.status, token, activeConvId]);
+  }, [detail?.id, detail?.active_incident_id, detail?.incident?.status, token, activeConvId, activeRole]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -248,17 +304,27 @@ export function CopilotPage({
       onOpenTokenModal();
       return;
     }
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+    const roleAtStart = activeRole;
+    const createAbort = ctrl.trackAbortController('create');
     setErrorMsg(null);
     try {
-      const created = await createCopilotConversation(token);
-      setConversations((prev) => [created, ...prev]);
+      const created = await createCopilotConversation(token, undefined, createAbort.signal);
+      if (ctrl.isRoleStale(roleAtStart)) return;
+      const { snapshot: snap, signal } = ctrl.beginContextSwitch(created.id, roleAtStart);
+      setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
       setActiveConvId(created.id);
+      setDetail(null);
+      setTraces([]);
       setSearchParams({ conversation: created.id }, { replace: true });
       localStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
-      const fresh = await getCopilotConversation(created.id, token);
+      const fresh = await getCopilotConversation(created.id, token, signal);
+      if (ctrl.isStale(snap)) return;
       setDetail(fresh);
       setTraces([]);
     } catch (err) {
+      if (isAbortError(err) || ctrl.isRoleStale(roleAtStart)) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
@@ -270,49 +336,86 @@ export function CopilotPage({
       onOpenTokenModal();
       return;
     }
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+    const roleAtStart = activeRole;
     setSending(true);
     setErrorMsg(null);
+    let snap = ctrl.snapshot();
     try {
       let targetConvId = activeConvId;
       if (!targetConvId) {
-        const created = await createCopilotConversation(token);
+        const createAbort = ctrl.trackAbortController('create');
+        const created = await createCopilotConversation(token, undefined, createAbort.signal);
+        if (ctrl.isRoleStale(roleAtStart)) return;
         targetConvId = created.id;
-        setConversations((prev) => [created, ...prev]);
+        snap = ctrl.beginContextSwitch(created.id, roleAtStart).snapshot;
+        setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
         setActiveConvId(created.id);
         setSearchParams({ conversation: created.id }, { replace: true });
         localStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
+      } else if (snap.activeConvId !== targetConvId || snap.activeRole !== roleAtStart) {
+        snap = ctrl.beginContextSwitch(targetConvId, roleAtStart).snapshot;
       }
-      await sendCopilotMessage(targetConvId, cleaned, token);
+
+      const sendAbort = ctrl.trackAbortController('send');
+      await sendCopilotMessage(targetConvId, cleaned, token, sendAbort.signal);
+      if (ctrl.isStale(snap)) return;
       setInputText('');
+
+      const refreshAbort = ctrl.trackAbortController('refresh');
       const [updatedDetail, updatedList] = await Promise.all([
-        getCopilotConversation(targetConvId, token),
-        listCopilotConversations(token),
+        getCopilotConversation(targetConvId, token, refreshAbort.signal),
+        listCopilotConversations(token, refreshAbort.signal),
       ]);
+      if (ctrl.isStale(snap)) return;
       setDetail(updatedDetail);
       setConversations(updatedList);
       if (updatedDetail.active_incident_id) {
-        const hist = await fetchCopilotIncidentTraces(updatedDetail.active_incident_id, token, 0).catch(
-          () => []
-        );
+        const traceAbort = ctrl.trackAbortController('traces');
+        const hist = await fetchCopilotIncidentTraces(
+          updatedDetail.active_incident_id,
+          token,
+          0,
+          traceAbort.signal
+        ).catch(() => []);
+        if (ctrl.isStale(snap)) return;
         setTraces(hist);
       }
     } catch (err) {
+      if (isAbortError(err) || ctrl.isStale(snap)) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setSending(false);
+      if (!ctrl.isRoleStale(roleAtStart)) {
+        setSending(false);
+      }
     }
   };
 
   const handleManualSync = async () => {
     if (!activeConvId || !token) return;
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+    const snap = ctrl.snapshot();
+    if (snap.activeConvId !== activeConvId || snap.activeRole !== activeRole) return;
+    const syncAbort = ctrl.trackAbortController('manualSync');
     try {
-      const updated = await syncCopilotConversation(activeConvId, token);
+      const updated = await syncCopilotConversation(activeConvId, token, syncAbort.signal);
+      if (ctrl.isStale(snap)) return;
       setDetail(updated);
       if (updated.active_incident_id) {
-        const hist = await fetchCopilotIncidentTraces(updated.active_incident_id, token, 0).catch(() => []);
+        const traceAbort = ctrl.trackAbortController('traces');
+        const hist = await fetchCopilotIncidentTraces(
+          updated.active_incident_id,
+          token,
+          0,
+          traceAbort.signal
+        ).catch(() => []);
+        if (ctrl.isStale(snap)) return;
         setTraces(hist);
       }
     } catch (err) {
+      if (isAbortError(err) || ctrl.isStale(snap)) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
@@ -441,7 +544,7 @@ export function CopilotPage({
         )}
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
-          {loading && (
+          {loading && (!detail || detail.id !== activeConvId) && (
             <div className="text-xs text-slate-400 text-center py-6">正在恢复会话记录...</div>
           )}
 
