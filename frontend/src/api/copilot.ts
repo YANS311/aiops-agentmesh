@@ -63,6 +63,9 @@ export interface CopilotTurnResponse {
   user_message: CopilotMessage;
   assistant_message: CopilotMessage;
   incident?: IncidentSummary | null;
+  operation_id?: string | null;
+  operation_status?: string;
+  idempotent_replay?: boolean;
 }
 
 function copilotHeaders(token: string, jsonContent = false): Record<string, string> {
@@ -100,38 +103,50 @@ async function parseCopilotResponse<T>(resp: Response): Promise<T> {
   return resp.json() as Promise<T>;
 }
 
-export async function fetchCopilotCapabilities(token: string): Promise<CopilotCapabilities> {
+export async function fetchCopilotCapabilities(
+  token: string,
+  signal?: AbortSignal
+): Promise<CopilotCapabilities> {
   const resp = await fetch('/api/v1/copilot/capabilities', {
     headers: copilotHeaders(token),
+    signal,
   });
   return parseCopilotResponse<CopilotCapabilities>(resp);
 }
 
-export async function listCopilotConversations(token: string): Promise<CopilotConversationSummary[]> {
+export async function listCopilotConversations(
+  token: string,
+  signal?: AbortSignal
+): Promise<CopilotConversationSummary[]> {
   const resp = await fetch('/api/v1/copilot/conversations', {
     headers: copilotHeaders(token),
+    signal,
   });
   return parseCopilotResponse<CopilotConversationSummary[]>(resp);
 }
 
 export async function createCopilotConversation(
   token: string,
-  title?: string
+  title?: string,
+  signal?: AbortSignal
 ): Promise<CopilotConversationSummary> {
   const resp = await fetch('/api/v1/copilot/conversations', {
     method: 'POST',
     headers: copilotHeaders(token, true),
     body: JSON.stringify({ title: title ?? null }),
+    signal,
   });
   return parseCopilotResponse<CopilotConversationSummary>(resp);
 }
 
 export async function getCopilotConversation(
   conversationId: string,
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<CopilotConversationDetail> {
   const resp = await fetch(`/api/v1/copilot/conversations/${encodeURIComponent(conversationId)}`, {
     headers: copilotHeaders(token),
+    signal,
   });
   return parseCopilotResponse<CopilotConversationDetail>(resp);
 }
@@ -139,14 +154,21 @@ export async function getCopilotConversation(
 export async function sendCopilotMessage(
   conversationId: string,
   content: string,
-  token: string
+  token: string,
+  signal?: AbortSignal,
+  operationId?: string
 ): Promise<CopilotTurnResponse> {
+  const headers = copilotHeaders(token, true);
+  if (operationId) {
+    headers['Idempotency-Key'] = operationId;
+  }
   const resp = await fetch(
     `/api/v1/copilot/conversations/${encodeURIComponent(conversationId)}/messages`,
     {
       method: 'POST',
-      headers: copilotHeaders(token, true),
-      body: JSON.stringify({ content }),
+      headers,
+      body: JSON.stringify({ content, operation_id: operationId ?? null }),
+      signal,
     }
   );
   return parseCopilotResponse<CopilotTurnResponse>(resp);
@@ -154,13 +176,15 @@ export async function sendCopilotMessage(
 
 export async function syncCopilotConversation(
   conversationId: string,
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<CopilotConversationDetail> {
   const resp = await fetch(
     `/api/v1/copilot/conversations/${encodeURIComponent(conversationId)}/sync`,
     {
       method: 'POST',
       headers: copilotHeaders(token),
+      signal,
     }
   );
   return parseCopilotResponse<CopilotConversationDetail>(resp);
@@ -169,12 +193,14 @@ export async function syncCopilotConversation(
 export async function fetchCopilotIncidentTraces(
   incidentId: string,
   token: string,
-  afterId = 0
+  afterId = 0,
+  signal?: AbortSignal
 ): Promise<TraceEvent[]> {
   const resp = await fetch(
     `/api/v1/incidents/${encodeURIComponent(incidentId)}/traces?after_id=${afterId}`,
     {
       headers: copilotHeaders(token),
+      signal,
     }
   );
   return parseCopilotResponse<TraceEvent[]>(resp);

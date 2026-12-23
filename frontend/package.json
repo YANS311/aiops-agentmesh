@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --test src/api.sse.test.ts",
+    "test": "node --test src/api.sse.test.ts src/copilot.session.test.ts src/copilot.idempotency.test.ts src/copilot.ux.test.ts",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },

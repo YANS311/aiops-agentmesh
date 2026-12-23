@@ -20,6 +20,7 @@ class Role(StrEnum):
 class Actor:
     actor_id: str
     role: Role
+    team_id: str = "default-sre-team"
 
 
 def resolve_actor_from_token(request: Request) -> Actor | None:

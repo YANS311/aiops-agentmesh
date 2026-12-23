@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -38,6 +39,13 @@ class Incident(Base):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     severity: Mapped[str] = mapped_column(String(32), nullable=False)
     service_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    team_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="default-sre-team",
+        server_default=text("'default-sre-team'"),
+        index=True,
+    )
     fault_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True, default="OPEN")
     alert_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
@@ -363,6 +371,13 @@ class CopilotConversation(Base):
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
     owner_actor_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     owner_role: Mapped[str] = mapped_column(String(32), nullable=False)
+    team_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="default-sre-team",
+        server_default=text("'default-sre-team'"),
+        index=True,
+    )
     title: Mapped[str] = mapped_column(
         String(255), nullable=False, default="新排障会话", server_default=text("'新排障会话'")
     )
@@ -424,4 +439,51 @@ class CopilotMessage(Base):
 
     __table_args__ = (
         Index("ix_copilot_messages_conv_id_id", "conversation_id", "id"),
+    )
+
+
+class CopilotMessageOperation(Base):
+    """Durable PostgreSQL idempotency record for Copilot message submissions (Phase 9.0 Stage 1.0.1)."""
+
+    __tablename__ = "copilot_message_operations"
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=False), primary_key=True)
+    conversation_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("copilot_conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    owner_actor_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    operation_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="IN_PROGRESS", server_default=text("'IN_PROGRESS'")
+    )
+    user_message_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("copilot_messages.id", ondelete="SET NULL"), nullable=True
+    )
+    assistant_message_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("copilot_messages.id", ondelete="SET NULL"), nullable=True
+    )
+    incident_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("incidents.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "conversation_id",
+            "owner_actor_id",
+            "operation_id",
+            name="uq_copilot_msg_ops_conv_actor_op",
+        ),
+        Index("ix_copilot_msg_ops_status_updated", "status", "updated_at"),
     )

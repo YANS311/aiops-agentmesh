@@ -30,6 +30,15 @@ import {
   type CopilotMessage,
 } from '../api/copilot';
 import type { ActorInfo, ConsensusReport, RoleType, TraceEvent } from '../types';
+import { CopilotSessionController, isAbortError } from '../copilot/sessionGuard';
+import { SubmitDeduplicator } from '../copilot/idempotency';
+import {
+  SSE_STATUS_LABEL,
+  isIncidentStreamingActive,
+  resolveInitialConversationSelection,
+  transitionSseStatus,
+  type SseStatus,
+} from '../copilot/sseLifecycle';
 
 const LAST_CONV_STORAGE_KEY = 'aiops_copilot_last_conversation_id';
 
@@ -61,6 +70,7 @@ interface CopilotPageProps {
   activeRole: RoleType;
   actorInfo: ActorInfo | null;
   onOpenTokenModal: () => void;
+  onSwitchRole?: (role: RoleType) => void;
   onOpenIncidentForApproval: (incidentId: string) => void;
 }
 
@@ -86,6 +96,7 @@ export function CopilotPage({
   activeRole,
   actorInfo,
   onOpenTokenModal,
+  onSwitchRole,
   onOpenIncidentForApproval,
 }: CopilotPageProps) {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -98,94 +109,167 @@ export function CopilotPage({
   const [sending, setSending] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [sseConnected, setSseConnected] = useState<boolean>(false);
+  const [sseStatus, setSseStatus] = useState<SseStatus>('synced');
+  const [preservedUrlConvId, setPreservedUrlConvId] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const maxTraceIdRef = useRef<number>(0);
+  const sessionCtrlRef = useRef<CopilotSessionController | null>(null);
+  if (sessionCtrlRef.current === null) {
+    sessionCtrlRef.current = new CopilotSessionController(activeRole);
+  }
+  const dedupRef = useRef<SubmitDeduplicator>(new SubmitDeduplicator());
+
+  useEffect(() => {
+    const ctrl = new CopilotSessionController(activeRole);
+    sessionCtrlRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+    };
+    // Dispose only on unmount; role switches update the same controller cleanly.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const selectConversation = useCallback(
     async (convId: string) => {
       if (!token) return;
+      const ctrl = sessionCtrlRef.current;
+      if (!ctrl) return;
+      const { snapshot: snap, signal } = ctrl.beginContextSwitch(convId, activeRole);
+      setActiveConvId(convId);
+      setPreservedUrlConvId(null);
+      setDetail(null);
+      setTraces([]);
+      maxTraceIdRef.current = 0;
       setLoading(true);
       setErrorMsg(null);
+      setSearchParams({ conversation: convId }, { replace: true });
+      localStorage.setItem(LAST_CONV_STORAGE_KEY, convId);
       try {
-        const d = await getCopilotConversation(convId, token);
-        setActiveConvId(convId);
+        const d = await getCopilotConversation(convId, token, signal);
+        if (ctrl.isStale(snap)) return;
         setDetail(d);
-        setSearchParams({ conversation: convId }, { replace: true });
-        localStorage.setItem(LAST_CONV_STORAGE_KEY, convId);
         if (d.active_incident_id) {
-          const hist = await fetchCopilotIncidentTraces(d.active_incident_id, token, 0).catch(() => []);
+          const traceAbort = ctrl.trackAbortController('traces');
+          const hist = await fetchCopilotIncidentTraces(
+            d.active_incident_id,
+            token,
+            0,
+            traceAbort.signal
+          ).catch(() => []);
+          if (ctrl.isStale(snap)) return;
           setTraces(hist);
         } else {
           setTraces([]);
         }
       } catch (err) {
+        if (isAbortError(err) || ctrl.isStale(snap)) return;
         setErrorMsg(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (!ctrl.isStale(snap)) {
+          setLoading(false);
+        }
       }
     },
-    [token, setSearchParams]
+    [token, activeRole, setSearchParams]
   );
 
   const loadInitial = useCallback(async () => {
     if (!token) return;
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+    const { snapshot: snap, signal } = ctrl.beginContextSwitch(null, activeRole);
+    setActiveConvId(null);
+    setDetail(null);
+    setTraces([]);
+    setConversations([]);
     setErrorMsg(null);
     try {
       const [caps, list] = await Promise.all([
-        fetchCopilotCapabilities(token),
-        listCopilotConversations(token),
+        fetchCopilotCapabilities(token, signal),
+        listCopilotConversations(token, signal),
       ]);
+      if (ctrl.isStale(snap)) return;
       setCapabilities(caps);
       setConversations(list);
 
       const urlId = searchParams.get('conversation');
       const storedId = localStorage.getItem(LAST_CONV_STORAGE_KEY);
-      const preferred =
-        (urlId && list.some((c) => c.id === urlId) ? urlId : null) ??
-        (storedId && list.some((c) => c.id === storedId) ? storedId : null) ??
-        list[0]?.id ??
-        null;
+      const selection = resolveInitialConversationSelection({
+        urlConvId: urlId,
+        storedConvId: storedId,
+        ownedConvIds: list.map((c) => c.id),
+      });
 
-      if (preferred) {
-        await selectConversation(preferred);
+      if (selection.mode === 'identity_recovery_required') {
+        // NEVER silently switch to another user's conversation or overwrite the URL!
+        setPreservedUrlConvId(selection.preservedUrlConvId);
+        setActiveConvId(null);
+        setDetail(null);
+        setTraces([]);
+        maxTraceIdRef.current = 0;
+        return;
+      }
+
+      setPreservedUrlConvId(null);
+      if (selection.mode === 'load') {
+        await selectConversation(selection.convId);
       } else {
         setActiveConvId(null);
         setDetail(null);
         setTraces([]);
+        maxTraceIdRef.current = 0;
       }
     } catch (err) {
+      if (isAbortError(err) || ctrl.isStale(snap)) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, [token, searchParams, selectConversation]);
+  }, [token, activeRole, searchParams, selectConversation]);
 
   useEffect(() => {
     void loadInitial();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token]);
+  }, [token, activeRole]);
+
+  // Track latest trace ID in a ref so SSE re-mounts never replay from 0
+  useEffect(() => {
+    let maxId = 0;
+    for (const t of traces) {
+      if (t.id > maxId) maxId = t.id;
+    }
+    maxTraceIdRef.current = maxId;
+  }, [traces]);
+
+  const isStreamingActive = isIncidentStreamingActive(
+    detail?.active_incident_id,
+    detail?.incident?.status
+  );
 
   // Subscribe to SSE for linked active Incident (reuses battle-tested NET-02 SSE client)
+  // Depends on `isStreamingActive` (NOT raw intermediate status) so OPEN -> TRIAGING -> DIAGNOSING
+  // keeps one continuous SSE connection without teardown/reopen churn.
   useEffect(() => {
+    const ctrl = sessionCtrlRef.current;
     const incId = detail?.active_incident_id;
-    const incStatus = detail?.incident?.status;
-    if (!incId || !token || !activeConvId) {
-      setSseConnected(false);
-      return;
-    }
-    if (
-      incStatus &&
-      ['PENDING_APPROVAL', 'NEEDS_HUMAN_REVIEW', 'RESOLVED', 'REJECTED', 'FAILED'].includes(
-        incStatus
-      )
-    ) {
-      setSseConnected(false);
+    if (!ctrl || !incId || !token || !activeConvId || detail?.id !== activeConvId || !isStreamingActive) {
+      setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
       return;
     }
 
-    setSseConnected(true);
+    const sseSnap = ctrl.snapshot();
+    if (sseSnap.activeConvId !== activeConvId || sseSnap.activeRole !== activeRole) {
+      setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
+      return;
+    }
+
+    let cancelled = false;
+    const syncAbort = ctrl.trackAbortController('sync');
+    setSseStatus((prev) => transitionSseStatus(prev, 'subscribe_started'));
     const unsub = subscribeIncidentEvents(
       incId,
       token,
       (ev) => {
+        if (cancelled || ctrl.isStale(sseSnap) || ev.incident_id !== incId) return;
+        if (ev.id > maxTraceIdRef.current) maxTraceIdRef.current = ev.id;
         setTraces((prev) => {
           if (prev.some((t) => t.id === ev.id)) return prev;
           return [...prev, ev].sort((a, b) => a.id - b.id);
@@ -199,8 +283,9 @@ export function CopilotPage({
             'INCIDENT_RESOLVED',
           ].includes(ev.event_type)
         ) {
-          void syncCopilotConversation(activeConvId, token)
+          void syncCopilotConversation(activeConvId, token, syncAbort.signal)
             .then((updated) => {
+              if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
               setDetail(updated);
               setConversations((prev) =>
                 prev.map((c) =>
@@ -214,9 +299,11 @@ export function CopilotPage({
         }
       },
       () => {
-        setSseConnected(false);
-        void syncCopilotConversation(activeConvId, token)
+        if (cancelled || ctrl.isStale(sseSnap)) return;
+        setSseStatus((prev) => transitionSseStatus(prev, 'stream_completed'));
+        void syncCopilotConversation(activeConvId, token, syncAbort.signal)
           .then((updated) => {
+            if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
             setDetail(updated);
             setConversations((prev) =>
               prev.map((c) =>
@@ -229,15 +316,20 @@ export function CopilotPage({
           .catch(() => {});
       },
       () => {
-        setSseConnected(false);
-      }
+        if (cancelled || ctrl.isStale(sseSnap)) return;
+        // Explicitly surface degraded REST polling fallback (never show '已同步')
+        setSseStatus((prev) => transitionSseStatus(prev, 'sse_error_fallback_polling'));
+      },
+      { initialLastEventId: maxTraceIdRef.current }
     );
 
     return () => {
+      cancelled = true;
+      syncAbort.abort();
       unsub();
-      setSseConnected(false);
+      setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
     };
-  }, [detail?.active_incident_id, detail?.incident?.status, token, activeConvId]);
+  }, [detail?.id, detail?.active_incident_id, isStreamingActive, token, activeConvId, activeRole]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -248,71 +340,135 @@ export function CopilotPage({
       onOpenTokenModal();
       return;
     }
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+    const roleAtStart = activeRole;
+    const createAbort = ctrl.trackAbortController('create');
     setErrorMsg(null);
     try {
-      const created = await createCopilotConversation(token);
-      setConversations((prev) => [created, ...prev]);
+      const created = await createCopilotConversation(token, undefined, createAbort.signal);
+      if (ctrl.isRoleStale(roleAtStart)) return;
+      const { snapshot: snap, signal } = ctrl.beginContextSwitch(created.id, roleAtStart);
+      setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
       setActiveConvId(created.id);
+      setDetail(null);
+      setTraces([]);
       setSearchParams({ conversation: created.id }, { replace: true });
       localStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
-      const fresh = await getCopilotConversation(created.id, token);
+      const fresh = await getCopilotConversation(created.id, token, signal);
+      if (ctrl.isStale(snap)) return;
       setDetail(fresh);
       setTraces([]);
     } catch (err) {
+      if (isAbortError(err) || ctrl.isRoleStale(roleAtStart)) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
   const submitMessage = async (textToSend: string) => {
     const cleaned = textToSend.trim();
-    if (!cleaned || sending) return;
+    if (!cleaned) return;
     if (!token) {
       onOpenTokenModal();
       return;
     }
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+
+    // Synchronous lock before any await to prevent same-frame double clicks
+    const initialConvKey = activeConvId ?? '__new__';
+    const lease = dedupRef.current.begin(initialConvKey, cleaned);
+    if (!lease) return;
+
+    const roleAtStart = activeRole;
     setSending(true);
     setErrorMsg(null);
+    let snap = ctrl.snapshot();
+    let retainForRetry = false;
     try {
       let targetConvId = activeConvId;
       if (!targetConvId) {
-        const created = await createCopilotConversation(token);
+        const createAbort = ctrl.trackAbortController('create');
+        const created = await createCopilotConversation(token, undefined, createAbort.signal);
+        if (ctrl.isRoleStale(roleAtStart)) return;
         targetConvId = created.id;
-        setConversations((prev) => [created, ...prev]);
+        snap = ctrl.beginContextSwitch(created.id, roleAtStart).snapshot;
+        setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
         setActiveConvId(created.id);
         setSearchParams({ conversation: created.id }, { replace: true });
         localStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
+      } else if (snap.activeConvId !== targetConvId || snap.activeRole !== roleAtStart) {
+        snap = ctrl.beginContextSwitch(targetConvId, roleAtStart).snapshot;
       }
-      await sendCopilotMessage(targetConvId, cleaned, token);
+
+      const sendAbort = ctrl.trackAbortController('send');
+      await sendCopilotMessage(targetConvId, cleaned, token, sendAbort.signal, lease.operationId);
+      if (ctrl.isStale(snap)) return;
       setInputText('');
+
+      const refreshAbort = ctrl.trackAbortController('refresh');
       const [updatedDetail, updatedList] = await Promise.all([
-        getCopilotConversation(targetConvId, token),
-        listCopilotConversations(token),
+        getCopilotConversation(targetConvId, token, refreshAbort.signal),
+        listCopilotConversations(token, refreshAbort.signal),
       ]);
+      if (ctrl.isStale(snap)) return;
       setDetail(updatedDetail);
       setConversations(updatedList);
       if (updatedDetail.active_incident_id) {
-        const hist = await fetchCopilotIncidentTraces(updatedDetail.active_incident_id, token, 0).catch(
-          () => []
-        );
+        const traceAbort = ctrl.trackAbortController('traces');
+        const hist = await fetchCopilotIncidentTraces(
+          updatedDetail.active_incident_id,
+          token,
+          0,
+          traceAbort.signal
+        ).catch(() => []);
+        if (ctrl.isStale(snap)) return;
         setTraces(hist);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        isAbortError(err) ||
+        msg.includes('OPERATION_IN_PROGRESS') ||
+        msg.includes('Failed to fetch') ||
+        msg.includes('NetworkError')
+      ) {
+        retainForRetry = true;
+      }
+      if (isAbortError(err) || ctrl.isStale(snap)) return;
+      setErrorMsg(msg);
     } finally {
-      setSending(false);
+      dedupRef.current.end(lease.operationId, { retainForRetry });
+      if (!ctrl.isRoleStale(roleAtStart)) {
+        setSending(false);
+      }
     }
   };
 
   const handleManualSync = async () => {
     if (!activeConvId || !token) return;
+    const ctrl = sessionCtrlRef.current;
+    if (!ctrl) return;
+    const snap = ctrl.snapshot();
+    if (snap.activeConvId !== activeConvId || snap.activeRole !== activeRole) return;
+    const syncAbort = ctrl.trackAbortController('manualSync');
     try {
-      const updated = await syncCopilotConversation(activeConvId, token);
+      const updated = await syncCopilotConversation(activeConvId, token, syncAbort.signal);
+      if (ctrl.isStale(snap)) return;
       setDetail(updated);
       if (updated.active_incident_id) {
-        const hist = await fetchCopilotIncidentTraces(updated.active_incident_id, token, 0).catch(() => []);
+        const traceAbort = ctrl.trackAbortController('traces');
+        const hist = await fetchCopilotIncidentTraces(
+          updated.active_incident_id,
+          token,
+          0,
+          traceAbort.signal
+        ).catch(() => []);
+        if (ctrl.isStale(snap)) return;
         setTraces(hist);
       }
     } catch (err) {
+      if (isAbortError(err) || ctrl.isStale(snap)) return;
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
@@ -424,6 +580,52 @@ export function CopilotPage({
           )}
         </div>
 
+        {preservedUrlConvId && (
+          <div
+            data-testid="copilot-identity-recovery-banner"
+            className="mx-4 mt-3 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-2.5 text-xs text-amber-100 space-y-2"
+          >
+            <div className="font-semibold flex items-center gap-1.5">
+              <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0" />
+              需要恢复身份以访问原会话（已保留 URL）
+            </div>
+            <div className="text-[11px] text-amber-100/90 leading-relaxed">
+              当前身份（<span className="font-mono">{activeRole}</span>）无权访问会话{' '}
+              <span className="font-mono break-all">{preservedUrlConvId}</span>
+              。为防止静默串线，系统未自动跳转至其他会话。
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {onSwitchRole && (
+                <button
+                  type="button"
+                  data-testid="copilot-recovery-switch-role-btn"
+                  onClick={() => onSwitchRole(activeRole === 'VIEWER' ? 'SRE_APPROVER' : 'VIEWER')}
+                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer"
+                >
+                  切换至 {activeRole === 'VIEWER' ? 'SRE_APPROVER' : 'VIEWER'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenTokenModal}
+                className="px-2.5 py-1 rounded border border-amber-400/50 bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 text-[11px] font-semibold cursor-pointer"
+              >
+                认证配置
+              </button>
+              {conversations.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="copilot-recovery-open-own-btn"
+                  onClick={() => void selectConversation(conversations[0].id)}
+                  className="px-2.5 py-1 rounded border border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] cursor-pointer"
+                >
+                  打开我的最新会话
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="mx-4 mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200 flex items-center justify-between gap-2">
             <span>{errorMsg}</span>
@@ -441,7 +643,7 @@ export function CopilotPage({
         )}
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
-          {loading && (
+          {loading && (!detail || detail.id !== activeConvId) && (
             <div className="text-xs text-slate-400 text-center py-6">正在恢复会话记录...</div>
           )}
 
@@ -455,8 +657,9 @@ export function CopilotPage({
                   <button
                     key={prompt}
                     type="button"
+                    disabled={sending}
                     onClick={() => void submitMessage(prompt)}
-                    className="text-left rounded-lg border border-slate-700/80 bg-slate-800/60 hover:border-indigo-500/60 px-3 py-2 text-xs text-slate-200 transition cursor-pointer"
+                    className="text-left rounded-lg border border-slate-700/80 bg-slate-800/60 hover:border-indigo-500/60 disabled:opacity-50 disabled:cursor-not-allowed px-3 py-2 text-xs text-slate-200 transition cursor-pointer"
                   >
                     {prompt}
                   </button>
@@ -470,8 +673,9 @@ export function CopilotPage({
             </div>
           )}
 
-          {detail?.messages.map((msg: CopilotMessage) => {
+          {detail?.messages.map((msg: CopilotMessage, idx: number) => {
             const isUser = msg.role === 'user';
+            const isLatestMessage = idx === detail.messages.length - 1;
             const cardCls = isUser
               ? 'bg-indigo-600/25 border-indigo-500/40 ml-8'
               : msg.message_type === 'refusal'
@@ -510,8 +714,9 @@ export function CopilotPage({
                       <button
                         key={svc}
                         type="button"
+                        disabled={sending || !isLatestMessage}
                         onClick={() => void submitMessage(`目标服务是 ${svc}`)}
-                        className="px-2 py-1 rounded border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-[11px] text-amber-200 cursor-pointer"
+                        className="px-2 py-1 rounded border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] text-amber-200 cursor-pointer"
                       >
                         选择 {svc}
                       </button>
@@ -574,13 +779,16 @@ export function CopilotPage({
               Agent 可观测性
             </h2>
             <span
+              data-testid="copilot-sse-status"
               className={`text-[10px] px-2 py-0.5 rounded-full border ${
-                sseConnected
+                sseStatus === 'live'
                   ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                  : 'bg-slate-800 text-slate-400 border-slate-700'
+                  : sseStatus === 'polling'
+                    ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
               }`}
             >
-              {sseConnected ? 'SSE 实时订阅中' : '已同步'}
+              {SSE_STATUS_LABEL[sseStatus]}
             </span>
           </div>
 

@@ -344,6 +344,7 @@ class CopilotConversationCreateRequest(BaseModel):
 
 class CopilotMessageCreateRequest(BaseModel):
     content: str = Field(min_length=1, max_length=2000)
+    operation_id: str | None = Field(default=None, min_length=8, max_length=128)
 
 
 class CopilotMessageOut(BaseModel):
@@ -383,3 +384,6 @@ class CopilotTurnResponse(BaseModel):
     user_message: CopilotMessageOut
     assistant_message: CopilotMessageOut
     incident: IncidentSummaryOut | None = None
+    operation_id: str | None = None
+    operation_status: str = "COMPLETED"
+    idempotent_replay: bool = False
