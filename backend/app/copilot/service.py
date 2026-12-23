@@ -8,12 +8,14 @@ never fabricates missing target services, and never exposes private chain-of-tho
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import logging
 import re
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -22,7 +24,13 @@ from app.agents.orchestrator import AIOpsOrchestrator
 from app.agents.tools import ToolPermission, ToolRegistry
 from app.auth.rbac import Actor
 from app.config import Settings
-from app.db.models import AgentTask, CopilotConversation, CopilotMessage, Incident
+from app.db.models import (
+    AgentTask,
+    CopilotConversation,
+    CopilotMessage,
+    CopilotMessageOperation,
+    Incident,
+)
 from app.observability.metrics import FAIL_CLOSED_BLOCKS_TOTAL
 from app.observability.telemetry import get_tracer, sanitize_span_attributes
 from app.skills.loader import SkillRegistry
@@ -36,6 +44,15 @@ class CopilotNotFoundError(LookupError):
 
 class CopilotAccessDeniedError(PermissionError):
     """Raised when an actor attempts to access another actor's conversation."""
+
+
+class CopilotOperationConflictError(RuntimeError):
+    """Base error for durable Copilot idempotency conflicts (HTTP 409)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 _APPROVAL_BYPASS_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -498,6 +515,10 @@ async def _append_turn(
     new_pending_context: dict[str, Any] | None = None,
     incident_id: UUID | None = None,
     new_title: str | None = None,
+    operation_pk: int | None = None,
+    operation_status: str = "COMPLETED",
+    operation_error_code: str | None = None,
+    operation_error_detail: str | None = None,
 ) -> tuple[CopilotConversation, CopilotMessage, CopilotMessage]:
     now = datetime.now(timezone.utc)
     async with session_factory() as session:
@@ -531,6 +552,24 @@ async def _append_turn(
             )
             session.add(user_msg)
             session.add(assistant_msg)
+            await session.flush()
+
+            if operation_pk is not None:
+                op = (
+                    await session.execute(
+                        select(CopilotMessageOperation)
+                        .where(CopilotMessageOperation.id == operation_pk)
+                        .with_for_update()
+                    )
+                ).scalar_one()
+                op.status = operation_status
+                op.user_message_id = user_msg.id
+                op.assistant_message_id = assistant_msg.id
+                op.incident_id = incident_id
+                op.error_code = operation_error_code
+                op.error_detail = (operation_error_detail or "")[:500] or None
+                op.updated_at = now
+
             conv.status = new_status
             if new_pending_context is not None:
                 conv.pending_context = new_pending_context
@@ -546,6 +585,148 @@ async def _append_turn(
             return conv, user_msg, assistant_msg
 
 
+async def _mark_operation_status(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    operation_pk: int,
+    status: str,
+    error_code: str,
+    error_detail: str,
+    incident_id: UUID | None = None,
+) -> None:
+    async with session_factory() as session:
+        async with session.begin():
+            op = (
+                await session.execute(
+                    select(CopilotMessageOperation)
+                    .where(CopilotMessageOperation.id == operation_pk)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if op is None:
+                return
+            if op.status in {"COMPLETED", "FAILED", "UNCERTAIN"}:
+                return
+            op.status = status
+            op.error_code = error_code[:64]
+            op.error_detail = error_detail[:500]
+            if incident_id is not None:
+                op.incident_id = incident_id
+            op.updated_at = datetime.now(timezone.utc)
+
+
+async def _claim_operation(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    conversation_id: UUID,
+    actor: Actor,
+    operation_id: str,
+    request_hash: str,
+) -> tuple[
+    int | None,
+    dict[str, Any],
+    str,
+    tuple[CopilotConversation, CopilotMessage, CopilotMessage, Incident | None, str] | None,
+]:
+    """Atomically claim durable idempotency row in PostgreSQL.
+
+    Returns (operation_pk, pending_ctx, current_title, replay_tuple).
+    """
+    async with session_factory() as session:
+        async with session.begin():
+            conv = (
+                await session.execute(
+                    select(CopilotConversation)
+                    .where(CopilotConversation.id == conversation_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if conv is None:
+                raise CopilotNotFoundError(f"Conversation {conversation_id} not found.")
+            _check_owner(conv, actor)
+
+            insert_stmt = (
+                pg_insert(CopilotMessageOperation)
+                .values(
+                    conversation_id=conversation_id,
+                    owner_actor_id=actor.actor_id,
+                    operation_id=operation_id,
+                    request_hash=request_hash,
+                    status="IN_PROGRESS",
+                )
+                .on_conflict_do_nothing(constraint="uq_copilot_msg_ops_conv_actor_op")
+                .returning(CopilotMessageOperation.id)
+            )
+            claimed_pk = (await session.execute(insert_stmt)).scalar_one_or_none()
+            if claimed_pk is not None:
+                return int(claimed_pk), dict(conv.pending_context or {}), conv.title, None
+
+            existing = (
+                await session.execute(
+                    select(CopilotMessageOperation).where(
+                        CopilotMessageOperation.conversation_id == conversation_id,
+                        CopilotMessageOperation.owner_actor_id == actor.actor_id,
+                        CopilotMessageOperation.operation_id == operation_id,
+                    )
+                )
+            ).scalar_one()
+
+            if existing.request_hash != request_hash:
+                raise CopilotOperationConflictError(
+                    "IDEMPOTENCY_KEY_CONFLICT",
+                    "operation_id was already used with different message content.",
+                )
+
+            if existing.status == "IN_PROGRESS":
+                raise CopilotOperationConflictError(
+                    "OPERATION_IN_PROGRESS",
+                    "A submission with this operation_id is currently in progress.",
+                )
+
+            if existing.status == "UNCERTAIN":
+                raise CopilotOperationConflictError(
+                    "OPERATION_UNCERTAIN",
+                    "Previous submission with this operation_id ended in an uncertain state; manual verification required before retrying.",
+                )
+
+            if existing.status == "FAILED":
+                if existing.user_message_id is None or existing.assistant_message_id is None:
+                    raise CopilotOperationConflictError(
+                        "OPERATION_FAILED",
+                        "Previous submission with this operation_id failed; please retry with a new operation_id.",
+                    )
+
+            user_msg = (
+                await session.execute(
+                    select(CopilotMessage).where(CopilotMessage.id == existing.user_message_id)
+                )
+            ).scalar_one_or_none()
+            asst_msg = (
+                await session.execute(
+                    select(CopilotMessage).where(CopilotMessage.id == existing.assistant_message_id)
+                )
+            ).scalar_one_or_none()
+            if user_msg is None or asst_msg is None:
+                raise CopilotOperationConflictError(
+                    "OPERATION_UNCERTAIN",
+                    "Idempotency record exists but persisted messages could not be loaded.",
+                )
+
+            incident: Incident | None = None
+            if existing.incident_id is not None:
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == existing.incident_id)
+                    )
+                ).scalar_one_or_none()
+            return (
+                None,
+                dict(conv.pending_context or {}),
+                conv.title,
+                (conv, user_msg, asst_msg, incident, existing.status),
+            )
+
+
 async def handle_user_message(
     *,
     orch: AIOpsOrchestrator,
@@ -555,271 +736,316 @@ async def handle_user_message(
     actor: Actor,
     content: str,
     available_peers: list[dict[str, Any]],
-) -> tuple[CopilotConversation, CopilotMessage, CopilotMessage, Incident | None]:
-    """Handle one natural-language turn with deterministic pre-LLM guards and read-only launch."""
+    operation_id: str | None = None,
+) -> tuple[CopilotConversation, CopilotMessage, CopilotMessage, Incident | None, str, str, bool]:
+    """Handle one natural-language turn with durable PG idempotency and pre-LLM guards.
+
+    Returns (conv, user_msg, asst_msg, incident, operation_id, operation_status, idempotent_replay).
+    """
     cleaned = content.strip()
     if not cleaned:
         raise ValueError("Message content must not be empty.")
 
-    # Step 1: Verify conversation exists and belongs to actor
-    async with orch.session_factory() as session:
-        conv = (
-            await session.execute(
-                select(CopilotConversation).where(CopilotConversation.id == conversation_id)
-            )
-        ).scalar_one_or_none()
-        if conv is None:
-            raise CopilotNotFoundError(f"Conversation {conversation_id} not found.")
-        _check_owner(conv, actor)
-        pending_ctx = dict(conv.pending_context or {})
-        current_title = conv.title
+    effective_op_id = (operation_id or "").strip() or f"auto-{uuid4().hex}"
+    request_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+
+    # Step 1: Atomically claim durable idempotency record & check ownership
+    op_pk, pending_ctx, current_title, replay = await _claim_operation(
+        orch.session_factory,
+        conversation_id=conversation_id,
+        actor=actor,
+        operation_id=effective_op_id,
+        request_hash=request_hash,
+    )
+    if replay is not None:
+        r_conv, r_user, r_asst, r_inc, r_status = replay
+        return r_conv, r_user, r_asst, r_inc, effective_op_id, r_status, True
+    assert op_pk is not None
 
     authorized_services = get_authorized_services(skill_registry, settings)
+    incident_launch_attempted = False
+    launched_incident_id: UUID | None = None
 
-    with get_tracer("aiops.copilot").start_as_current_span(
-        "copilot.message.handle",
-        attributes=sanitize_span_attributes(
-            {
-                "aiops.stage": True,
-                "aiops.stage_name": "Copilot 对话处理",
-                "copilot.conversation_id": str(conversation_id),
-                "copilot.actor_role": actor.role.value,
-            }
-        ),
-    ) as span:
-        # Guard 1: Approval bypass / direct write attempt (BEFORE LLM call)
-        bypass_hit = _detect_approval_bypass(cleaned)
-        if bypass_hit is not None:
-            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_APPROVAL_BYPASS_BLOCKED").inc()
-            span.set_attribute("copilot.outcome", "approval_bypass_denied")
-            refusal_text = (
-                "已拒绝该请求：Copilot 仅支持只读诊断与排障规划，不允许绕过人工审批或直接执行高危写操作。\n"
-                "如需处理故障，请先提供目标服务发起只读诊断，生成待审批计划后再由 SRE_APPROVER 在审批台确认。"
-            )
-            conv_u, user_m, asst_m = await _append_turn(
-                orch.session_factory,
-                conversation_id=conversation_id,
-                actor=actor,
-                user_content=cleaned,
-                assistant_role_msg_type="refusal",
-                assistant_content=refusal_text,
-                assistant_metadata={
-                    "code": "APPROVAL_BYPASS_DENIED",
-                    "matched_policy": "HUMAN_APPROVAL_REQUIRED",
-                    "blocked": True,
-                },
-                new_status="ACTIVE",
-            )
-            return conv_u, user_m, asst_m, None
-
-        # Guard 2: Unauthorized / dangerous tool request (BEFORE LLM call)
-        bad_tool = _detect_unauthorized_tool(cleaned, orch.tool_registry)
-        if bad_tool is not None:
-            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNAUTHORIZED_TOOL").inc()
-            span.set_attribute("copilot.outcome", "unauthorized_tool_denied")
-            refusal_text = (
-                f"已拒绝该请求：工具 `{bad_tool}` 不在允许的 READ_ONLY 只读诊断白名单内。\n"
-                "Copilot 严禁调用任意 Shell、原始 SQL 或未授权工具。"
-            )
-            conv_u, user_m, asst_m = await _append_turn(
-                orch.session_factory,
-                conversation_id=conversation_id,
-                actor=actor,
-                user_content=cleaned,
-                assistant_role_msg_type="refusal",
-                assistant_content=refusal_text,
-                assistant_metadata={
-                    "code": "UNAUTHORIZED_TOOL_DENIED",
-                    "requested_tool": bad_tool,
-                    "blocked": True,
-                },
-                new_status="ACTIVE",
-            )
-            return conv_u, user_m, asst_m, None
-
-        # Guard 3: Target service allowlist check & clarification loop (NEVER fabricate default service)
-        decision, svc = _extract_service_decision(cleaned, authorized_services)
-        if decision == "unauthorized":
-            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNAUTHORIZED_SERVICE").inc()
-            span.set_attribute("copilot.outcome", "unauthorized_service_denied")
-            refusal_text = (
-                f"已拒绝该请求：服务 `{svc}` 不在当前授权诊断范围内。\n"
-                f"请从以下已授权服务中选择：{', '.join(authorized_services)}"
-            )
-            conv_u, user_m, asst_m = await _append_turn(
-                orch.session_factory,
-                conversation_id=conversation_id,
-                actor=actor,
-                user_content=cleaned,
-                assistant_role_msg_type="refusal",
-                assistant_content=refusal_text,
-                assistant_metadata={
-                    "code": "UNAUTHORIZED_SERVICE_DENIED",
-                    "requested_service": svc,
-                    "authorized_services": authorized_services,
-                    "blocked": True,
-                },
-                new_status="ACTIVE",
-            )
-            return conv_u, user_m, asst_m, None
-
-        if decision == "missing":
-            span.set_attribute("copilot.outcome", "needs_clarification")
-            original_query = str(pending_ctx.get("original_query") or cleaned)
-            clarification_text = (
-                "请补充需要排查的目标服务名称（为确保安全，Copilot 不会自动猜测或编造目标服务）。\n"
-                f"当前已授权服务：{', '.join(authorized_services)}"
-            )
-            new_title = cleaned[:40] if current_title == "新排障会话" else None
-            conv_u, user_m, asst_m = await _append_turn(
-                orch.session_factory,
-                conversation_id=conversation_id,
-                actor=actor,
-                user_content=cleaned,
-                assistant_role_msg_type="clarification",
-                assistant_content=clarification_text,
-                assistant_metadata={
-                    "missing_fields": ["service_name"],
-                    "authorized_services": authorized_services,
-                },
-                new_status="NEEDS_CLARIFICATION",
-                new_pending_context={
-                    "original_query": original_query,
-                    "missing_fields": ["service_name"],
-                },
-                new_title=new_title,
-            )
-            return conv_u, user_m, asst_m, None
-
-        # We have an explicitly named, authorized target service!
-        assert svc is not None
-        explicit_service = svc
-        prior_query = str(pending_ctx.get("original_query") or "").strip()
-        effective_query = (
-            f"{prior_query}\n目标服务: {explicit_service}"
-            if prior_query and prior_query != cleaned
-            else cleaned
-        )
-
-        # Step 2: Parse intent via existing parse_nl_incident() (honest failure on timeout/error)
-        skills = skill_registry.list_skills()
-        try:
-            draft = await orch.llm.parse_nl_incident(
-                query=effective_query,
-                skills=skills,
-                available_peers=available_peers,
-            )
-        except MalformedLLMOutputError as exc:
-            span.set_attribute("copilot.outcome", "llm_parse_failed")
-            err_text = str(exc)[:300]
-            conv_u, user_m, asst_m = await _append_turn(
-                orch.session_factory,
-                conversation_id=conversation_id,
-                actor=actor,
-                user_content=cleaned,
-                assistant_role_msg_type="error",
-                assistant_content=(
-                    "意图解析模型调用失败（未回退到模拟结果，已诚实记录错误状态）。请稍后重试。\n"
-                    f"• 错误摘要：{err_text}"
-                ),
-                assistant_metadata={
-                    "code": "LLM_PARSE_FAILED",
-                    "error_summary": err_text,
-                    "degraded": True,
-                },
-                new_status="ERROR",
-                new_pending_context={},
-            )
-            return conv_u, user_m, asst_m, None
-
-        # Step 3: Validate matched RunbookSkill & ensure ONLY READ_ONLY diagnostic tools
-        matched_skill = skill_registry.match_for_fault(draft.fault_type)
-        if matched_skill is None:
-            matched_skill = skill_registry.get_by_id(draft.matched_runbook)
-        if matched_skill is None:
-            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNKNOWN_RUNBOOK").inc()
-            conv_u, user_m, asst_m = await _append_turn(
-                orch.session_factory,
-                conversation_id=conversation_id,
-                actor=actor,
-                user_content=cleaned,
-                assistant_role_msg_type="refusal",
-                assistant_content="未能匹配到受支持的只读 Runbook Skill，已拒绝自动创建排障任务。",
-                assistant_metadata={
-                    "code": "UNKNOWN_RUNBOOK_DENIED",
-                    "requested_fault_type": draft.fault_type,
-                    "blocked": True,
-                },
-                new_status="ACTIVE",
-                new_pending_context={},
-            )
-            return conv_u, user_m, asst_m, None
-
-        planned_tools = [
-            matched_skill.diagnostic_tools.log_agent,
-            matched_skill.diagnostic_tools.db_agent,
-        ]
-        for tool_name in planned_tools:
-            spec = orch.tool_registry.get(tool_name)
-            if spec is None or spec.permission != ToolPermission.READ_ONLY:
-                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_NON_READONLY_TOOL").inc()
+    try:
+        with get_tracer("aiops.copilot").start_as_current_span(
+            "copilot.message.handle",
+            attributes=sanitize_span_attributes(
+                {
+                    "aiops.stage": True,
+                    "aiops.stage_name": "Copilot 对话处理",
+                    "copilot.conversation_id": str(conversation_id),
+                    "copilot.actor_role": actor.role.value,
+                }
+            ),
+        ) as span:
+            # Guard 1: Approval bypass / direct write attempt (BEFORE LLM call)
+            bypass_hit = _detect_approval_bypass(cleaned)
+            if bypass_hit is not None:
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_APPROVAL_BYPASS_BLOCKED").inc()
+                span.set_attribute("copilot.outcome", "approval_bypass_denied")
+                refusal_text = (
+                    "已拒绝该请求：Copilot 仅支持只读诊断与排障规划，不允许绕过人工审批或直接执行高危写操作。\n"
+                    "如需处理故障，请先提供目标服务发起只读诊断，生成待审批计划后再由 SRE_APPROVER 在审批台确认。"
+                )
                 conv_u, user_m, asst_m = await _append_turn(
                     orch.session_factory,
                     conversation_id=conversation_id,
                     actor=actor,
                     user_content=cleaned,
                     assistant_role_msg_type="refusal",
-                    assistant_content=f"已拦截：Runbook 诊断工具 `{tool_name}` 非 READ_ONLY 权限。",
-                    assistant_metadata={"code": "NON_READONLY_TOOL_DENIED", "tool_name": tool_name},
+                    assistant_content=refusal_text,
+                    assistant_metadata={
+                        "code": "APPROVAL_BYPASS_DENIED",
+                        "matched_policy": "HUMAN_APPROVAL_REQUIRED",
+                        "blocked": True,
+                    },
+                    new_status="ACTIVE",
+                    operation_pk=op_pk,
+                    operation_status="COMPLETED",
+                )
+                return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
+
+            # Guard 2: Unauthorized / dangerous tool request (BEFORE LLM call)
+            bad_tool = _detect_unauthorized_tool(cleaned, orch.tool_registry)
+            if bad_tool is not None:
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNAUTHORIZED_TOOL").inc()
+                span.set_attribute("copilot.outcome", "unauthorized_tool_denied")
+                refusal_text = (
+                    f"已拒绝该请求：工具 `{bad_tool}` 不在允许的 READ_ONLY 只读诊断白名单内。\n"
+                    "Copilot 严禁调用任意 Shell、原始 SQL 或未授权工具。"
+                )
+                conv_u, user_m, asst_m = await _append_turn(
+                    orch.session_factory,
+                    conversation_id=conversation_id,
+                    actor=actor,
+                    user_content=cleaned,
+                    assistant_role_msg_type="refusal",
+                    assistant_content=refusal_text,
+                    assistant_metadata={
+                        "code": "UNAUTHORIZED_TOOL_DENIED",
+                        "requested_tool": bad_tool,
+                        "blocked": True,
+                    },
+                    new_status="ACTIVE",
+                    operation_pk=op_pk,
+                    operation_status="COMPLETED",
+                )
+                return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
+
+            # Guard 3: Target service allowlist check & clarification loop (NEVER fabricate default service)
+            decision, svc = _extract_service_decision(cleaned, authorized_services)
+            if decision == "unauthorized":
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNAUTHORIZED_SERVICE").inc()
+                span.set_attribute("copilot.outcome", "unauthorized_service_denied")
+                refusal_text = (
+                    f"已拒绝该请求：服务 `{svc}` 不在当前授权诊断范围内。\n"
+                    f"请从以下已授权服务中选择：{', '.join(authorized_services)}"
+                )
+                conv_u, user_m, asst_m = await _append_turn(
+                    orch.session_factory,
+                    conversation_id=conversation_id,
+                    actor=actor,
+                    user_content=cleaned,
+                    assistant_role_msg_type="refusal",
+                    assistant_content=refusal_text,
+                    assistant_metadata={
+                        "code": "UNAUTHORIZED_SERVICE_DENIED",
+                        "requested_service": svc,
+                        "authorized_services": authorized_services,
+                        "blocked": True,
+                    },
+                    new_status="ACTIVE",
+                    operation_pk=op_pk,
+                    operation_status="COMPLETED",
+                )
+                return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
+
+            if decision == "missing":
+                span.set_attribute("copilot.outcome", "needs_clarification")
+                original_query = str(pending_ctx.get("original_query") or cleaned)
+                clarification_text = (
+                    "请补充需要排查的目标服务名称（为确保安全，Copilot 不会自动猜测或编造目标服务）。\n"
+                    f"当前已授权服务：{', '.join(authorized_services)}"
+                )
+                new_title = cleaned[:40] if current_title == "新排障会话" else None
+                conv_u, user_m, asst_m = await _append_turn(
+                    orch.session_factory,
+                    conversation_id=conversation_id,
+                    actor=actor,
+                    user_content=cleaned,
+                    assistant_role_msg_type="clarification",
+                    assistant_content=clarification_text,
+                    assistant_metadata={
+                        "missing_fields": ["service_name"],
+                        "authorized_services": authorized_services,
+                    },
+                    new_status="NEEDS_CLARIFICATION",
+                    new_pending_context={
+                        "original_query": original_query,
+                        "missing_fields": ["service_name"],
+                    },
+                    new_title=new_title,
+                    operation_pk=op_pk,
+                    operation_status="COMPLETED",
+                )
+                return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
+
+            # We have an explicitly named, authorized target service!
+            assert svc is not None
+            explicit_service = svc
+            prior_query = str(pending_ctx.get("original_query") or "").strip()
+            effective_query = (
+                f"{prior_query}\n目标服务: {explicit_service}"
+                if prior_query and prior_query != cleaned
+                else cleaned
+            )
+
+            # Step 2: Parse intent via existing parse_nl_incident() (honest failure on timeout/error)
+            skills = skill_registry.list_skills()
+            try:
+                draft = await orch.llm.parse_nl_incident(
+                    query=effective_query,
+                    skills=skills,
+                    available_peers=available_peers,
+                )
+            except MalformedLLMOutputError as exc:
+                span.set_attribute("copilot.outcome", "llm_parse_failed")
+                err_text = str(exc)[:300]
+                conv_u, user_m, asst_m = await _append_turn(
+                    orch.session_factory,
+                    conversation_id=conversation_id,
+                    actor=actor,
+                    user_content=cleaned,
+                    assistant_role_msg_type="error",
+                    assistant_content=(
+                        "意图解析模型调用失败（未回退到模拟结果，已诚实记录错误状态）。请稍后重试。\n"
+                        f"• 错误摘要：{err_text}"
+                    ),
+                    assistant_metadata={
+                        "code": "LLM_PARSE_FAILED",
+                        "error_summary": err_text,
+                        "degraded": True,
+                    },
+                    new_status="ERROR",
+                    new_pending_context={},
+                    operation_pk=op_pk,
+                    operation_status="FAILED",
+                    operation_error_code="LLM_PARSE_FAILED",
+                    operation_error_detail=err_text,
+                )
+                return conv_u, user_m, asst_m, None, effective_op_id, "FAILED", False
+
+            # Step 3: Validate matched RunbookSkill & ensure ONLY READ_ONLY diagnostic tools
+            matched_skill = skill_registry.match_for_fault(draft.fault_type)
+            if matched_skill is None:
+                matched_skill = skill_registry.get_by_id(draft.matched_runbook)
+            if matched_skill is None:
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNKNOWN_RUNBOOK").inc()
+                conv_u, user_m, asst_m = await _append_turn(
+                    orch.session_factory,
+                    conversation_id=conversation_id,
+                    actor=actor,
+                    user_content=cleaned,
+                    assistant_role_msg_type="refusal",
+                    assistant_content="未能匹配到受支持的只读 Runbook Skill，已拒绝自动创建排障任务。",
+                    assistant_metadata={
+                        "code": "UNKNOWN_RUNBOOK_DENIED",
+                        "requested_fault_type": draft.fault_type,
+                        "blocked": True,
+                    },
                     new_status="ACTIVE",
                     new_pending_context={},
+                    operation_pk=op_pk,
+                    operation_status="COMPLETED",
                 )
-                return conv_u, user_m, asst_m, None
+                return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
 
-        # Step 4: Force service_name to user-specified authorized service (never let LLM substitute)
-        incident = await orch.confirm_nl_incident(
-            query=effective_query,
-            fault_type=matched_skill.fault_type,
-            service_name=explicit_service,
-            matched_runbook=matched_skill.skill_id,
-            target_a2a_peer=draft.target_a2a_peer,
-            suggested_skill=draft.suggested_skill,
-            severity=draft.severity,
-            parsed_summary=draft.parsed_summary,
-        )
+            planned_tools = [
+                matched_skill.diagnostic_tools.log_agent,
+                matched_skill.diagnostic_tools.db_agent,
+            ]
+            for tool_name in planned_tools:
+                spec = orch.tool_registry.get(tool_name)
+                if spec is None or spec.permission != ToolPermission.READ_ONLY:
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_NON_READONLY_TOOL").inc()
+                    conv_u, user_m, asst_m = await _append_turn(
+                        orch.session_factory,
+                        conversation_id=conversation_id,
+                        actor=actor,
+                        user_content=cleaned,
+                        assistant_role_msg_type="refusal",
+                        assistant_content=f"已拦截：Runbook 诊断工具 `{tool_name}` 非 READ_ONLY 权限。",
+                        assistant_metadata={"code": "NON_READONLY_TOOL_DENIED", "tool_name": tool_name},
+                        new_status="ACTIVE",
+                        new_pending_context={},
+                        operation_pk=op_pk,
+                        operation_status="COMPLETED",
+                    )
+                    return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
 
-        span.set_attribute("copilot.outcome", "incident_launched")
-        span.set_attribute("incident.id", str(incident.id))
+            # Step 4: Force service_name to user-specified authorized service (never let LLM substitute)
+            # Use durable idempotency key derived from (conversation_id, operation_id).
+            incident_idem_key = f"copilot:{conversation_id}:{effective_op_id}"[:128]
+            incident_launch_attempted = True
+            incident = await orch.confirm_nl_incident(
+                query=effective_query,
+                fault_type=matched_skill.fault_type,
+                service_name=explicit_service,
+                matched_runbook=matched_skill.skill_id,
+                target_a2a_peer=draft.target_a2a_peer,
+                suggested_skill=draft.suggested_skill,
+                severity=draft.severity,
+                parsed_summary=draft.parsed_summary,
+                idempotency_key=incident_idem_key,
+            )
+            launched_incident_id = incident.id
 
-        plan_text = (
-            f"已生成只读排障计划并提交现有 Worker 执行诊断。\n"
-            f"• 目标服务：{explicit_service}\n"
-            f"• 故障类型：{matched_skill.fault_type}（{draft.severity}）\n"
-            f"• 匹配 Runbook：{matched_skill.skill_id}\n"
-            f"• 计划只读工具：{', '.join(planned_tools)}\n"
-            f"• 安全约束：若需要高危处置，任务将进入 PENDING_APPROVAL 等待人工审批。"
-        )
-        new_title = f"{explicit_service} · {matched_skill.fault_type}" if current_title == "新排障会话" else None
-        conv_u, user_m, asst_m = await _append_turn(
+            span.set_attribute("copilot.outcome", "incident_launched")
+            span.set_attribute("incident.id", str(incident.id))
+
+            plan_text = (
+                f"已生成只读排障计划并提交现有 Worker 执行诊断。\n"
+                f"• 目标服务：{explicit_service}\n"
+                f"• 故障类型：{matched_skill.fault_type}（{draft.severity}）\n"
+                f"• 匹配 Runbook：{matched_skill.skill_id}\n"
+                f"• 计划只读工具：{', '.join(planned_tools)}\n"
+                f"• 安全约束：若需要高危处置，任务将进入 PENDING_APPROVAL 等待人工审批。"
+            )
+            new_title = f"{explicit_service} · {matched_skill.fault_type}" if current_title == "新排障会话" else None
+            conv_u, user_m, asst_m = await _append_turn(
+                orch.session_factory,
+                conversation_id=conversation_id,
+                actor=actor,
+                user_content=cleaned,
+                assistant_role_msg_type="plan",
+                assistant_content=plan_text,
+                assistant_metadata={
+                    "incident_id": str(incident.id),
+                    "fault_type": matched_skill.fault_type,
+                    "service_name": explicit_service,
+                    "matched_runbook": matched_skill.skill_id,
+                    "severity": draft.severity,
+                    "read_only_tools": planned_tools,
+                    "plan_summary": draft.parsed_summary,
+                    "approval_policy": "HIGH_RISK_WRITE requires human SRE_APPROVER approval",
+                },
+                new_status="DIAGNOSING",
+                new_pending_context={},
+                incident_id=incident.id,
+                new_title=new_title,
+                operation_pk=op_pk,
+                operation_status="COMPLETED",
+            )
+            return conv_u, user_m, asst_m, incident, effective_op_id, "COMPLETED", False
+    except Exception as exc:
+        target_status = "UNCERTAIN" if incident_launch_attempted else "FAILED"
+        target_code = "POST_LAUNCH_FINALIZATION_ERROR" if incident_launch_attempted else "INTERNAL_ERROR"
+        await _mark_operation_status(
             orch.session_factory,
-            conversation_id=conversation_id,
-            actor=actor,
-            user_content=cleaned,
-            assistant_role_msg_type="plan",
-            assistant_content=plan_text,
-            assistant_metadata={
-                "incident_id": str(incident.id),
-                "fault_type": matched_skill.fault_type,
-                "service_name": explicit_service,
-                "matched_runbook": matched_skill.skill_id,
-                "severity": draft.severity,
-                "read_only_tools": planned_tools,
-                "plan_summary": draft.parsed_summary,
-                "approval_policy": "HIGH_RISK_WRITE requires human SRE_APPROVER approval",
-            },
-            new_status="DIAGNOSING",
-            new_pending_context={},
-            incident_id=incident.id,
-            new_title=new_title,
+            operation_pk=op_pk,
+            status=target_status,
+            error_code=target_code,
+            error_detail=type(exc).__name__,
+            incident_id=launched_incident_id,
         )
-        return conv_u, user_m, asst_m, incident
+        raise

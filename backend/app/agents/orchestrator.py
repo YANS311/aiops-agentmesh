@@ -291,6 +291,7 @@ class AIOpsOrchestrator:
         suggested_skill: str | None,
         severity: str,
         parsed_summary: str,
+        idempotency_key: str | None = None,
     ) -> Incident:
         """Confirm a parsed natural-language troubleshooting draft and launch the pipeline."""
         resolved_title = f"[{severity}] {parsed_summary[:180]}"
@@ -304,10 +305,25 @@ class AIOpsOrchestrator:
             "suggested_skill": suggested_skill,
         }
         pending_events: list[TraceEvent] = []
+        created_new = False
         async with self.session_factory() as session:
             async with session.begin():
+                if idempotency_key:
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                        {"k": idempotency_key},
+                    )
+                    existing = (
+                        await session.execute(
+                            select(Incident).where(Incident.idempotency_key == idempotency_key)
+                        )
+                    ).scalar_one_or_none()
+                    if existing is not None:
+                        return existing
+
                 trace_ctx = inject_trace_context({})
                 incident = Incident(
+                    idempotency_key=idempotency_key,
                     title=resolved_title,
                     severity=severity,
                     service_name=service_name,
@@ -367,9 +383,11 @@ class AIOpsOrchestrator:
                 await session.flush()
                 incident_id = incident.id
                 blackboard_copy = dict(incident.blackboard)
+                created_new = True
 
-        await self._publish_pending(incident_id, pending_events, blackboard_copy)
-        self.notify_worker()
+        if created_new:
+            await self._publish_pending(incident_id, pending_events, blackboard_copy)
+            self.notify_worker()
         return incident
 
     async def ingest_alertmanager_alert(

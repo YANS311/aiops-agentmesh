@@ -31,6 +31,7 @@ import {
 } from '../api/copilot';
 import type { ActorInfo, ConsensusReport, RoleType, TraceEvent } from '../types';
 import { CopilotSessionController, isAbortError } from '../copilot/sessionGuard';
+import { SubmitDeduplicator } from '../copilot/idempotency';
 
 const LAST_CONV_STORAGE_KEY = 'aiops_copilot_last_conversation_id';
 
@@ -105,6 +106,7 @@ export function CopilotPage({
   if (sessionCtrlRef.current === null) {
     sessionCtrlRef.current = new CopilotSessionController(activeRole);
   }
+  const dedupRef = useRef<SubmitDeduplicator>(new SubmitDeduplicator());
 
   useEffect(() => {
     const ctrl = new CopilotSessionController(activeRole);
@@ -331,17 +333,24 @@ export function CopilotPage({
 
   const submitMessage = async (textToSend: string) => {
     const cleaned = textToSend.trim();
-    if (!cleaned || sending) return;
+    if (!cleaned) return;
     if (!token) {
       onOpenTokenModal();
       return;
     }
     const ctrl = sessionCtrlRef.current;
     if (!ctrl) return;
+
+    // Synchronous lock before any await to prevent same-frame double clicks
+    const initialConvKey = activeConvId ?? '__new__';
+    const lease = dedupRef.current.begin(initialConvKey, cleaned);
+    if (!lease) return;
+
     const roleAtStart = activeRole;
     setSending(true);
     setErrorMsg(null);
     let snap = ctrl.snapshot();
+    let retainForRetry = false;
     try {
       let targetConvId = activeConvId;
       if (!targetConvId) {
@@ -359,7 +368,7 @@ export function CopilotPage({
       }
 
       const sendAbort = ctrl.trackAbortController('send');
-      await sendCopilotMessage(targetConvId, cleaned, token, sendAbort.signal);
+      await sendCopilotMessage(targetConvId, cleaned, token, sendAbort.signal, lease.operationId);
       if (ctrl.isStale(snap)) return;
       setInputText('');
 
@@ -383,9 +392,19 @@ export function CopilotPage({
         setTraces(hist);
       }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        isAbortError(err) ||
+        msg.includes('OPERATION_IN_PROGRESS') ||
+        msg.includes('Failed to fetch') ||
+        msg.includes('NetworkError')
+      ) {
+        retainForRetry = true;
+      }
       if (isAbortError(err) || ctrl.isStale(snap)) return;
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(msg);
     } finally {
+      dedupRef.current.end(lease.operationId, { retainForRetry });
       if (!ctrl.isRoleStale(roleAtStart)) {
         setSending(false);
       }
@@ -558,8 +577,9 @@ export function CopilotPage({
                   <button
                     key={prompt}
                     type="button"
+                    disabled={sending}
                     onClick={() => void submitMessage(prompt)}
-                    className="text-left rounded-lg border border-slate-700/80 bg-slate-800/60 hover:border-indigo-500/60 px-3 py-2 text-xs text-slate-200 transition cursor-pointer"
+                    className="text-left rounded-lg border border-slate-700/80 bg-slate-800/60 hover:border-indigo-500/60 disabled:opacity-50 disabled:cursor-not-allowed px-3 py-2 text-xs text-slate-200 transition cursor-pointer"
                   >
                     {prompt}
                   </button>
@@ -573,8 +593,9 @@ export function CopilotPage({
             </div>
           )}
 
-          {detail?.messages.map((msg: CopilotMessage) => {
+          {detail?.messages.map((msg: CopilotMessage, idx: number) => {
             const isUser = msg.role === 'user';
+            const isLatestMessage = idx === detail.messages.length - 1;
             const cardCls = isUser
               ? 'bg-indigo-600/25 border-indigo-500/40 ml-8'
               : msg.message_type === 'refusal'
@@ -613,8 +634,9 @@ export function CopilotPage({
                       <button
                         key={svc}
                         type="button"
+                        disabled={sending || !isLatestMessage}
                         onClick={() => void submitMessage(`目标服务是 ${svc}`)}
-                        className="px-2 py-1 rounded border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 text-[11px] text-amber-200 cursor-pointer"
+                        className="px-2 py-1 rounded border border-amber-400/40 bg-amber-500/15 hover:bg-amber-500/25 disabled:opacity-40 disabled:cursor-not-allowed text-[11px] text-amber-200 cursor-pointer"
                       >
                         选择 {svc}
                       </button>

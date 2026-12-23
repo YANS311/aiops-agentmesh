@@ -63,6 +63,9 @@ export interface CopilotTurnResponse {
   user_message: CopilotMessage;
   assistant_message: CopilotMessage;
   incident?: IncidentSummary | null;
+  operation_id?: string | null;
+  operation_status?: string;
+  idempotent_replay?: boolean;
 }
 
 function copilotHeaders(token: string, jsonContent = false): Record<string, string> {
@@ -152,14 +155,19 @@ export async function sendCopilotMessage(
   conversationId: string,
   content: string,
   token: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  operationId?: string
 ): Promise<CopilotTurnResponse> {
+  const headers = copilotHeaders(token, true);
+  if (operationId) {
+    headers['Idempotency-Key'] = operationId;
+  }
   const resp = await fetch(
     `/api/v1/copilot/conversations/${encodeURIComponent(conversationId)}/messages`,
     {
       method: 'POST',
-      headers: copilotHeaders(token, true),
-      body: JSON.stringify({ content }),
+      headers,
+      body: JSON.stringify({ content, operation_id: operationId ?? null }),
       signal,
     }
   );

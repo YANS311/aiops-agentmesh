@@ -1781,6 +1781,7 @@ async def post_copilot_message_endpoint(
     from app.copilot.service import (
         CopilotAccessDeniedError,
         CopilotNotFoundError,
+        CopilotOperationConflictError,
         handle_user_message,
     )
 
@@ -1791,15 +1792,19 @@ async def post_copilot_message_endpoint(
         for p in peers
         if p.enabled and p.card is not None
     ]
+    op_id = body.operation_id or request.headers.get("idempotency-key")
     try:
-        conv, user_msg, asst_msg, incident = await handle_user_message(
-            orch=orch,
-            skill_registry=request.app.state.skill_registry,
-            settings=request.app.state.settings,
-            conversation_id=conversation_id,
-            actor=actor,
-            content=body.content,
-            available_peers=available_peers,
+        conv, user_msg, asst_msg, incident, effective_op_id, op_status, is_replay = (
+            await handle_user_message(
+                orch=orch,
+                skill_registry=request.app.state.skill_registry,
+                settings=request.app.state.settings,
+                conversation_id=conversation_id,
+                actor=actor,
+                content=body.content,
+                available_peers=available_peers,
+                operation_id=op_id,
+            )
         )
     except CopilotNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -1807,6 +1812,13 @@ async def post_copilot_message_endpoint(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+    except CopilotOperationConflictError as exc:
+        headers = {"Retry-After": "1"} if exc.code == "OPERATION_IN_PROGRESS" else None
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": exc.message},
+            headers=headers,
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
@@ -1816,6 +1828,9 @@ async def post_copilot_message_endpoint(
         user_message=CopilotMessageOut.model_validate(user_msg),
         assistant_message=CopilotMessageOut.model_validate(asst_msg),
         incident=IncidentSummaryOut.model_validate(incident) if incident is not None else None,
+        operation_id=effective_op_id,
+        operation_status=op_status,
+        idempotent_replay=is_replay,
     )
 
 
