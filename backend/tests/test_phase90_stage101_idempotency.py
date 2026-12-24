@@ -269,22 +269,71 @@ async def test_failed_and_uncertain_operations_never_masquerade_as_completed(
             assert r_fail_retry.status_code == 409
             assert r_fail_retry.json()["detail"]["code"] == "OPERATION_FAILED"
 
-            # Mid-finalization failure AFTER Incident creation marks operation UNCERTAIN (0 duplicate Incidents)
+            # Atomic TX2 failure rolls back Incident + Task together (0 orphans, FAILED op)
             app.state.orchestrator.llm = _CountingMockLLM()
-            op_unc = f"op-unc-{uuid4().hex}"
-            real_append = copilot_service._append_turn
+            op_rollback = f"op-rb-{uuid4().hex}"
+            real_commit = copilot_service._commit_incident_and_turn_atomically
 
-            async def boom_append(*args, **kwargs):
-                raise RuntimeError("simulated DB commit failure after incident launch")
+            async def boom_commit(*args, **kwargs):
+                raise RuntimeError("simulated DB commit failure inside atomic TX2")
 
-            with patch.object(copilot_service, "_append_turn", side_effect=boom_append):
-                r_unc = await client.post(
+            with patch.object(copilot_service, "_commit_incident_and_turn_atomically", side_effect=boom_commit):
+                r_rb = await client.post(
                     f"/api/v1/copilot/conversations/{conv_id}/messages",
                     headers=headers,
-                    json={"content": "帮我排查 order-ledger 的锁等待", "operation_id": op_unc},
+                    json={"content": "帮我排查 order-ledger 的锁等待", "operation_id": op_rollback},
                 )
-            assert r_unc.status_code >= 500
-            assert copilot_service._append_turn is real_append
+            assert r_rb.status_code >= 500
+            assert copilot_service._commit_incident_and_turn_atomically is real_commit
+
+            r_rb_retry = await client.post(
+                f"/api/v1/copilot/conversations/{conv_id}/messages",
+                headers=headers,
+                json={"content": "帮我排查 order-ledger 的锁等待", "operation_id": op_rollback},
+            )
+            assert r_rb_retry.status_code == 409
+            assert r_rb_retry.json()["detail"]["code"] == "OPERATION_FAILED"
+
+            # Legacy/synthetic UNCERTAIN op with committed Incident -> 409 until reconciled (strictly 1 Incident)
+            from uuid import UUID
+            import hashlib
+            from app.db.models import CopilotMessageOperation
+
+            op_unc = f"op-unc-{uuid4().hex}"
+            req_hash = hashlib.sha256("帮我排查 order-ledger 的锁等待".encode("utf-8")).hexdigest()
+            derived_key = copilot_service.derive_copilot_incident_idempotency_key(
+                team_id="default-sre-team",
+                owner_actor_id="sre-lead-01",
+                conversation_id=UUID(conv_id),
+                operation_id=op_unc,
+            )
+            async with session_factory() as sess:
+                async with sess.begin():
+                    inc = Incident(
+                        idempotency_key=derived_key,
+                        title="[P1] Synthetic Unlinked Copilot Incident",
+                        severity="P1",
+                        service_name="order-ledger",
+                        team_id="default-sre-team",
+                        fault_type="slow_sql_lock_contention",
+                        status="OPEN",
+                        alert_payload={"source": "copilot_readonly"},
+                        blackboard={"stage": "OPEN"},
+                    )
+                    sess.add(inc)
+                    await sess.flush()
+                    sess.add(
+                        CopilotMessageOperation(
+                            conversation_id=UUID(conv_id),
+                            owner_actor_id="sre-lead-01",
+                            operation_id=op_unc,
+                            request_hash=req_hash,
+                            status="UNCERTAIN",
+                            fencing_token=1,
+                            incident_id=inc.id,
+                            error_code="POST_LAUNCH_FINALIZATION_ERROR",
+                        )
+                    )
 
             r_unc_retry = await client.post(
                 f"/api/v1/copilot/conversations/{conv_id}/messages",
@@ -293,6 +342,13 @@ async def test_failed_and_uncertain_operations_never_masquerade_as_completed(
             )
             assert r_unc_retry.status_code == 409
             assert r_unc_retry.json()["detail"]["code"] == "OPERATION_UNCERTAIN"
+
+            r_rec = await client.post(
+                f"/api/v1/copilot/conversations/{conv_id}/operations/{op_unc}/reconcile",
+                headers=headers,
+            )
+            assert r_rec.status_code == 200
+            assert r_rec.json()["operation_status"] == "COMPLETED"
 
     async with session_factory() as sess:
         assert int((await sess.execute(select(func.count(Incident.id)))).scalar_one()) == 1

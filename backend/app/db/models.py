@@ -460,6 +460,13 @@ class CopilotMessageOperation(Base):
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="IN_PROGRESS", server_default=text("'IN_PROGRESS'")
     )
+    fencing_token: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=1, server_default=text("1")
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     user_message_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("copilot_messages.id", ondelete="SET NULL"), nullable=True
     )
@@ -486,4 +493,9 @@ class CopilotMessageOperation(Base):
             name="uq_copilot_msg_ops_conv_actor_op",
         ),
         Index("ix_copilot_msg_ops_status_updated", "status", "updated_at"),
+        Index(
+            "ix_copilot_msg_ops_in_progress_lease",
+            "lease_expires_at",
+            postgresql_where=text("status = 'IN_PROGRESS'"),
+        ),
     )

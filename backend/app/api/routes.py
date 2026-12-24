@@ -54,6 +54,7 @@ from app.api.schemas import (
     CopilotConversationSummaryOut,
     CopilotMessageCreateRequest,
     CopilotMessageOut,
+    CopilotOperationReconcileResponse,
     CopilotTurnResponse,
     GuidanceConnectionOut,
     GuidanceDependencyStatus,
@@ -1916,4 +1917,68 @@ async def sync_copilot_conversation_endpoint(
         pending_context=dict(conv.pending_context or {}),
         messages=[CopilotMessageOut.model_validate(m) for m in (conv.messages or [])],
         incident=IncidentDetailOut.model_validate(incident) if incident is not None else None,
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/operations/{operation_id}/reconcile",
+    response_model=CopilotOperationReconcileResponse,
+)
+async def reconcile_copilot_operation_endpoint(
+    conversation_id: UUID,
+    operation_id: str,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotOperationReconcileResponse:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotIdempotencyValidationError,
+        CopilotNotFoundError,
+        CopilotOperationConflictError,
+        reconcile_operation,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        (
+            op_status,
+            reconciled_action,
+            safe_to_retry,
+            conv,
+            user_msg,
+            asst_msg,
+            incident,
+        ) = await reconcile_operation(
+            orch=orch,
+            conversation_id=conversation_id,
+            operation_id=operation_id,
+            actor=actor,
+        )
+    except CopilotIdempotencyValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+    except CopilotOperationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+    return CopilotOperationReconcileResponse(
+        operation_id=operation_id,
+        operation_status=op_status,
+        reconciled_action=reconciled_action,
+        safe_to_retry=safe_to_retry,
+        conversation=CopilotConversationSummaryOut.model_validate(conv),
+        user_message=CopilotMessageOut.model_validate(user_msg) if user_msg is not None else None,
+        assistant_message=CopilotMessageOut.model_validate(asst_msg) if asst_msg is not None else None,
+        incident=IncidentSummaryOut.model_validate(incident) if incident is not None else None,
     )

@@ -394,3 +394,14 @@ class CopilotTurnResponse(BaseModel):
     operation_id: str | None = None
     operation_status: str = "COMPLETED"
     idempotent_replay: bool = False
+
+
+class CopilotOperationReconcileResponse(BaseModel):
+    operation_id: str
+    operation_status: str
+    reconciled_action: str
+    safe_to_retry: bool = False
+    conversation: CopilotConversationSummaryOut
+    user_message: CopilotMessageOut | None = None
+    assistant_message: CopilotMessageOut | None = None
+    incident: IncidentSummaryOut | None = None
