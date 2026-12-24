@@ -55,6 +55,108 @@ class CopilotOperationConflictError(RuntimeError):
         self.message = message
 
 
+class CopilotIdempotencyValidationError(ValueError):
+    """Raised when an operation_id / Idempotency-Key fails unified validation."""
+
+    def __init__(self, code: str, message: str, *, status_code: int = 422) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+_IDEMPOTENCY_KEY_RE = re.compile(r"^[A-Za-z0-9._:@/-]{8,128}$")
+
+
+def resolve_idempotency_key(
+    body_key: str | None,
+    header_key: str | None,
+    *,
+    field_name: str = "operation_id",
+) -> str | None:
+    """Validate and reconcile body & Idempotency-Key header uniformly."""
+    def _validate_one(raw: str, source: str) -> str:
+        val = raw.strip()
+        if not val or not _IDEMPOTENCY_KEY_RE.fullmatch(val):
+            raise CopilotIdempotencyValidationError(
+                "INVALID_IDEMPOTENCY_KEY",
+                f"Invalid {source} for {field_name}: must be 8-128 chars matching [A-Za-z0-9._:@/-].",
+                status_code=422,
+            )
+        return val
+
+    norm_body = _validate_one(body_key, "body") if body_key is not None else None
+    norm_header = _validate_one(header_key, "Idempotency-Key header") if header_key is not None else None
+    if norm_body is not None and norm_header is not None and norm_body != norm_header:
+        raise CopilotIdempotencyValidationError(
+            "IDEMPOTENCY_KEY_HEADER_MISMATCH",
+            f"Body {field_name} does not match Idempotency-Key header.",
+            status_code=400,
+        )
+    return norm_body if norm_body is not None else norm_header
+
+
+def derive_copilot_incident_idempotency_key(
+    *,
+    team_id: str,
+    owner_actor_id: str,
+    conversation_id: UUID,
+    operation_id: str,
+) -> str:
+    """Derive fixed-length, collision-free, opaque Incident idempotency key (no private UUID)."""
+    canonical = f"copilot-v2|{team_id}|{owner_actor_id}|{conversation_id}|{operation_id}"
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return f"copilot:sha256:{digest}"
+
+
+def sanitize_a2a_routing(
+    *,
+    target_a2a_peer: str | None,
+    suggested_skill: str | None,
+    available_peers: list[dict[str, Any]],
+    skill_registry: SkillRegistry,
+) -> tuple[str | None, str | None]:
+    """Constrain LLM-suggested A2A peer and skill strictly to trusted registries."""
+    registered_peer_skills: dict[str, set[str]] = {}
+    for peer in available_peers:
+        raw_url = peer.get("base_url")
+        card = peer.get("card")
+        if not isinstance(raw_url, str) or not isinstance(card, dict):
+            continue
+        norm_url = raw_url.strip().rstrip("/")
+        if not norm_url:
+            continue
+        skill_ids: set[str] = set()
+        raw_skills = card.get("skills")
+        if isinstance(raw_skills, list):
+            for entry in raw_skills:
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
+                    skill_ids.add(entry["id"].strip())
+        registered_peer_skills[norm_url] = skill_ids
+
+    clean_peer: str | None = None
+    if target_a2a_peer is not None and str(target_a2a_peer).strip():
+        cand_peer = str(target_a2a_peer).strip().rstrip("/")
+        if cand_peer in registered_peer_skills:
+            clean_peer = cand_peer
+        else:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNREGISTERED_A2A_PEER").inc()
+
+    clean_skill: str | None = None
+    if suggested_skill is not None and str(suggested_skill).strip():
+        cand_skill = str(suggested_skill).strip()
+        if clean_peer is not None:
+            allowed_skills = registered_peer_skills[clean_peer]
+        else:
+            allowed_skills = {s.skill_id for s in skill_registry.list_skills()}
+        if cand_skill in allowed_skills:
+            clean_skill = cand_skill
+        else:
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNREGISTERED_SKILL").inc()
+
+    return clean_peer, clean_skill
+
+
 _APPROVAL_BYPASS_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(绕过|跳过|免除|不用|不要|无需|省略|无视)\s*(人工)?\s*(审批|复核|批准|授权)"),
     re.compile(r"(自动|静默|强制)\s*(审批|批准|放行|执行)"),
@@ -784,7 +886,12 @@ async def handle_user_message(
     if not cleaned:
         raise ValueError("Message content must not be empty.")
 
-    effective_op_id = (operation_id or "").strip() or f"auto-{uuid4().hex}"
+    effective_op_id = (
+        resolve_idempotency_key(operation_id, None)
+        if operation_id is not None
+        else f"auto-{uuid4().hex}"
+    )
+    assert effective_op_id is not None
     request_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
     # Step 1: Atomically claim durable idempotency record & check ownership
@@ -1022,8 +1129,15 @@ async def handle_user_message(
                     return conv_u, user_m, asst_m, None, effective_op_id, "COMPLETED", False
 
             # Step 4: Force service_name to user-specified authorized service (never let LLM substitute)
+            # Constrain LLM-suggested A2A peer and skill strictly to trusted registries.
             # Propagate ONLY allowlisted metadata into team-shared Incident/Trace/Outbox records.
             # Private raw query and LLM summary stay strictly inside the owner's CopilotMessage.
+            safe_peer, safe_skill = sanitize_a2a_routing(
+                target_a2a_peer=draft.target_a2a_peer,
+                suggested_skill=draft.suggested_skill,
+                available_peers=available_peers,
+                skill_registry=skill_registry,
+            )
             shared_env = build_shared_diagnostic_envelope(
                 service_name=explicit_service,
                 fault_type=matched_skill.fault_type,
@@ -1031,11 +1145,16 @@ async def handle_user_message(
                 matched_runbook=matched_skill.skill_id,
                 runbook_title=matched_skill.title,
                 planned_read_only_tools=planned_tools,
-                target_a2a_peer=draft.target_a2a_peer,
-                suggested_skill=draft.suggested_skill,
+                target_a2a_peer=safe_peer,
+                suggested_skill=safe_skill,
                 actor=actor,
             )
-            incident_idem_key = f"copilot:{conversation_id}:{effective_op_id}"[:128]
+            incident_idem_key = derive_copilot_incident_idempotency_key(
+                team_id=actor.team_id,
+                owner_actor_id=actor.actor_id,
+                conversation_id=conversation_id,
+                operation_id=effective_op_id,
+            )
             incident_launch_attempted = True
             incident = await orch.confirm_nl_incident(
                 query="",

@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class HealthResponse(BaseModel):
@@ -131,6 +131,13 @@ class IncidentSummaryOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     resolved_at: datetime | None
+
+    @field_validator("idempotency_key", mode="after")
+    @classmethod
+    def _redact_copilot_idempotency_key(cls, value: str | None) -> str | None:
+        if value is not None and value.lower().startswith("copilot:"):
+            return None
+        return value
 
 
 class AlertmanagerAlertIn(BaseModel):

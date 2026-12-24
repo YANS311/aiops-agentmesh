@@ -309,6 +309,20 @@ class AIOpsOrchestrator:
         """
         is_copilot_private = source_channel == "copilot_readonly"
         if is_copilot_private:
+            if severity not in {"P0", "P1", "P2", "P3"}:
+                raise ValueError(f"Invalid severity for copilot_readonly incident: {severity}")
+            if self.skill_registry.get_by_id(matched_runbook) is None:
+                raise ValueError(f"Unregistered runbook for copilot_readonly incident: {matched_runbook}")
+            def _safe_identifier(val: str | None, *, max_len: int) -> str | None:
+                if val is None:
+                    return None
+                cleaned_val = val.strip()
+                if not cleaned_val or len(cleaned_val) > max_len or any(c.isspace() or ord(c) < 32 for c in cleaned_val):
+                    return None
+                return cleaned_val
+
+            target_a2a_peer = _safe_identifier(target_a2a_peer, max_len=512)
+            suggested_skill = _safe_identifier(suggested_skill, max_len=128)
             resolved_title = (
                 shared_title
                 or f"[{severity}] {runbook_title or matched_runbook} on {service_name} ({fault_type})"

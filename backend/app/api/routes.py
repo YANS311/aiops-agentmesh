@@ -1818,19 +1818,30 @@ async def post_copilot_message_endpoint(
 ) -> CopilotTurnResponse:
     from app.copilot.service import (
         CopilotAccessDeniedError,
+        CopilotIdempotencyValidationError,
         CopilotNotFoundError,
         CopilotOperationConflictError,
         handle_user_message,
+        resolve_idempotency_key,
     )
 
     orch = _get_orchestrator(request)
+    try:
+        op_id = resolve_idempotency_key(
+            body.operation_id,
+            request.headers.get("idempotency-key"),
+        )
+    except CopilotIdempotencyValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     peers = await list_a2a_peers(request, actor)
     available_peers = [
         {"base_url": p.base_url, "card": p.card}
         for p in peers
         if p.enabled and p.card is not None
     ]
-    op_id = body.operation_id or request.headers.get("idempotency-key")
     try:
         conv, user_msg, asst_msg, incident, effective_op_id, op_status, is_replay = (
             await handle_user_message(
