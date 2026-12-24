@@ -320,6 +320,7 @@ class DLQListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+    quarantined_orphan_count: int = 0
     items: list[DLQItemOut] = Field(default_factory=list)
 
 

@@ -1390,6 +1390,43 @@ async def get_incident_observability(
 
 
 _SIDE_EFFECT_OUTCOMES = {"VERIFIED", "SIMULATED", "EXECUTED"}
+_DLQ_NOT_FOUND_DETAIL = "DLQ item not found"
+
+
+def _classify_dlq_ownership(
+    *,
+    item_type: str,
+    item_incident_id: UUID,
+    incident: Incident | None,
+    actor: Actor,
+    trace_event: TraceEvent | None = None,
+    embedded_payloads: tuple[dict[str, Any] | None, ...] = (),
+) -> str:
+    """Classify DLQ record ownership strictly (Fail-Closed).
+
+    Returns one of: "authorized", "cross_team", or "anomalous".
+    Never raises so list endpoints can quarantine/report anomalous rows
+    without masking them via INNER JOIN filters.
+    """
+    actor_team = (actor.team_id or "").strip()
+    if not actor_team:
+        return "anomalous"
+    if incident is None:
+        return "anomalous"
+    inc_team = (incident.team_id or "").strip()
+    if not inc_team:
+        return "anomalous"
+    if item_type == "outbox":
+        if trace_event is None or trace_event.incident_id != item_incident_id:
+            return "anomalous"
+    for payload in (*embedded_payloads, incident.alert_payload):
+        if isinstance(payload, dict) and "team_id" in payload and payload["team_id"] is not None:
+            p_team = str(payload["team_id"]).strip()
+            if not p_team or p_team != inc_team:
+                return "anomalous"
+    if inc_team != actor_team:
+        return "cross_team"
+    return "authorized"
 
 
 @router.get("/reliability/dlq", response_model=DLQListResponse)
@@ -1400,18 +1437,45 @@ async def list_dlq_items(
     offset: int = Query(default=0, ge=0),
     actor: Actor = Depends(require_sre_approver),
 ) -> DLQListResponse:
-    """List DEAD_LETTER outbox events and failed/dead-lettered agent tasks (SRE_APPROVER only)."""
+    """List team-scoped DEAD_LETTER outbox events and agent tasks (SRE_APPROVER only).
+
+    Uses LEFT OUTER JOIN so orphan or broken-ownership records are explicitly
+    detected, quarantined (Fail-Closed), and counted rather than silently masked.
+    """
     items: list[DLQItemOut] = []
+    quarantined_orphan_count = 0
     async with request.app.state.session_factory() as session:
         if item_type in {"all", "outbox"}:
             outbox_rows = (
                 await session.execute(
-                    select(OutboxEvent)
+                    select(OutboxEvent, Incident, TraceEvent)
+                    .outerjoin(Incident, Incident.id == OutboxEvent.incident_id)
+                    .outerjoin(TraceEvent, TraceEvent.id == OutboxEvent.trace_event_id)
                     .where(OutboxEvent.status == "DEAD_LETTER")
                     .order_by(OutboxEvent.dead_lettered_at.desc().nullslast(), OutboxEvent.id.desc())
                 )
-            ).scalars().all()
-            for row in outbox_rows:
+            ).all()
+            for row, inc, tr in outbox_rows:
+                cls = _classify_dlq_ownership(
+                    item_type="outbox",
+                    item_incident_id=row.incident_id,
+                    incident=inc,
+                    actor=actor,
+                    trace_event=tr,
+                    embedded_payloads=(row.payload, tr.payload if tr is not None else None),
+                )
+                if cls == "anomalous":
+                    quarantined_orphan_count += 1
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Quarantined anomalous outbox DLQ item=%s incident=%s actor=%s",
+                        row.id,
+                        row.incident_id,
+                        actor.actor_id,
+                    )
+                    continue
+                if cls != "authorized":
+                    continue
                 items.append(
                     DLQItemOut(
                         item_type="outbox",
@@ -1431,15 +1495,35 @@ async def list_dlq_items(
         if item_type in {"all", "task"}:
             task_rows = (
                 await session.execute(
-                    select(AgentTask)
+                    select(AgentTask, Incident)
+                    .outerjoin(Incident, Incident.id == AgentTask.incident_id)
                     .where(
                         (AgentTask.status == "DEAD_LETTER")
                         | (AgentTask.dead_lettered_at.is_not(None))
                     )
                     .order_by(AgentTask.dead_lettered_at.desc().nullslast(), AgentTask.created_at.desc())
                 )
-            ).scalars().all()
-            for t in task_rows:
+            ).all()
+            for t, inc in task_rows:
+                cls = _classify_dlq_ownership(
+                    item_type="task",
+                    item_incident_id=t.incident_id,
+                    incident=inc,
+                    actor=actor,
+                    embedded_payloads=(t.input_payload, t.output_payload),
+                )
+                if cls == "anomalous":
+                    quarantined_orphan_count += 1
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Quarantined anomalous task DLQ item=%s incident=%s actor=%s",
+                        t.id,
+                        t.incident_id,
+                        actor.actor_id,
+                    )
+                    continue
+                if cls != "authorized":
+                    continue
                 items.append(
                     DLQItemOut(
                         item_type="task",
@@ -1462,7 +1546,115 @@ async def list_dlq_items(
     )
     total = len(items)
     sliced = items[offset : offset + limit]
-    return DLQListResponse(total=total, limit=limit, offset=offset, items=sliced)
+    return DLQListResponse(
+        total=total,
+        limit=limit,
+        offset=offset,
+        quarantined_orphan_count=quarantined_orphan_count,
+        items=sliced,
+    )
+
+
+@router.get("/reliability/dlq/{item_type}/{item_id}", response_model=DLQItemOut)
+async def get_dlq_item(
+    item_type: str,
+    item_id: str,
+    request: Request,
+    actor: Actor = Depends(require_sre_approver),
+) -> DLQItemOut:
+    """Fetch a single team-scoped DLQ item detail (uniform 404 anti-enumeration)."""
+    if item_type not in {"outbox", "task"}:
+        raise HTTPException(status_code=400, detail="item_type must be 'outbox' or 'task'")
+
+    async with request.app.state.session_factory() as session:
+        if item_type == "outbox":
+            try:
+                outbox_pk = int(item_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid outbox item_id") from exc
+            row_pair = (
+                await session.execute(
+                    select(OutboxEvent, Incident, TraceEvent)
+                    .outerjoin(Incident, Incident.id == OutboxEvent.incident_id)
+                    .outerjoin(TraceEvent, TraceEvent.id == OutboxEvent.trace_event_id)
+                    .where(OutboxEvent.id == outbox_pk)
+                )
+            ).first()
+            if row_pair is None:
+                raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+            row, inc, tr = row_pair
+            cls = _classify_dlq_ownership(
+                item_type="outbox",
+                item_incident_id=row.incident_id,
+                incident=inc,
+                actor=actor,
+                trace_event=tr,
+                embedded_payloads=(row.payload, tr.payload if tr is not None else None),
+            )
+            if cls == "anomalous":
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                logger.warning("Blocked anomalous outbox DLQ detail item=%s actor=%s", item_id, actor.actor_id)
+                raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+            if cls != "authorized" or row.status != "DEAD_LETTER":
+                if cls == "cross_team":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+                raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+            return DLQItemOut(
+                item_type="outbox",
+                item_id=str(row.id),
+                incident_id=row.incident_id,
+                status=row.status,
+                event_or_role=row.event_type,
+                action_type="OUTBOX_RELAY",
+                retry_count=row.retry_count,
+                last_error=row.last_error,
+                dead_letter_reason=row.dead_letter_reason,
+                dead_lettered_at=row.dead_lettered_at,
+                created_at=row.created_at,
+            )
+
+        try:
+            task_pk = UUID(item_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid task UUID item_id") from exc
+        row_pair = (
+            await session.execute(
+                select(AgentTask, Incident)
+                .outerjoin(Incident, Incident.id == AgentTask.incident_id)
+                .where(AgentTask.id == task_pk)
+            )
+        ).first()
+        if row_pair is None:
+            raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+        t, inc = row_pair
+        cls = _classify_dlq_ownership(
+            item_type="task",
+            item_incident_id=t.incident_id,
+            incident=inc,
+            actor=actor,
+            embedded_payloads=(t.input_payload, t.output_payload),
+        )
+        if cls == "anomalous":
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+            logger.warning("Blocked anomalous task DLQ detail item=%s actor=%s", item_id, actor.actor_id)
+            raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+        if cls != "authorized" or (t.status != "DEAD_LETTER" and t.dead_lettered_at is None):
+            if cls == "cross_team":
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+            raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+        return DLQItemOut(
+            item_type="task",
+            item_id=str(t.id),
+            incident_id=t.incident_id,
+            status=t.status,
+            event_or_role=t.agent_role,
+            action_type=t.action_type,
+            retry_count=t.attempt_count,
+            last_error=t.error_message,
+            dead_letter_reason=t.dead_letter_reason,
+            dead_lettered_at=t.dead_lettered_at,
+            created_at=t.created_at,
+        )
 
 
 @router.post("/reliability/dlq/{item_type}/{item_id}/replay", response_model=DLQReplayResponse)
@@ -1472,7 +1664,7 @@ async def replay_dlq_item(
     request: Request,
     actor: Actor = Depends(require_sre_approver),
 ) -> DLQReplayResponse:
-    """Safely replay a DEAD_LETTER outbox event or task (Fail-Closed if side effects exist)."""
+    """Safely replay a team-scoped DEAD_LETTER outbox event or task (uniform 404 anti-enumeration, Fail-Closed)."""
     if item_type not in {"outbox", "task"}:
         raise HTTPException(status_code=400, detail="item_type must be 'outbox' or 'task'")
 
@@ -1496,19 +1688,57 @@ async def replay_dlq_item(
                     )
                 ).scalar_one_or_none()
                 if outbox_row is None:
-                    raise HTTPException(status_code=404, detail=f"Outbox DLQ item {item_id} not found")
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+
+                incident_id = outbox_row.incident_id
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                trace_row = (
+                    await session.execute(
+                        select(TraceEvent).where(TraceEvent.id == outbox_row.trace_event_id)
+                    )
+                ).scalar_one_or_none()
+
+                cls = _classify_dlq_ownership(
+                    item_type="outbox",
+                    item_incident_id=incident_id,
+                    incident=incident,
+                    actor=actor,
+                    trace_event=trace_row,
+                    embedded_payloads=(
+                        outbox_row.payload,
+                        trace_row.payload if trace_row is not None else None,
+                    ),
+                )
+                if cls == "anomalous":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Security audit: blocked anomalous outbox DLQ replay item=%s incident=%s actor=%s",
+                        item_id,
+                        incident_id,
+                        actor.actor_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                if cls != "authorized":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+                    logger.warning(
+                        "Security audit: blocked cross-team outbox DLQ replay item=%s actor=%s team=%s",
+                        item_id,
+                        actor.actor_id,
+                        actor.team_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                assert incident is not None
+
                 if outbox_row.status != "DEAD_LETTER":
                     raise HTTPException(
                         status_code=409,
                         detail=f"Outbox item {item_id} is in status={outbox_row.status}, not DEAD_LETTER",
                     )
-                incident_id = outbox_row.incident_id
                 replayed_incident_id = incident_id
-                incident = (
-                    await session.execute(
-                        select(Incident).where(Incident.id == incident_id).with_for_update()
-                    )
-                ).scalar_one()
                 approval = (
                     await session.execute(
                         select(RemediationApproval).where(
@@ -1584,20 +1814,49 @@ async def replay_dlq_item(
                     )
                 ).scalar_one_or_none()
                 if task_row is None:
-                    raise HTTPException(status_code=404, detail=f"Task DLQ item {item_id} not found")
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+
+                incident_id = task_row.incident_id
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+
+                cls = _classify_dlq_ownership(
+                    item_type="task",
+                    item_incident_id=incident_id,
+                    incident=incident,
+                    actor=actor,
+                    embedded_payloads=(task_row.input_payload, task_row.output_payload),
+                )
+                if cls == "anomalous":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Security audit: blocked anomalous task DLQ replay item=%s incident=%s actor=%s",
+                        item_id,
+                        incident_id,
+                        actor.actor_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                if cls != "authorized":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+                    logger.warning(
+                        "Security audit: blocked cross-team task DLQ replay item=%s actor=%s team=%s",
+                        item_id,
+                        actor.actor_id,
+                        actor.team_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                assert incident is not None
+
                 if task_row.status != "DEAD_LETTER" and task_row.dead_lettered_at is None:
                     raise HTTPException(
                         status_code=409,
                         detail=f"Task {item_id} is in status={task_row.status}, not dead-lettered",
                     )
 
-                incident_id = task_row.incident_id
                 replayed_incident_id = incident_id
-                incident = (
-                    await session.execute(
-                        select(Incident).where(Incident.id == incident_id).with_for_update()
-                    )
-                ).scalar_one()
                 approval = (
                     await session.execute(
                         select(RemediationApproval).where(
