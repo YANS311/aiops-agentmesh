@@ -390,6 +390,15 @@ class CopilotConversation(Base):
     pending_context: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
     )
+    creation_idempotency_key: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
+    creation_request_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -405,6 +414,14 @@ class CopilotConversation(Base):
 
     __table_args__ = (
         Index("ix_copilot_conversations_owner_updated", "owner_actor_id", "updated_at", "id"),
+        Index(
+            "uq_copilot_conversations_owner_team_create_key",
+            "owner_actor_id",
+            "team_id",
+            "creation_idempotency_key",
+            unique=True,
+            postgresql_where=text("creation_idempotency_key IS NOT NULL"),
+        ),
     )
 
 

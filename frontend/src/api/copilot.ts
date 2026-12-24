@@ -56,6 +56,9 @@ export interface CopilotConversationDetail extends CopilotConversationSummary {
   pending_context: Record<string, unknown>;
   messages: CopilotMessage[];
   incident?: IncidentDetail | null;
+  conversation_version?: number;
+  latest_message_id?: number;
+  latest_trace_id?: number;
 }
 
 export interface CopilotTurnResponse {
@@ -128,12 +131,17 @@ export async function listCopilotConversations(
 export async function createCopilotConversation(
   token: string,
   title?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  idempotencyKey?: string
 ): Promise<CopilotConversationSummary> {
+  const headers = copilotHeaders(token, true);
+  if (idempotencyKey) {
+    headers['Idempotency-Key'] = idempotencyKey;
+  }
   const resp = await fetch('/api/v1/copilot/conversations', {
     method: 'POST',
-    headers: copilotHeaders(token, true),
-    body: JSON.stringify({ title: title ?? null }),
+    headers,
+    body: JSON.stringify({ title: title ?? null, idempotency_key: idempotencyKey ?? null }),
     signal,
   });
   return parseCopilotResponse<CopilotConversationSummary>(resp);

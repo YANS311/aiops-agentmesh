@@ -15,7 +15,7 @@ import re
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -31,6 +31,7 @@ from app.db.models import (
     CopilotMessage,
     CopilotMessageOperation,
     Incident,
+    TraceEvent,
 )
 from app.observability.metrics import FAIL_CLOSED_BLOCKS_TOTAL
 from app.observability.telemetry import get_tracer, sanitize_span_attributes
@@ -619,10 +620,62 @@ async def create_conversation(
     actor: Actor,
     *,
     title: str | None = None,
+    creation_idempotency_key: str | None = None,
 ) -> CopilotConversation:
     clean_title = (title or "").strip()[:120] or "新排障会话"
+    norm_key = (
+        resolve_idempotency_key(creation_idempotency_key, None, field_name="idempotency_key")
+        if creation_idempotency_key is not None
+        else None
+    )
+    req_hash = hashlib.sha256(clean_title.encode("utf-8")).hexdigest()
     async with session_factory() as session:
         async with session.begin():
+            if norm_key is not None:
+                stmt = (
+                    pg_insert(CopilotConversation)
+                    .values(
+                        owner_actor_id=actor.actor_id,
+                        owner_role=actor.role.value,
+                        team_id=actor.team_id,
+                        title=clean_title,
+                        status="ACTIVE",
+                        pending_context={},
+                        creation_idempotency_key=norm_key,
+                        creation_request_hash=req_hash,
+                        version=1,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=["owner_actor_id", "team_id", "creation_idempotency_key"],
+                        index_where=text("creation_idempotency_key IS NOT NULL"),
+                    )
+                    .returning(CopilotConversation.id)
+                )
+                created_id = (await session.execute(stmt)).scalar_one_or_none()
+                if created_id is not None:
+                    conv = (
+                        await session.execute(
+                            select(CopilotConversation).where(CopilotConversation.id == created_id)
+                        )
+                    ).scalar_one()
+                    return conv
+
+                existing = (
+                    await session.execute(
+                        select(CopilotConversation).where(
+                            CopilotConversation.owner_actor_id == actor.actor_id,
+                            CopilotConversation.team_id == actor.team_id,
+                            CopilotConversation.creation_idempotency_key == norm_key,
+                        )
+                    )
+                ).scalar_one()
+                if existing.creation_request_hash != req_hash:
+                    raise CopilotOperationConflictError(
+                        "IDEMPOTENCY_KEY_CONFLICT",
+                        "idempotency_key was already used to create a conversation with a different title.",
+                    )
+                return existing
+
             conv = CopilotConversation(
                 owner_actor_id=actor.actor_id,
                 owner_role=actor.role.value,
@@ -630,6 +683,7 @@ async def create_conversation(
                 title=clean_title,
                 status="ACTIVE",
                 pending_context={},
+                version=1,
             )
             session.add(conv)
             await session.flush()
@@ -660,8 +714,8 @@ async def sync_conversation_with_incident(
     session_factory: async_sessionmaker[AsyncSession],
     conversation_id: UUID,
     actor: Actor,
-) -> tuple[CopilotConversation, Incident | None]:
-    """Synchronize conversation status & append one idempotent safe summary on terminal/gate states."""
+) -> tuple[CopilotConversation, Incident | None, int, int]:
+    """Synchronize conversation status & return authoritative (conv, incident, latest_message_id, latest_trace_id)."""
     async with session_factory() as session:
         async with session.begin():
             conv = (
@@ -676,7 +730,9 @@ async def sync_conversation_with_incident(
                 raise CopilotNotFoundError(f"Conversation {conversation_id} not found.")
             _check_owner(conv, actor)
 
+            mutated = False
             incident: Incident | None = None
+            latest_trace_id = 0
             if conv.active_incident_id is not None:
                 incident = (
                     await session.execute(
@@ -694,6 +750,7 @@ async def sync_conversation_with_incident(
                     if conv.status != new_status:
                         conv.status = new_status
                         conv.updated_at = datetime.now(timezone.utc)
+                        mutated = True
 
                     if incident.status in _TERMINAL_OR_GATE_INCIDENT_STATUSES:
                         already_synced = any(
@@ -717,17 +774,31 @@ async def sync_conversation_with_incident(
                                 )
                             )
                             conv.updated_at = datetime.now(timezone.utc)
+                            mutated = True
 
+                    latest_trace_id = int(
+                        (
+                            await session.execute(
+                                select(func.coalesce(func.max(TraceEvent.id), 0)).where(
+                                    TraceEvent.incident_id == incident.id
+                                )
+                            )
+                        ).scalar_one()
+                    )
+
+            if mutated:
+                conv.version = int(conv.version or 1) + 1
             await session.flush()
             await session.refresh(conv, attribute_names=["messages"])
-            return conv, incident
+            latest_message_id = max((m.id for m in (conv.messages or [])), default=0)
+            return conv, incident, latest_message_id, latest_trace_id
 
 
 async def get_conversation_detail(
     session_factory: async_sessionmaker[AsyncSession],
     conversation_id: UUID,
     actor: Actor,
-) -> tuple[CopilotConversation, Incident | None]:
+) -> tuple[CopilotConversation, Incident | None, int, int]:
     return await sync_conversation_with_incident(session_factory, conversation_id, actor)
 
 
@@ -838,6 +909,7 @@ async def _append_turn(
                 conv.active_incident_id = incident_id
             if new_title:
                 conv.title = new_title[:120]
+            conv.version = int(conv.version or 1) + 1
             conv.updated_at = now
             await session.flush()
             await session.refresh(user_msg)
@@ -954,6 +1026,7 @@ async def _commit_incident_and_turn_atomically(
             conv.active_incident_id = incident.id
             if new_title:
                 conv.title = new_title[:120]
+            conv.version = int(conv.version or 1) + 1
             conv.updated_at = now
 
             op.status = "COMPLETED"
@@ -1146,6 +1219,7 @@ async def _claim_operation(
                         await session.flush()
                         conv.active_incident_id = existing_inc.id
                         conv.status = _map_incident_to_conv_status(existing_inc.status)
+                        conv.version = int(conv.version or 1) + 1
                         conv.updated_at = db_now
                         existing.status = "COMPLETED"
                         existing.user_message_id = user_msg.id
@@ -1357,6 +1431,7 @@ async def reconcile_operation(
                 await session.flush()
                 conv.active_incident_id = inc.id
                 conv.status = _map_incident_to_conv_status(inc.status)
+                conv.version = int(conv.version or 1) + 1
                 conv.updated_at = db_now
                 op.status = "COMPLETED"
                 op.incident_id = inc.id

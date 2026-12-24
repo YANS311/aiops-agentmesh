@@ -2011,10 +2011,36 @@ async def create_copilot_conversation_endpoint(
     request: Request,
     actor: Actor = Depends(require_authenticated),
 ) -> CopilotConversationSummaryOut:
-    from app.copilot.service import create_conversation
+    from app.copilot.service import (
+        CopilotIdempotencyValidationError,
+        CopilotOperationConflictError,
+        create_conversation,
+        resolve_idempotency_key,
+    )
 
     orch = _get_orchestrator(request)
-    conv = await create_conversation(orch.session_factory, actor, title=body.title)
+    try:
+        create_key = resolve_idempotency_key(
+            body.idempotency_key,
+            request.headers.get("idempotency-key"),
+            field_name="idempotency_key",
+        )
+        conv = await create_conversation(
+            orch.session_factory,
+            actor,
+            title=body.title,
+            creation_idempotency_key=create_key,
+        )
+    except CopilotIdempotencyValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except CopilotOperationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     return CopilotConversationSummaryOut.model_validate(conv)
 
 
@@ -2047,7 +2073,7 @@ async def get_copilot_conversation_endpoint(
 
     orch = _get_orchestrator(request)
     try:
-        conv, incident = await get_conversation_detail(
+        conv, incident, latest_msg_id, latest_trace_id = await get_conversation_detail(
             orch.session_factory, conversation_id, actor
         )
     except CopilotNotFoundError as exc:
@@ -2063,6 +2089,9 @@ async def get_copilot_conversation_endpoint(
         pending_context=dict(conv.pending_context or {}),
         messages=[CopilotMessageOut.model_validate(m) for m in (conv.messages or [])],
         incident=IncidentDetailOut.model_validate(incident) if incident is not None else None,
+        conversation_version=int(conv.version or 1),
+        latest_message_id=latest_msg_id,
+        latest_trace_id=latest_trace_id,
     )
 
 
@@ -2160,7 +2189,7 @@ async def sync_copilot_conversation_endpoint(
 
     orch = _get_orchestrator(request)
     try:
-        conv, incident = await sync_conversation_with_incident(
+        conv, incident, latest_msg_id, latest_trace_id = await sync_conversation_with_incident(
             orch.session_factory, conversation_id, actor
         )
     except CopilotNotFoundError as exc:
@@ -2176,6 +2205,9 @@ async def sync_copilot_conversation_endpoint(
         pending_context=dict(conv.pending_context or {}),
         messages=[CopilotMessageOut.model_validate(m) for m in (conv.messages or [])],
         incident=IncidentDetailOut.model_validate(incident) if incident is not None else None,
+        conversation_version=int(conv.version or 1),
+        latest_message_id=latest_msg_id,
+        latest_trace_id=latest_trace_id,
     )
 
 

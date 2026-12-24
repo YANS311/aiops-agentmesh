@@ -33,6 +33,11 @@ import type { ActorInfo, ConsensusReport, RoleType, TraceEvent } from '../types'
 import { CopilotSessionController, isAbortError } from '../copilot/sessionGuard';
 import { SubmitDeduplicator } from '../copilot/idempotency';
 import {
+  SingleFlightSync,
+  mergeTracesMonotonic,
+  shouldAcceptConversationDetail,
+} from '../copilot/snapshotGuard';
+import {
   SSE_STATUS_LABEL,
   isIncidentStreamingActive,
   resolveInitialConversationSelection,
@@ -143,21 +148,22 @@ export function CopilotPage({
       setLoading(true);
       setErrorMsg(null);
       setSearchParams({ conversation: convId }, { replace: true });
-      localStorage.setItem(LAST_CONV_STORAGE_KEY, convId);
+      sessionStorage.setItem(LAST_CONV_STORAGE_KEY, convId);
       try {
         const d = await getCopilotConversation(convId, token, signal);
         if (ctrl.isStale(snap)) return;
-        setDetail(d);
+        setDetail((prev) => (shouldAcceptConversationDetail(d, prev) ? d : prev));
         if (d.active_incident_id) {
+          const targetIncId = d.active_incident_id;
           const traceAbort = ctrl.trackAbortController('traces');
           const hist = await fetchCopilotIncidentTraces(
-            d.active_incident_id,
+            targetIncId,
             token,
             0,
             traceAbort.signal
           ).catch(() => []);
           if (ctrl.isStale(snap)) return;
-          setTraces(hist);
+          setTraces((prev) => mergeTracesMonotonic(prev, hist, targetIncId));
         } else {
           setTraces([]);
         }
@@ -193,7 +199,7 @@ export function CopilotPage({
       setConversations(list);
 
       const urlId = searchParams.get('conversation');
-      const storedId = localStorage.getItem(LAST_CONV_STORAGE_KEY);
+      const storedId = sessionStorage.getItem(LAST_CONV_STORAGE_KEY);
       const selection = resolveInitialConversationSelection({
         urlConvId: urlId,
         storedConvId: storedId,
@@ -263,6 +269,33 @@ export function CopilotPage({
 
     let cancelled = false;
     const syncAbort = ctrl.trackAbortController('sync');
+    const applyDetailIfFresh = (updated: CopilotConversationDetail) => {
+      if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
+      let accepted = false;
+      setDetail((prev) => {
+        if (!shouldAcceptConversationDetail(updated, prev)) return prev;
+        accepted = true;
+        return updated;
+      });
+      if (accepted) {
+        setConversations((prev) =>
+          prev.map((c) =>
+            c.id === updated.id
+              ? { ...c, status: updated.status, title: updated.title, updated_at: updated.updated_at }
+              : c
+          )
+        );
+      }
+    };
+    const singleFlight = new SingleFlightSync(async () => {
+      if (cancelled || ctrl.isStale(sseSnap)) return;
+      const updated = await syncCopilotConversation(activeConvId, token, syncAbort.signal).catch(
+        () => null
+      );
+      if (updated) {
+        applyDetailIfFresh(updated);
+      }
+    });
     setSseStatus((prev) => transitionSseStatus(prev, 'subscribe_started'));
     const unsub = subscribeIncidentEvents(
       incId,
@@ -270,10 +303,7 @@ export function CopilotPage({
       (ev) => {
         if (cancelled || ctrl.isStale(sseSnap) || ev.incident_id !== incId) return;
         if (ev.id > maxTraceIdRef.current) maxTraceIdRef.current = ev.id;
-        setTraces((prev) => {
-          if (prev.some((t) => t.id === ev.id)) return prev;
-          return [...prev, ev].sort((a, b) => a.id - b.id);
-        });
+        setTraces((prev) => mergeTracesMonotonic(prev, [ev], incId));
         if (
           [
             'TOOL_RESULT',
@@ -283,37 +313,13 @@ export function CopilotPage({
             'INCIDENT_RESOLVED',
           ].includes(ev.event_type)
         ) {
-          void syncCopilotConversation(activeConvId, token, syncAbort.signal)
-            .then((updated) => {
-              if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
-              setDetail(updated);
-              setConversations((prev) =>
-                prev.map((c) =>
-                  c.id === updated.id
-                    ? { ...c, status: updated.status, title: updated.title, updated_at: updated.updated_at }
-                    : c
-                )
-              );
-            })
-            .catch(() => {});
+          void singleFlight.trigger();
         }
       },
       () => {
         if (cancelled || ctrl.isStale(sseSnap)) return;
         setSseStatus((prev) => transitionSseStatus(prev, 'stream_completed'));
-        void syncCopilotConversation(activeConvId, token, syncAbort.signal)
-          .then((updated) => {
-            if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
-            setDetail(updated);
-            setConversations((prev) =>
-              prev.map((c) =>
-                c.id === updated.id
-                  ? { ...c, status: updated.status, title: updated.title, updated_at: updated.updated_at }
-                  : c
-              )
-            );
-          })
-          .catch(() => {});
+        void singleFlight.trigger();
       },
       () => {
         if (cancelled || ctrl.isStale(sseSnap)) return;
@@ -354,10 +360,10 @@ export function CopilotPage({
       setDetail(null);
       setTraces([]);
       setSearchParams({ conversation: created.id }, { replace: true });
-      localStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
+      sessionStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
       const fresh = await getCopilotConversation(created.id, token, signal);
       if (ctrl.isStale(snap)) return;
-      setDetail(fresh);
+      setDetail((prev) => (shouldAcceptConversationDetail(fresh, prev) ? fresh : prev));
       setTraces([]);
     } catch (err) {
       if (isAbortError(err) || ctrl.isRoleStale(roleAtStart)) return;
@@ -389,14 +395,21 @@ export function CopilotPage({
       let targetConvId = activeConvId;
       if (!targetConvId) {
         const createAbort = ctrl.trackAbortController('create');
-        const created = await createCopilotConversation(token, undefined, createAbort.signal);
+        const created = await createCopilotConversation(
+          token,
+          undefined,
+          createAbort.signal,
+          lease.operationId
+        );
         if (ctrl.isRoleStale(roleAtStart)) return;
         targetConvId = created.id;
+        // Rebind `__new__` -> real conversationId so retries after send drops reuse exact operationId
+        dedupRef.current.rebindScope(lease.operationId, created.id, cleaned);
         snap = ctrl.beginContextSwitch(created.id, roleAtStart).snapshot;
         setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
         setActiveConvId(created.id);
         setSearchParams({ conversation: created.id }, { replace: true });
-        localStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
+        sessionStorage.setItem(LAST_CONV_STORAGE_KEY, created.id);
       } else if (snap.activeConvId !== targetConvId || snap.activeRole !== roleAtStart) {
         snap = ctrl.beginContextSwitch(targetConvId, roleAtStart).snapshot;
       }
@@ -412,24 +425,29 @@ export function CopilotPage({
         listCopilotConversations(token, refreshAbort.signal),
       ]);
       if (ctrl.isStale(snap)) return;
-      setDetail(updatedDetail);
+      setDetail((prev) => (shouldAcceptConversationDetail(updatedDetail, prev) ? updatedDetail : prev));
       setConversations(updatedList);
       if (updatedDetail.active_incident_id) {
+        const targetIncId = updatedDetail.active_incident_id;
         const traceAbort = ctrl.trackAbortController('traces');
         const hist = await fetchCopilotIncidentTraces(
-          updatedDetail.active_incident_id,
+          targetIncId,
           token,
           0,
           traceAbort.signal
         ).catch(() => []);
         if (ctrl.isStale(snap)) return;
-        setTraces(hist);
+        setTraces((prev) => mergeTracesMonotonic(prev, hist, targetIncId));
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (
         isAbortError(err) ||
         msg.includes('OPERATION_IN_PROGRESS') ||
+        msg.includes('OPERATION_UNCERTAIN') ||
+        msg.includes('HTTP 502') ||
+        msg.includes('HTTP 503') ||
+        msg.includes('HTTP 504') ||
         msg.includes('Failed to fetch') ||
         msg.includes('NetworkError')
       ) {
@@ -455,17 +473,18 @@ export function CopilotPage({
     try {
       const updated = await syncCopilotConversation(activeConvId, token, syncAbort.signal);
       if (ctrl.isStale(snap)) return;
-      setDetail(updated);
+      setDetail((prev) => (shouldAcceptConversationDetail(updated, prev) ? updated : prev));
       if (updated.active_incident_id) {
+        const targetIncId = updated.active_incident_id;
         const traceAbort = ctrl.trackAbortController('traces');
         const hist = await fetchCopilotIncidentTraces(
-          updated.active_incident_id,
+          targetIncId,
           token,
           0,
           traceAbort.signal
         ).catch(() => []);
         if (ctrl.isStale(snap)) return;
-        setTraces(hist);
+        setTraces((prev) => mergeTracesMonotonic(prev, hist, targetIncId));
       }
     } catch (err) {
       if (isAbortError(err) || ctrl.isStale(snap)) return;

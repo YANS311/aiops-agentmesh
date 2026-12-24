@@ -348,6 +348,7 @@ class CopilotCapabilitiesOut(BaseModel):
 
 class CopilotConversationCreateRequest(BaseModel):
     title: str | None = Field(default=None, max_length=120)
+    idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
 
 
 class CopilotMessageCreateRequest(BaseModel):
@@ -385,6 +386,9 @@ class CopilotConversationDetailOut(CopilotConversationSummaryOut):
     pending_context: dict[str, Any] = Field(default_factory=dict)
     messages: list[CopilotMessageOut] = Field(default_factory=list)
     incident: IncidentDetailOut | None = None
+    conversation_version: int = 1
+    latest_message_id: int = 0
+    latest_trace_id: int = 0
 
 
 class CopilotTurnResponse(BaseModel):
