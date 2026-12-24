@@ -942,6 +942,64 @@ def _assert_fencing_held(
         )
 
 
+def _should_advance_active_incident(
+    conv: CopilotConversation,
+    op: CopilotMessageOperation,
+    incident: Incident,
+) -> bool:
+    """Return True iff linking `incident` may advance `conv.active_incident_id` (A-04)."""
+    if conv.active_incident_id is None or conv.active_incident_id == incident.id:
+        return True
+    if op.base_turn_epoch is not None and int(op.base_turn_epoch) == int(conv.turn_epoch or 1):
+        return True
+    return False
+
+
+async def _resolve_legacy_incident_for_operation(
+    session: AsyncSession,
+    *,
+    conv: CopilotConversation,
+    op: CopilotMessageOperation,
+    clean_op_id: str,
+) -> tuple[str, Incident | None]:
+    """Check pre-v2 truncated legacy key (`copilot:<conv>:<op>[:128]`) with ambiguity detection (A-03).
+
+    Returns:
+      - ("unique", Incident) when non-truncated key uniquely identifies a same-team unclaimed Incident.
+      - ("ambiguous", None) when key was truncated, collides with another op, or Incident is already claimed.
+      - ("none", None) when no matching legacy Incident exists.
+    """
+    raw_legacy_key = f"copilot:{conv.id}:{clean_op_id}"
+    trunc_legacy_key = raw_legacy_key[:128]
+    is_truncated = len(raw_legacy_key) > 128
+
+    legacy_inc = (
+        await session.execute(select(Incident).where(Incident.idempotency_key == trunc_legacy_key))
+    ).scalar_one_or_none()
+    if legacy_inc is None:
+        return "none", None
+
+    _verify_incident_team_ownership(legacy_inc, conv, context="reconcile_legacy_incident")
+
+    siblings = (
+        await session.execute(
+            select(CopilotMessageOperation).where(
+                CopilotMessageOperation.conversation_id == conv.id,
+                CopilotMessageOperation.id != op.id,
+            )
+        )
+    ).scalars().all()
+    sibling_shares_trunc = any(
+        f"copilot:{conv.id}:{other.operation_id}"[:128] == trunc_legacy_key
+        for other in siblings
+    )
+    already_claimed = any(other.incident_id == legacy_inc.id for other in siblings)
+    if is_truncated or sibling_shares_trunc or already_claimed:
+        return "ambiguous", None
+
+    return "unique", legacy_inc
+
+
 async def _append_turn(
     session_factory: async_sessionmaker[AsyncSession],
     *,
@@ -963,6 +1021,8 @@ async def _append_turn(
     operation_error_detail: str | None = None,
 ) -> tuple[CopilotConversation, CopilotMessage, CopilotMessage]:
     now = datetime.now(timezone.utc)
+    stale_epoch = False
+    result_tuple: tuple[CopilotConversation, CopilotMessage, CopilotMessage] | None = None
     async with session_factory() as session:
         async with session.begin():
             conv = (
@@ -990,51 +1050,75 @@ async def _append_turn(
                     expected_fencing_token=expected_fencing_token,
                     expected_lease_owner=expected_lease_owner,
                 )
+                # A-04 TX2 base_turn_epoch CAS check (never overwrite newer turn state)
+                if (
+                    op.base_turn_epoch is not None
+                    and int(op.base_turn_epoch) != int(conv.turn_epoch or 1)
+                ):
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_STALE_TURN_EPOCH").inc()
+                    op.status = "FAILED"
+                    op.error_code = "STALE_CONVERSATION_STATE"
+                    op.error_detail = (
+                        "Conversation advanced to a newer turn before this operation committed."
+                    )
+                    op.lease_expires_at = None
+                    op.updated_at = now
+                    stale_epoch = True
 
-            user_msg = CopilotMessage(
-                conversation_id=conv.id,
-                role="user",
-                message_type="query",
-                content=user_content,
-                incident_id=incident_id,
-                metadata_json={"actor_id": actor.actor_id, "actor_role": actor.role.value},
-            )
-            assistant_msg = CopilotMessage(
-                conversation_id=conv.id,
-                role="assistant",
-                message_type=assistant_role_msg_type,
-                content=assistant_content,
-                incident_id=incident_id,
-                metadata_json=assistant_metadata,
-            )
-            session.add(user_msg)
-            session.add(assistant_msg)
-            await session.flush()
+            if not stale_epoch:
+                user_msg = CopilotMessage(
+                    conversation_id=conv.id,
+                    role="user",
+                    message_type="query",
+                    content=user_content,
+                    incident_id=incident_id,
+                    metadata_json={"actor_id": actor.actor_id, "actor_role": actor.role.value},
+                )
+                assistant_msg = CopilotMessage(
+                    conversation_id=conv.id,
+                    role="assistant",
+                    message_type=assistant_role_msg_type,
+                    content=assistant_content,
+                    incident_id=incident_id,
+                    metadata_json=assistant_metadata,
+                )
+                session.add(user_msg)
+                session.add(assistant_msg)
+                await session.flush()
 
-            if op is not None:
-                op.status = operation_status
-                op.user_message_id = user_msg.id
-                op.assistant_message_id = assistant_msg.id
-                op.incident_id = incident_id
-                op.error_code = operation_error_code
-                op.error_detail = (operation_error_detail or "")[:500] or None
-                op.lease_expires_at = None
-                op.updated_at = now
+                if op is not None:
+                    op.status = operation_status
+                    op.user_message_id = user_msg.id
+                    op.assistant_message_id = assistant_msg.id
+                    op.incident_id = incident_id
+                    op.error_code = operation_error_code
+                    op.error_detail = (operation_error_detail or "")[:500] or None
+                    op.lease_expires_at = None
+                    op.updated_at = now
 
-            conv.status = new_status
-            if new_pending_context is not None:
-                conv.pending_context = new_pending_context
-            if incident_id is not None:
-                conv.active_incident_id = incident_id
-            if new_title:
-                conv.title = new_title[:120]
-            conv.version = int(conv.version or 1) + 1
-            conv.updated_at = now
-            await session.flush()
-            await session.refresh(user_msg)
-            await session.refresh(assistant_msg)
-            await session.refresh(conv)
-            return conv, user_msg, assistant_msg
+                conv.status = new_status
+                if new_pending_context is not None:
+                    conv.pending_context = new_pending_context
+                if incident_id is not None:
+                    conv.active_incident_id = incident_id
+                if new_title:
+                    conv.title = new_title[:120]
+                conv.turn_epoch = int(conv.turn_epoch or 1) + 1
+                conv.version = int(conv.version or 1) + 1
+                conv.updated_at = now
+                await session.flush()
+                await session.refresh(user_msg)
+                await session.refresh(assistant_msg)
+                await session.refresh(conv)
+                result_tuple = (conv, user_msg, assistant_msg)
+
+    if stale_epoch:
+        raise CopilotOperationConflictError(
+            "STALE_CONVERSATION_STATE",
+            "Conversation advanced while this operation was in flight; refresh and resubmit if needed.",
+        )
+    assert result_tuple is not None
+    return result_tuple
 
 
 async def _commit_incident_and_turn_atomically(
@@ -1067,6 +1151,8 @@ async def _commit_incident_and_turn_atomically(
         if tx_fault_point == "after_task_flush":
             raise RuntimeError("fault_after_task")
 
+    stale_epoch = False
+    result_tuple: tuple[CopilotConversation, CopilotMessage, CopilotMessage, Incident, list[Any], dict[str, Any], bool] | None = None
     async with orch.session_factory() as session:
         async with session.begin():
             conv = (
@@ -1093,77 +1179,101 @@ async def _commit_incident_and_turn_atomically(
                 expected_lease_owner=expected_lease_owner,
             )
 
-            incident, pending_events, blackboard_copy, created_new = (
-                await orch.create_nl_incident_in_session(
-                    session,
-                    query="",
-                    fault_type=shared_env["fault_type"],
-                    service_name=shared_env["service_name"],
-                    matched_runbook=shared_env["matched_runbook"],
-                    target_a2a_peer=shared_env["target_a2a_peer"],
-                    suggested_skill=shared_env["suggested_skill"],
-                    severity=shared_env["severity"],
-                    parsed_summary=shared_env["shared_title"],
-                    idempotency_key=incident_idem_key,
-                    team_id=shared_env["team_id"],
-                    source_channel=shared_env["source_channel"],
-                    shared_title=shared_env["shared_title"],
-                    runbook_title=shared_env["runbook_title"],
-                    planned_read_only_tools=shared_env["planned_read_only_tools"],
-                    initiated_by_role=shared_env["initiated_by_role"],
-                    after_incident_flush=_after_incident_flush,
-                    after_task_flush=_after_task_flush,
+            # A-04 TX2 base_turn_epoch CAS check STRICTLY BEFORE creating any Incident/Task
+            if (
+                op.base_turn_epoch is not None
+                and int(op.base_turn_epoch) != int(conv.turn_epoch or 1)
+            ):
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_STALE_TURN_EPOCH").inc()
+                op.status = "FAILED"
+                op.error_code = "STALE_CONVERSATION_STATE"
+                op.error_detail = (
+                    "Conversation advanced to a newer turn before this incident could be committed."
                 )
-            )
+                op.lease_expires_at = None
+                op.updated_at = now
+                stale_epoch = True
 
-            if tx_fault_point == "before_conv_link":
-                raise RuntimeError("fault_before_conv_link")
+            if not stale_epoch:
+                incident, pending_events, blackboard_copy, created_new = (
+                    await orch.create_nl_incident_in_session(
+                        session,
+                        query="",
+                        fault_type=shared_env["fault_type"],
+                        service_name=shared_env["service_name"],
+                        matched_runbook=shared_env["matched_runbook"],
+                        target_a2a_peer=shared_env["target_a2a_peer"],
+                        suggested_skill=shared_env["suggested_skill"],
+                        severity=shared_env["severity"],
+                        parsed_summary=shared_env["shared_title"],
+                        idempotency_key=incident_idem_key,
+                        team_id=shared_env["team_id"],
+                        source_channel=shared_env["source_channel"],
+                        shared_title=shared_env["shared_title"],
+                        runbook_title=shared_env["runbook_title"],
+                        planned_read_only_tools=shared_env["planned_read_only_tools"],
+                        initiated_by_role=shared_env["initiated_by_role"],
+                        after_incident_flush=_after_incident_flush,
+                        after_task_flush=_after_task_flush,
+                    )
+                )
 
-            meta = {**assistant_metadata, "incident_id": str(incident.id)}
-            user_msg = CopilotMessage(
-                conversation_id=conv.id,
-                role="user",
-                message_type="query",
-                content=user_content,
-                incident_id=incident.id,
-                metadata_json={"actor_id": actor.actor_id, "actor_role": actor.role.value},
-            )
-            assistant_msg = CopilotMessage(
-                conversation_id=conv.id,
-                role="assistant",
-                message_type="plan",
-                content=assistant_content,
-                incident_id=incident.id,
-                metadata_json=meta,
-            )
-            session.add(user_msg)
-            session.add(assistant_msg)
-            await session.flush()
+                if tx_fault_point == "before_conv_link":
+                    raise RuntimeError("fault_before_conv_link")
 
-            conv.status = "DIAGNOSING"
-            conv.pending_context = {}
-            conv.active_incident_id = incident.id
-            if new_title:
-                conv.title = new_title[:120]
-            conv.version = int(conv.version or 1) + 1
-            conv.updated_at = now
+                meta = {**assistant_metadata, "incident_id": str(incident.id)}
+                user_msg = CopilotMessage(
+                    conversation_id=conv.id,
+                    role="user",
+                    message_type="query",
+                    content=user_content,
+                    incident_id=incident.id,
+                    metadata_json={"actor_id": actor.actor_id, "actor_role": actor.role.value},
+                )
+                assistant_msg = CopilotMessage(
+                    conversation_id=conv.id,
+                    role="assistant",
+                    message_type="plan",
+                    content=assistant_content,
+                    incident_id=incident.id,
+                    metadata_json=meta,
+                )
+                session.add(user_msg)
+                session.add(assistant_msg)
+                await session.flush()
 
-            op.status = "COMPLETED"
-            op.user_message_id = user_msg.id
-            op.assistant_message_id = assistant_msg.id
-            op.incident_id = incident.id
-            op.error_code = None
-            op.error_detail = None
-            op.lease_expires_at = None
-            op.updated_at = now
+                conv.status = "DIAGNOSING"
+                conv.pending_context = {}
+                conv.active_incident_id = incident.id
+                if new_title:
+                    conv.title = new_title[:120]
+                conv.turn_epoch = int(conv.turn_epoch or 1) + 1
+                conv.version = int(conv.version or 1) + 1
+                conv.updated_at = now
 
-            await session.flush()
-            await session.refresh(user_msg)
-            await session.refresh(assistant_msg)
-            await session.refresh(conv)
-            await session.refresh(incident)
+                op.status = "COMPLETED"
+                op.user_message_id = user_msg.id
+                op.assistant_message_id = assistant_msg.id
+                op.incident_id = incident.id
+                op.error_code = None
+                op.error_detail = None
+                op.lease_expires_at = None
+                op.updated_at = now
 
-    return conv, user_msg, assistant_msg, incident, pending_events, blackboard_copy, created_new
+                await session.flush()
+                await session.refresh(user_msg)
+                await session.refresh(assistant_msg)
+                await session.refresh(conv)
+                await session.refresh(incident)
+                result_tuple = (conv, user_msg, assistant_msg, incident, pending_events, blackboard_copy, created_new)
+
+    if stale_epoch:
+        raise CopilotOperationConflictError(
+            "STALE_CONVERSATION_STATE",
+            "Conversation advanced while this operation was in flight; no Incident was created.",
+        )
+    assert result_tuple is not None
+    return result_tuple
 
 
 async def _mark_operation_status(
@@ -1225,6 +1335,15 @@ async def _claim_operation(
 
     Returns (operation_pk, fencing_token, pending_ctx, current_title, replay_tuple).
     """
+    pending_conflict: CopilotOperationConflictError | None = None
+    result_tuple: tuple[
+        int | None,
+        int | None,
+        dict[str, Any],
+        str,
+        tuple[CopilotConversation, CopilotMessage, CopilotMessage, Incident | None, str] | None,
+    ] | None = None
+
     async with session_factory() as session:
         async with session.begin():
             db_now = (await session.execute(text("SELECT now()"))).scalar_one()
@@ -1241,31 +1360,7 @@ async def _claim_operation(
                 raise CopilotNotFoundError(f"Conversation {conversation_id} not found.")
             _check_owner(conv, actor)
 
-            insert_stmt = (
-                pg_insert(CopilotMessageOperation)
-                .values(
-                    conversation_id=conversation_id,
-                    owner_actor_id=actor.actor_id,
-                    operation_id=operation_id,
-                    request_hash=request_hash,
-                    status="IN_PROGRESS",
-                    fencing_token=1,
-                    lease_owner=lease_owner,
-                    lease_expires_at=lease_until,
-                )
-                .on_conflict_do_nothing(constraint="uq_copilot_msg_ops_conv_actor_op")
-                .returning(CopilotMessageOperation.id, CopilotMessageOperation.fencing_token)
-            )
-            claimed_row = (await session.execute(insert_stmt)).first()
-            if claimed_row is not None:
-                return (
-                    int(claimed_row[0]),
-                    int(claimed_row[1]),
-                    dict(conv.pending_context or {}),
-                    conv.title,
-                    None,
-                )
-
+            # Check existing row for this exact operation_id first so same-key replay/reconcile/conflict stay intact.
             existing = (
                 await session.execute(
                     select(CopilotMessageOperation)
@@ -1276,7 +1371,63 @@ async def _claim_operation(
                     )
                     .with_for_update()
                 )
-            ).scalar_one()
+            ).scalar_one_or_none()
+
+            if existing is None:
+                # A-04 TX1: Single-active-turn admission guard across distinct operation_ids
+                other_active = (
+                    await session.execute(
+                        select(CopilotMessageOperation.id).where(
+                            CopilotMessageOperation.conversation_id == conversation_id,
+                            CopilotMessageOperation.status == "IN_PROGRESS",
+                            CopilotMessageOperation.lease_expires_at.is_not(None),
+                            CopilotMessageOperation.lease_expires_at > db_now,
+                        ).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if other_active is not None:
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_CONVERSATION_TURN_BUSY").inc()
+                    raise CopilotOperationConflictError(
+                        "CONVERSATION_TURN_IN_PROGRESS",
+                        "Another turn is currently in progress for this conversation; please retry shortly.",
+                    )
+
+                insert_stmt = (
+                    pg_insert(CopilotMessageOperation)
+                    .values(
+                        conversation_id=conversation_id,
+                        owner_actor_id=actor.actor_id,
+                        operation_id=operation_id,
+                        request_hash=request_hash,
+                        status="IN_PROGRESS",
+                        fencing_token=1,
+                        base_turn_epoch=int(conv.turn_epoch or 1),
+                        lease_owner=lease_owner,
+                        lease_expires_at=lease_until,
+                    )
+                    .on_conflict_do_nothing(constraint="uq_copilot_msg_ops_conv_actor_op")
+                    .returning(CopilotMessageOperation.id, CopilotMessageOperation.fencing_token)
+                )
+                claimed_row = (await session.execute(insert_stmt)).first()
+                if claimed_row is not None:
+                    return (
+                        int(claimed_row[0]),
+                        int(claimed_row[1]),
+                        dict(conv.pending_context or {}),
+                        conv.title,
+                        None,
+                    )
+                existing = (
+                    await session.execute(
+                        select(CopilotMessageOperation)
+                        .where(
+                            CopilotMessageOperation.conversation_id == conversation_id,
+                            CopilotMessageOperation.owner_actor_id == actor.actor_id,
+                            CopilotMessageOperation.operation_id == operation_id,
+                        )
+                        .with_for_update()
+                    )
+                ).scalar_one()
 
             if existing.request_hash != request_hash:
                 raise CopilotOperationConflictError(
@@ -1285,7 +1436,13 @@ async def _claim_operation(
                 )
 
             if existing.status == "IN_PROGRESS":
-                if existing.lease_expires_at is not None and existing.lease_expires_at <= db_now:
+                # A-03: Runtime guard for pre-0013 unleased IN_PROGRESS rows (never deadlock, never auto-retry)
+                if existing.lease_expires_at is None:
+                    raise CopilotOperationConflictError(
+                        "OPERATION_UNCERTAIN",
+                        "Legacy unleased operation requires reconcile before retrying.",
+                    )
+                if existing.lease_expires_at <= db_now:
                     # Verify existing op.incident_id ownership BEFORE mutating lease/fencing state (A-06)
                     if existing.incident_id is not None:
                         linked_existing_inc = (
@@ -1311,125 +1468,191 @@ async def _claim_operation(
                     _verify_incident_team_ownership(
                         existing_inc, conv, context="expired_lease_derived_incident"
                     )
-                    # Atomic expired-lease takeover: increment authoritative fencing_token
-                    existing.fencing_token = int(existing.fencing_token) + 1
-                    existing.lease_owner = lease_owner
-                    existing.lease_expires_at = lease_until
-                    existing.error_code = None
-                    existing.error_detail = None
-                    existing.updated_at = db_now
-                    await session.flush()
+                    if existing_inc is None:
+                        leg_status, leg_inc = await _resolve_legacy_incident_for_operation(
+                            session, conv=conv, op=existing, clean_op_id=operation_id
+                        )
+                        if leg_status == "ambiguous":
+                            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_LEGACY_KEY_AMBIGUOUS").inc()
+                            existing.status = "UNCERTAIN"
+                            existing.error_code = "LEGACY_KEY_AMBIGUOUS_MANUAL_REVIEW"
+                            existing.error_detail = (
+                                "Truncated legacy key matches an existing incident ambiguously; manual review required."
+                            )
+                            existing.lease_expires_at = None
+                            existing.updated_at = db_now
+                            pending_conflict = CopilotOperationConflictError(
+                                "OPERATION_UNCERTAIN",
+                                "Legacy key collision requires manual review; do not auto-retry.",
+                            )
+                        elif leg_status == "unique":
+                            existing_inc = leg_inc
 
-                    if existing_inc is not None:
-                        user_msg = CopilotMessage(
-                            conversation_id=conv.id,
-                            role="user",
-                            message_type="query",
-                            content="(Recovered submission — see linked diagnostic incident)",
-                            incident_id=existing_inc.id,
-                            metadata_json={
-                                "actor_id": actor.actor_id,
-                                "actor_role": actor.role.value,
-                                "recovered_from_expired_lease": True,
-                            },
-                        )
-                        asst_msg = CopilotMessage(
-                            conversation_id=conv.id,
-                            role="assistant",
-                            message_type="plan",
-                            content=(
-                                f"已从过期租约恢复并关联既有只读诊断工单（{existing_inc.service_name} · "
-                                f"{existing_inc.fault_type}），未创建重复工单。"
-                            ),
-                            incident_id=existing_inc.id,
-                            metadata_json={
-                                "incident_id": str(existing_inc.id),
-                                "recovered_from_expired_lease": True,
-                            },
-                        )
-                        session.add_all([user_msg, asst_msg])
-                        await session.flush()
-                        conv.active_incident_id = existing_inc.id
-                        conv.status = _map_incident_to_conv_status(existing_inc.status)
-                        conv.version = int(conv.version or 1) + 1
-                        conv.updated_at = db_now
-                        existing.status = "COMPLETED"
-                        existing.user_message_id = user_msg.id
-                        existing.assistant_message_id = asst_msg.id
-                        existing.incident_id = existing_inc.id
-                        existing.lease_expires_at = None
+                    if pending_conflict is None:
+                        # Block takeover if a different active turn currently holds the conversation
+                        other_active = (
+                            await session.execute(
+                                select(CopilotMessageOperation.id).where(
+                                    CopilotMessageOperation.conversation_id == conversation_id,
+                                    CopilotMessageOperation.id != existing.id,
+                                    CopilotMessageOperation.status == "IN_PROGRESS",
+                                    CopilotMessageOperation.lease_expires_at.is_not(None),
+                                    CopilotMessageOperation.lease_expires_at > db_now,
+                                ).limit(1)
+                            )
+                        ).scalar_one_or_none()
+                        if other_active is not None:
+                            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_CONVERSATION_TURN_BUSY").inc()
+                            raise CopilotOperationConflictError(
+                                "CONVERSATION_TURN_IN_PROGRESS",
+                                "Another turn is currently in progress for this conversation; please retry shortly.",
+                            )
+
+                        # Atomic expired-lease takeover: increment authoritative fencing_token
+                        existing.fencing_token = int(existing.fencing_token) + 1
+                        existing.lease_owner = lease_owner
+                        existing.lease_expires_at = lease_until
+                        existing.error_code = None
+                        existing.error_detail = None
                         existing.updated_at = db_now
                         await session.flush()
-                        await session.refresh(user_msg)
-                        await session.refresh(asst_msg)
-                        await session.refresh(conv)
-                        return (
-                            None,
-                            None,
-                            dict(conv.pending_context or {}),
-                            conv.title,
-                            (conv, user_msg, asst_msg, existing_inc, "COMPLETED"),
+
+                        if existing_inc is not None:
+                            user_msg = CopilotMessage(
+                                conversation_id=conv.id,
+                                role="user",
+                                message_type="query",
+                                content="(Recovered submission — see linked diagnostic incident)",
+                                incident_id=existing_inc.id,
+                                metadata_json={
+                                    "actor_id": actor.actor_id,
+                                    "actor_role": actor.role.value,
+                                    "recovered_from_expired_lease": True,
+                                },
+                            )
+                            asst_msg = CopilotMessage(
+                                conversation_id=conv.id,
+                                role="assistant",
+                                message_type="plan",
+                                content=(
+                                    f"已从过期租约恢复并关联既有只读诊断工单（{existing_inc.service_name} · "
+                                    f"{existing_inc.fault_type}），未创建重复工单。"
+                                ),
+                                incident_id=existing_inc.id,
+                                metadata_json={
+                                    "incident_id": str(existing_inc.id),
+                                    "recovered_from_expired_lease": True,
+                                },
+                            )
+                            session.add_all([user_msg, asst_msg])
+                            await session.flush()
+                            if _should_advance_active_incident(conv, existing, existing_inc):
+                                conv.active_incident_id = existing_inc.id
+                                conv.status = _map_incident_to_conv_status(existing_inc.status)
+                                conv.turn_epoch = int(conv.turn_epoch or 1) + 1
+                            conv.version = int(conv.version or 1) + 1
+                            conv.updated_at = db_now
+                            existing.status = "COMPLETED"
+                            existing.user_message_id = user_msg.id
+                            existing.assistant_message_id = asst_msg.id
+                            existing.incident_id = existing_inc.id
+                            existing.lease_expires_at = None
+                            existing.updated_at = db_now
+                            await session.flush()
+                            await session.refresh(user_msg)
+                            await session.refresh(asst_msg)
+                            await session.refresh(conv)
+                            return (
+                                None,
+                                None,
+                                dict(conv.pending_context or {}),
+                                conv.title,
+                                (conv, user_msg, asst_msg, existing_inc, "COMPLETED"),
+                            )
+
+                        if (
+                            existing.base_turn_epoch is not None
+                            and int(existing.base_turn_epoch) != int(conv.turn_epoch or 1)
+                        ):
+                            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_STALE_TURN_EPOCH").inc()
+                            existing.status = "FAILED"
+                            existing.error_code = "STALE_CONVERSATION_STATE"
+                            existing.error_detail = (
+                                "Conversation advanced while expired operation awaited retry."
+                            )
+                            existing.lease_expires_at = None
+                            existing.updated_at = db_now
+                            pending_conflict = CopilotOperationConflictError(
+                                "STALE_CONVERSATION_STATE",
+                                "Conversation advanced while this operation was expired; refresh and resubmit if needed.",
+                            )
+                        else:
+                            existing.base_turn_epoch = int(conv.turn_epoch or 1)
+                            result_tuple = (
+                                int(existing.id),
+                                int(existing.fencing_token),
+                                dict(conv.pending_context or {}),
+                                conv.title,
+                                None,
+                            )
+                else:
+                    raise CopilotOperationConflictError(
+                        "OPERATION_IN_PROGRESS",
+                        "A submission with this operation_id is currently in progress.",
+                    )
+
+            if pending_conflict is None and result_tuple is None:
+                if existing.status == "UNCERTAIN":
+                    raise CopilotOperationConflictError(
+                        "OPERATION_UNCERTAIN",
+                        "Previous submission with this operation_id ended in an uncertain state; call reconcile before retrying.",
+                    )
+
+                if existing.status == "FAILED":
+                    if existing.user_message_id is None or existing.assistant_message_id is None:
+                        raise CopilotOperationConflictError(
+                            "OPERATION_FAILED",
+                            "Previous submission with this operation_id failed; please retry with a new operation_id.",
                         )
 
-                    return (
-                        int(existing.id),
-                        int(existing.fencing_token),
-                        dict(conv.pending_context or {}),
-                        conv.title,
-                        None,
-                    )
-
-                raise CopilotOperationConflictError(
-                    "OPERATION_IN_PROGRESS",
-                    "A submission with this operation_id is currently in progress.",
-                )
-
-            if existing.status == "UNCERTAIN":
-                raise CopilotOperationConflictError(
-                    "OPERATION_UNCERTAIN",
-                    "Previous submission with this operation_id ended in an uncertain state; call reconcile before retrying.",
-                )
-
-            if existing.status == "FAILED":
-                if existing.user_message_id is None or existing.assistant_message_id is None:
-                    raise CopilotOperationConflictError(
-                        "OPERATION_FAILED",
-                        "Previous submission with this operation_id failed; please retry with a new operation_id.",
-                    )
-
-            user_msg = (
-                await session.execute(
-                    select(CopilotMessage).where(CopilotMessage.id == existing.user_message_id)
-                )
-            ).scalar_one_or_none()
-            asst_msg = (
-                await session.execute(
-                    select(CopilotMessage).where(CopilotMessage.id == existing.assistant_message_id)
-                )
-            ).scalar_one_or_none()
-            if user_msg is None or asst_msg is None:
-                raise CopilotOperationConflictError(
-                    "OPERATION_UNCERTAIN",
-                    "Idempotency record exists but persisted messages could not be loaded.",
-                )
-            _verify_message_conv_ownership(user_msg, conv, context="replay_user_message")
-            _verify_message_conv_ownership(asst_msg, conv, context="replay_assistant_message")
-
-            incident: Incident | None = None
-            if existing.incident_id is not None:
-                incident = (
+                user_msg = (
                     await session.execute(
-                        select(Incident).where(Incident.id == existing.incident_id)
+                        select(CopilotMessage).where(CopilotMessage.id == existing.user_message_id)
                     )
                 ).scalar_one_or_none()
-                _verify_incident_team_ownership(incident, conv, context="replay_incident")
-            return (
-                None,
-                None,
-                dict(conv.pending_context or {}),
-                conv.title,
-                (conv, user_msg, asst_msg, incident, existing.status),
-            )
+                asst_msg = (
+                    await session.execute(
+                        select(CopilotMessage).where(CopilotMessage.id == existing.assistant_message_id)
+                    )
+                ).scalar_one_or_none()
+                if user_msg is None or asst_msg is None:
+                    raise CopilotOperationConflictError(
+                        "OPERATION_UNCERTAIN",
+                        "Idempotency record exists but persisted messages could not be loaded.",
+                    )
+                _verify_message_conv_ownership(user_msg, conv, context="replay_user_message")
+                _verify_message_conv_ownership(asst_msg, conv, context="replay_assistant_message")
+
+                incident: Incident | None = None
+                if existing.incident_id is not None:
+                    incident = (
+                        await session.execute(
+                            select(Incident).where(Incident.id == existing.incident_id)
+                        )
+                    ).scalar_one_or_none()
+                    _verify_incident_team_ownership(incident, conv, context="replay_incident")
+                result_tuple = (
+                    None,
+                    None,
+                    dict(conv.pending_context or {}),
+                    conv.title,
+                    (conv, user_msg, asst_msg, incident, existing.status),
+                )
+
+    if pending_conflict is not None:
+        raise pending_conflict
+    assert result_tuple is not None
+    return result_tuple
 
 
 async def reconcile_operation(
@@ -1518,21 +1741,40 @@ async def reconcile_operation(
                 conversation_id=conversation_id,
                 operation_id=clean_op_id,
             )
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
-                {"k": derived_key},
-            )
-            inc = None
+            trunc_legacy_key = f"copilot:{conversation_id}:{clean_op_id}"[:128]
+            for lock_key in sorted({derived_key, trunc_legacy_key}):
+                await session.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                    {"k": lock_key},
+                )
+
+            inc: Incident | None = None
+            from_legacy = False
+            ambiguous_legacy = False
+            missing_explicit_inc = False
+
             if op.incident_id is not None:
                 inc = (
                     await session.execute(select(Incident).where(Incident.id == op.incident_id))
                 ).scalar_one_or_none()
-                _verify_incident_team_ownership(inc, conv, context="reconcile_op_incident")
-            if inc is None:
+                if inc is None:
+                    missing_explicit_inc = True
+                else:
+                    _verify_incident_team_ownership(inc, conv, context="reconcile_op_incident")
+            if inc is None and not missing_explicit_inc:
                 inc = (
                     await session.execute(select(Incident).where(Incident.idempotency_key == derived_key))
                 ).scalar_one_or_none()
                 _verify_incident_team_ownership(inc, conv, context="reconcile_derived_incident")
+            if inc is None and not missing_explicit_inc:
+                leg_status, leg_inc = await _resolve_legacy_incident_for_operation(
+                    session, conv=conv, op=op, clean_op_id=clean_op_id
+                )
+                if leg_status == "ambiguous":
+                    ambiguous_legacy = True
+                elif leg_status == "unique":
+                    inc = leg_inc
+                    from_legacy = True
 
             # Verify existing message FKs BEFORE bumping fencing_token or mutating op/conv (A-06)
             u_msg = (
@@ -1549,6 +1791,21 @@ async def reconcile_operation(
             op.lease_owner = f"reconcile-{actor.actor_id}"
             op.lease_expires_at = None
             op.updated_at = db_now
+
+            if ambiguous_legacy or missing_explicit_inc:
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_LEGACY_KEY_AMBIGUOUS").inc()
+                op.status = "UNCERTAIN"
+                op.error_code = (
+                    "LEGACY_KEY_AMBIGUOUS_MANUAL_REVIEW"
+                    if ambiguous_legacy
+                    else "LINKED_INCIDENT_MISSING_MANUAL_REVIEW"
+                )
+                op.error_detail = (
+                    "Cannot prove unique ownership for this operation; manual review required (do not auto-retry)."
+                )
+                await session.flush()
+                await session.refresh(conv)
+                return "UNCERTAIN", "manual_review_required", False, conv, u_msg, a_msg, None
 
             if inc is not None:
                 if u_msg is None:
@@ -1575,8 +1832,17 @@ async def reconcile_operation(
                     )
                     session.add(a_msg)
                 await session.flush()
-                conv.active_incident_id = inc.id
-                conv.status = _map_incident_to_conv_status(inc.status)
+                if _should_advance_active_incident(conv, op, inc):
+                    conv.active_incident_id = inc.id
+                    conv.status = _map_incident_to_conv_status(inc.status)
+                    conv.turn_epoch = int(conv.turn_epoch or 1) + 1
+                    action = "linked_legacy_incident" if from_legacy else "linked_existing_incident"
+                else:
+                    action = (
+                        "linked_legacy_incident_preserved_active"
+                        if from_legacy
+                        else "linked_historical_incident_preserved_active"
+                    )
                 conv.version = int(conv.version or 1) + 1
                 conv.updated_at = db_now
                 op.status = "COMPLETED"
@@ -1589,7 +1855,7 @@ async def reconcile_operation(
                 await session.refresh(u_msg)
                 await session.refresh(a_msg)
                 await session.refresh(conv)
-                return "COMPLETED", "linked_existing_incident", False, conv, u_msg, a_msg, inc
+                return "COMPLETED", action, False, conv, u_msg, a_msg, inc
 
             op.status = "FAILED"
             op.error_code = "RECONCILED_NO_INCIDENT"
@@ -1987,7 +2253,7 @@ async def handle_user_message(
                 )
 
         return conv_u, user_m, asst_m, incident, effective_op_id, "COMPLETED", False
-    except CopilotFencingError:
+    except (CopilotFencingError, CopilotOperationConflictError):
         raise
     except Exception as exc:
         if not tx2_committed:

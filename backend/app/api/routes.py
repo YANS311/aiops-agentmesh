@@ -2279,7 +2279,11 @@ async def post_copilot_message_endpoint(
             detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
         ) from exc
     except CopilotOperationConflictError as exc:
-        headers = {"Retry-After": "1"} if exc.code == "OPERATION_IN_PROGRESS" else None
+        headers = (
+            {"Retry-After": "1"}
+            if exc.code in {"OPERATION_IN_PROGRESS", "CONVERSATION_TURN_IN_PROGRESS"}
+            else None
+        )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": exc.code, "message": exc.message},
