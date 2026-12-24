@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, model_validator
 
 
 class HealthResponse(BaseModel):
@@ -87,6 +87,7 @@ class ApprovalOut(BaseModel):
 
 class TraceEventOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    _routing_context_applied: bool = PrivateAttr(default=False)
 
     id: int
     incident_id: UUID
@@ -96,6 +97,36 @@ class TraceEventOut(BaseModel):
     summary: str
     payload: dict[str, Any]
     created_at: datetime
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _project_copilot_trace(cls, data: Any, handler: Any, info: ValidationInfo) -> "TraceEventOut":
+        ctx = info.context or {}
+        if (
+            isinstance(data, cls)
+            and data._routing_context_applied
+            and "trusted_routing" not in ctx
+        ):
+            return data
+        obj: TraceEventOut = handler(data)
+        from app.copilot.redaction import project_copilot_trace_fields
+
+        is_copilot = bool(ctx.get("is_copilot_incident")) or (
+            isinstance(obj.payload, dict) and obj.payload.get("source") == "copilot_readonly"
+        )
+        if is_copilot:
+            safe_summary, safe_payload = project_copilot_trace_fields(
+                event_type=obj.event_type,
+                summary=obj.summary,
+                payload=obj.payload,
+                is_copilot=True,
+                allowlist=ctx.get("trusted_routing"),
+            )
+            obj.summary = safe_summary
+            obj.payload = safe_payload
+        if "trusted_routing" in ctx:
+            obj._routing_context_applied = True
+        return obj
 
 
 class TrajectoryOut(BaseModel):
@@ -113,6 +144,7 @@ class TrajectoryOut(BaseModel):
 
 class IncidentSummaryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    _routing_context_applied: bool = PrivateAttr(default=False)
 
     id: UUID
     idempotency_key: str | None
@@ -132,12 +164,39 @@ class IncidentSummaryOut(BaseModel):
     updated_at: datetime
     resolved_at: datetime | None
 
-    @field_validator("idempotency_key", mode="after")
+    @model_validator(mode="wrap")
     @classmethod
-    def _redact_copilot_idempotency_key(cls, value: str | None) -> str | None:
-        if value is not None and value.lower().startswith("copilot:"):
-            return None
-        return value
+    def _project_copilot_shared_fields(
+        cls, data: Any, handler: Any, info: ValidationInfo
+    ) -> "IncidentSummaryOut":
+        ctx = info.context or {}
+        if (
+            isinstance(data, cls)
+            and data._routing_context_applied
+            and "trusted_routing" not in ctx
+        ):
+            return data
+        obj: IncidentSummaryOut = handler(data)
+        from app.copilot.redaction import (
+            is_copilot_incident_fields,
+            project_copilot_blackboard,
+            project_copilot_shared_payload,
+            redact_copilot_text,
+        )
+
+        if bool(ctx.get("is_copilot_incident")) or is_copilot_incident_fields(
+            obj.idempotency_key, obj.alert_payload, obj.blackboard
+        ):
+            allowlist = ctx.get("trusted_routing")
+            obj.idempotency_key = None
+            obj.alert_payload = project_copilot_shared_payload(
+                obj.alert_payload, allowlist=allowlist
+            )
+            obj.blackboard = project_copilot_blackboard(obj.blackboard, allowlist=allowlist)
+            obj.title = redact_copilot_text(obj.title) or obj.title
+        if "trusted_routing" in ctx:
+            obj._routing_context_applied = True
+        return obj
 
 
 class AlertmanagerAlertIn(BaseModel):
@@ -234,6 +293,20 @@ class IncidentDetailOut(IncidentSummaryOut):
     tasks: list[AgentTaskOut]
     approval: ApprovalOut | None
     trajectory: TrajectoryOut | None
+
+    @model_validator(mode="after")
+    def _sanitize_copilot_tasks(self) -> "IncidentDetailOut":
+        from app.copilot.redaction import (
+            _strip_forbidden_recursive,
+            is_copilot_incident_fields,
+            redact_copilot_text,
+        )
+
+        if is_copilot_incident_fields(self.idempotency_key, self.alert_payload, self.blackboard):
+            for t in self.tasks:
+                t.error_message = redact_copilot_text(t.error_message)
+                t.input_payload = _strip_forbidden_recursive(t.input_payload)
+        return self
 
 
 class ObservabilitySpanOut(BaseModel):

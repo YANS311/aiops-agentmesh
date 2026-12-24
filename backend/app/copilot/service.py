@@ -48,6 +48,15 @@ class CopilotAccessDeniedError(PermissionError):
     """Raised when an actor attempts to access another actor's conversation."""
 
 
+class CopilotOwnershipIntegrityError(PermissionError):
+    """Raised when an indirect FK dereference violates team or conversation ownership (A-06)."""
+
+    code = "COPILOT_OWNERSHIP_INTEGRITY_VIOLATION"
+
+    def __init__(self) -> None:
+        super().__init__("Associated resource failed ownership integrity verification.")
+
+
 class CopilotOperationConflictError(RuntimeError):
     """Base error for durable Copilot idempotency conflicts (HTTP 409)."""
 
@@ -495,6 +504,106 @@ def _check_owner(conv: CopilotConversation, actor: Actor) -> None:
         )
 
 
+def _verify_incident_team_ownership(
+    incident: Incident | None,
+    conv: CopilotConversation,
+    *,
+    context: str,
+) -> None:
+    """Fail-Closed check ensuring an indirectly referenced Incident belongs to conv.team_id (A-06)."""
+    if incident is None:
+        return
+    if not incident.team_id or incident.team_id != conv.team_id:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_INDIRECT_OWNERSHIP_MISMATCH").inc()
+        logger.error(
+            "Copilot indirect incident ownership mismatch blocked: context=%s conv=%s",
+            context,
+            conv.id,
+        )
+        raise CopilotOwnershipIntegrityError()
+
+
+def _verify_message_conv_ownership(
+    msg: CopilotMessage | None,
+    conv: CopilotConversation,
+    *,
+    context: str,
+) -> None:
+    """Fail-Closed check ensuring an indirectly referenced CopilotMessage belongs to conv.id (A-06)."""
+    if msg is None:
+        return
+    if msg.conversation_id != conv.id:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_INDIRECT_OWNERSHIP_MISMATCH").inc()
+        logger.error(
+            "Copilot indirect message ownership mismatch blocked: context=%s conv=%s",
+            context,
+            conv.id,
+        )
+        raise CopilotOwnershipIntegrityError()
+
+
+async def run_copilot_ownership_integrity_preflight(session: AsyncSession) -> dict[str, int]:
+    """Read-only preflight audit counting cross-team and cross-conversation Copilot FK mismatches."""
+    conv_cross_team = int(
+        (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM copilot_conversations c "
+                    "JOIN incidents i ON i.id = c.active_incident_id "
+                    "WHERE c.active_incident_id IS NOT NULL "
+                    "AND (i.team_id IS NULL OR i.team_id = '' OR i.team_id <> c.team_id)"
+                )
+            )
+        ).scalar_one()
+    )
+    msg_cross_team = int(
+        (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM copilot_messages m "
+                    "JOIN copilot_conversations c ON c.id = m.conversation_id "
+                    "JOIN incidents i ON i.id = m.incident_id "
+                    "WHERE m.incident_id IS NOT NULL "
+                    "AND (i.team_id IS NULL OR i.team_id = '' OR i.team_id <> c.team_id)"
+                )
+            )
+        ).scalar_one()
+    )
+    op_cross_team = int(
+        (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM copilot_message_operations o "
+                    "JOIN copilot_conversations c ON c.id = o.conversation_id "
+                    "JOIN incidents i ON i.id = o.incident_id "
+                    "WHERE o.incident_id IS NOT NULL "
+                    "AND (i.team_id IS NULL OR i.team_id = '' OR i.team_id <> c.team_id)"
+                )
+            )
+        ).scalar_one()
+    )
+    op_cross_conv_msg = int(
+        (
+            await session.execute(
+                text(
+                    "SELECT COUNT(*) FROM copilot_message_operations o "
+                    "LEFT JOIN copilot_messages mu ON mu.id = o.user_message_id "
+                    "LEFT JOIN copilot_messages ma ON ma.id = o.assistant_message_id "
+                    "WHERE (o.user_message_id IS NOT NULL AND mu.conversation_id <> o.conversation_id) "
+                    "OR (o.assistant_message_id IS NOT NULL AND ma.conversation_id <> o.conversation_id)"
+                )
+            )
+        ).scalar_one()
+    )
+    return {
+        "conv_cross_team_incident": conv_cross_team,
+        "msg_cross_team_incident": msg_cross_team,
+        "op_cross_team_incident": op_cross_team,
+        "op_cross_conv_message": op_cross_conv_msg,
+        "total_violations": conv_cross_team + msg_cross_team + op_cross_team + op_cross_conv_msg,
+    }
+
+
 def build_shared_diagnostic_envelope(
     *,
     service_name: str,
@@ -733,6 +842,15 @@ async def sync_conversation_with_incident(
             mutated = False
             incident: Incident | None = None
             latest_trace_id = 0
+            msg_inc_ids = {
+                m.incident_id for m in (conv.messages or []) if m.incident_id is not None
+            }
+            if msg_inc_ids:
+                msg_incidents = (
+                    await session.execute(select(Incident).where(Incident.id.in_(list(msg_inc_ids))))
+                ).scalars().all()
+                for m_inc in msg_incidents:
+                    _verify_incident_team_ownership(m_inc, conv, context="sync_message_incident")
             if conv.active_incident_id is not None:
                 incident = (
                     await session.execute(
@@ -745,6 +863,7 @@ async def sync_conversation_with_incident(
                         )
                     )
                 ).scalar_one_or_none()
+                _verify_incident_team_ownership(incident, conv, context="sync_active_incident")
                 if incident is not None:
                     new_status = _map_incident_to_conv_status(incident.status)
                     if conv.status != new_status:
@@ -1167,15 +1286,16 @@ async def _claim_operation(
 
             if existing.status == "IN_PROGRESS":
                 if existing.lease_expires_at is not None and existing.lease_expires_at <= db_now:
-                    # Atomic expired-lease takeover: increment authoritative fencing_token
-                    existing.fencing_token = int(existing.fencing_token) + 1
-                    existing.lease_owner = lease_owner
-                    existing.lease_expires_at = lease_until
-                    existing.error_code = None
-                    existing.error_detail = None
-                    existing.updated_at = db_now
-                    await session.flush()
-
+                    # Verify existing op.incident_id ownership BEFORE mutating lease/fencing state (A-06)
+                    if existing.incident_id is not None:
+                        linked_existing_inc = (
+                            await session.execute(
+                                select(Incident).where(Incident.id == existing.incident_id)
+                            )
+                        ).scalar_one_or_none()
+                        _verify_incident_team_ownership(
+                            linked_existing_inc, conv, context="expired_lease_op_incident"
+                        )
                     # Check whether an Incident already committed for this opaque key
                     derived_key = derive_copilot_incident_idempotency_key(
                         team_id=actor.team_id,
@@ -1188,6 +1308,18 @@ async def _claim_operation(
                             select(Incident).where(Incident.idempotency_key == derived_key)
                         )
                     ).scalar_one_or_none()
+                    _verify_incident_team_ownership(
+                        existing_inc, conv, context="expired_lease_derived_incident"
+                    )
+                    # Atomic expired-lease takeover: increment authoritative fencing_token
+                    existing.fencing_token = int(existing.fencing_token) + 1
+                    existing.lease_owner = lease_owner
+                    existing.lease_expires_at = lease_until
+                    existing.error_code = None
+                    existing.error_detail = None
+                    existing.updated_at = db_now
+                    await session.flush()
+
                     if existing_inc is not None:
                         user_msg = CopilotMessage(
                             conversation_id=conv.id,
@@ -1280,6 +1412,8 @@ async def _claim_operation(
                     "OPERATION_UNCERTAIN",
                     "Idempotency record exists but persisted messages could not be loaded.",
                 )
+            _verify_message_conv_ownership(user_msg, conv, context="replay_user_message")
+            _verify_message_conv_ownership(asst_msg, conv, context="replay_assistant_message")
 
             incident: Incident | None = None
             if existing.incident_id is not None:
@@ -1288,6 +1422,7 @@ async def _claim_operation(
                         select(Incident).where(Incident.id == existing.incident_id)
                     )
                 ).scalar_one_or_none()
+                _verify_incident_team_ownership(incident, conv, context="replay_incident")
             return (
                 None,
                 None,
@@ -1354,6 +1489,9 @@ async def reconcile_operation(
                 inc = (
                     await session.execute(select(Incident).where(Incident.id == op.incident_id))
                 ).scalar_one_or_none() if op.incident_id is not None else None
+                _verify_message_conv_ownership(u_msg, conv, context="reconcile_completed_user_msg")
+                _verify_message_conv_ownership(a_msg, conv, context="reconcile_completed_asst_msg")
+                _verify_incident_team_ownership(inc, conv, context="reconcile_completed_incident")
                 return "COMPLETED", "already_completed", False, conv, u_msg, a_msg, inc
 
             if op.status == "FAILED":
@@ -1363,6 +1501,8 @@ async def reconcile_operation(
                 a_msg = (
                     await session.execute(select(CopilotMessage).where(CopilotMessage.id == op.assistant_message_id))
                 ).scalar_one_or_none() if op.assistant_message_id is not None else None
+                _verify_message_conv_ownership(u_msg, conv, context="reconcile_failed_user_msg")
+                _verify_message_conv_ownership(a_msg, conv, context="reconcile_failed_asst_msg")
                 return "FAILED", "already_failed", True, conv, u_msg, a_msg, None
 
             if op.status == "IN_PROGRESS":
@@ -1371,12 +1511,6 @@ async def reconcile_operation(
                         "OPERATION_IN_PROGRESS",
                         "Operation lease is still active and cannot be reconciled yet.",
                     )
-
-            # Bump authoritative fencing_token to fence any stalled old holder
-            op.fencing_token = int(op.fencing_token) + 1
-            op.lease_owner = f"reconcile-{actor.actor_id}"
-            op.lease_expires_at = None
-            op.updated_at = db_now
 
             derived_key = derive_copilot_incident_idempotency_key(
                 team_id=actor.team_id,
@@ -1393,18 +1527,30 @@ async def reconcile_operation(
                 inc = (
                     await session.execute(select(Incident).where(Incident.id == op.incident_id))
                 ).scalar_one_or_none()
+                _verify_incident_team_ownership(inc, conv, context="reconcile_op_incident")
             if inc is None:
                 inc = (
                     await session.execute(select(Incident).where(Incident.idempotency_key == derived_key))
                 ).scalar_one_or_none()
+                _verify_incident_team_ownership(inc, conv, context="reconcile_derived_incident")
+
+            # Verify existing message FKs BEFORE bumping fencing_token or mutating op/conv (A-06)
+            u_msg = (
+                await session.execute(select(CopilotMessage).where(CopilotMessage.id == op.user_message_id))
+            ).scalar_one_or_none() if op.user_message_id is not None else None
+            a_msg = (
+                await session.execute(select(CopilotMessage).where(CopilotMessage.id == op.assistant_message_id))
+            ).scalar_one_or_none() if op.assistant_message_id is not None else None
+            _verify_message_conv_ownership(u_msg, conv, context="reconcile_recovery_user_msg")
+            _verify_message_conv_ownership(a_msg, conv, context="reconcile_recovery_asst_msg")
+
+            # Bump authoritative fencing_token to fence any stalled old holder
+            op.fencing_token = int(op.fencing_token) + 1
+            op.lease_owner = f"reconcile-{actor.actor_id}"
+            op.lease_expires_at = None
+            op.updated_at = db_now
 
             if inc is not None:
-                u_msg = (
-                    await session.execute(select(CopilotMessage).where(CopilotMessage.id == op.user_message_id))
-                ).scalar_one_or_none() if op.user_message_id is not None else None
-                a_msg = (
-                    await session.execute(select(CopilotMessage).where(CopilotMessage.id == op.assistant_message_id))
-                ).scalar_one_or_none() if op.assistant_message_id is not None else None
                 if u_msg is None:
                     u_msg = CopilotMessage(
                         conversation_id=conv.id,

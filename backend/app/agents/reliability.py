@@ -102,6 +102,27 @@ class OutboxRelay:
                 ).scalars().all()
 
                 tracer = get_tracer("aiops.relay")
+                parent_incidents: dict[Any, Incident] = {}
+                allowlist = None
+                if rows:
+                    from app.copilot.redaction import (
+                        is_copilot_incident,
+                        load_trusted_routing_allowlist,
+                        project_copilot_outbox_payload,
+                    )
+
+                    inc_ids = list({r.incident_id for r in rows})
+                    parent_incidents = {
+                        inc.id: inc
+                        for inc in (
+                            await session.execute(select(Incident).where(Incident.id.in_(inc_ids)))
+                        )
+                        .scalars()
+                        .all()
+                    }
+                    if any(is_copilot_incident(inc) for inc in parent_incidents.values()):
+                        allowlist = await load_trusted_routing_allowlist(session, None)
+
                 for row in rows:
                     parent_ctx = extract_trace_context(row.payload)
                     with tracer.start_as_current_span(
@@ -116,6 +137,14 @@ class OutboxRelay:
                         },
                     ):
                         enriched_payload = inject_trace_context(dict(row.payload or {}))
+                        parent_inc = parent_incidents.get(row.incident_id)
+                        if parent_inc is not None and is_copilot_incident(parent_inc):
+                            enriched_payload = project_copilot_outbox_payload(
+                                enriched_payload,
+                                event_type=row.event_type,
+                                is_copilot=True,
+                                allowlist=allowlist,
+                            )
                         try:
                             await self.redis_bus.publish_trace_event(
                                 row.incident_id, enriched_payload
