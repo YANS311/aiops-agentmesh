@@ -10,3 +10,6 @@
 # 3-4. Verbatim audit quotes of items 1-2 in the Stage 1.0.2 acceptance report Section 5.4 (non-secret).
 834cabae86331b2890081ab47cc6f41b214f8568:docs/PHASE90_STAGE102_FINAL_ACCEPTANCE_REPORT.md:generic-api-key:163
 834cabae86331b2890081ab47cc6f41b214f8568:docs/PHASE90_STAGE102_FINAL_ACCEPTANCE_REPORT.md:generic-api-key:164
+
+# 5. Synthetic cross-conversation sentinel marker in Batch 2.1A ownership test (non-secret).
+5bd790f13cd23ae32b20737ca5cb1eb6c75346c4:backend/tests/test_phase90_stage102_audit_batch2_1a.py:generic-api-key:443
