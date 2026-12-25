@@ -81,27 +81,90 @@ function copilotHeaders(token: string, jsonContent = false): Record<string, stri
   return headers;
 }
 
+export class CopilotApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'CopilotApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function isRetryableCopilotError(
+  err: unknown,
+  options?: { includeOperationInFlight?: boolean }
+): boolean {
+  if (err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError') {
+    return true;
+  }
+  if (err instanceof CopilotApiError) {
+    if (err.status === 502 || err.status === 503 || err.status === 504) {
+      return true;
+    }
+    if (
+      options?.includeOperationInFlight &&
+      err.status === 409 &&
+      (err.code === 'OPERATION_IN_PROGRESS' || err.code === 'OPERATION_UNCERTAIN')
+    ) {
+      return true;
+    }
+    return false;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('Failed to fetch') || msg.includes('NetworkError');
+}
+
 async function parseCopilotResponse<T>(resp: Response): Promise<T> {
   if (!resp.ok) {
-    let message = `HTTP ${resp.status}`;
+    const status = resp.status;
+    let rawText = '';
     try {
-      const body = (await resp.json()) as { detail?: { message?: string; code?: string } | string };
-      if (typeof body.detail === 'string') {
-        message = body.detail;
-      } else if (body.detail?.message) {
-        message = `${body.detail.code ? `[${body.detail.code}] ` : ''}${body.detail.message}`;
-      }
+      rawText = await resp.text();
     } catch {
-      const text = await resp.text();
-      if (text) message = `${message}: ${text}`;
+      rawText = '';
     }
-    if (resp.status === 401) {
-      throw new Error('当前未登录或 Token 无效（401），请在页面顶栏点击「认证配置」输入有效访问令牌后重试。');
+    const trimmed = rawText.trim();
+    let code: string | undefined;
+    let detailText = '';
+
+    if (trimmed) {
+      try {
+        const body = JSON.parse(trimmed) as {
+          detail?: { message?: string; code?: string } | string;
+        };
+        if (typeof body?.detail === 'string') {
+          detailText = body.detail.trim();
+        } else if (body?.detail && typeof body.detail === 'object' && body.detail.message) {
+          code = typeof body.detail.code === 'string' ? body.detail.code.trim() || undefined : undefined;
+          detailText = `${code ? `[${code}] ` : ''}${body.detail.message}`;
+        }
+      } catch {
+        // Non-JSON response (HTML/plain text from Nginx or upstream proxy); never re-read body.
+        detailText = trimmed.slice(0, 300);
+      }
     }
-    if (resp.status === 403) {
-      throw new Error(`权限不足（403）：${message}`);
+
+    const statusPrefix = `HTTP ${status}`;
+    const message = detailText
+      ? detailText.startsWith(statusPrefix)
+        ? detailText
+        : `${statusPrefix}: ${detailText}`
+      : statusPrefix;
+
+    if (status === 401) {
+      throw new CopilotApiError(
+        '当前未登录或 Token 无效（401），请在页面顶栏点击「认证配置」输入有效访问令牌后重试。',
+        status,
+        code
+      );
     }
-    throw new Error(message);
+    if (status === 403) {
+      throw new CopilotApiError(`权限不足（403）：${message}`, status, code);
+    }
+    throw new CopilotApiError(message, status, code);
   }
   return resp.json() as Promise<T>;
 }

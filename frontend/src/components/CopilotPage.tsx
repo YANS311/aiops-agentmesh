@@ -21,6 +21,7 @@ import {
   fetchCopilotCapabilities,
   fetchCopilotIncidentTraces,
   getCopilotConversation,
+  isRetryableCopilotError,
   listCopilotConversations,
   sendCopilotMessage,
   syncCopilotConversation,
@@ -421,15 +422,7 @@ export function CopilotPage({
       setTraces([]);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (
-        !createSucceeded &&
-        (isAbortError(err) ||
-          msg.includes('HTTP 502') ||
-          msg.includes('HTTP 503') ||
-          msg.includes('HTTP 504') ||
-          msg.includes('Failed to fetch') ||
-          msg.includes('NetworkError'))
-      ) {
+      if (!createSucceeded && isRetryableCopilotError(err)) {
         retainForRetry = true;
       }
       if (isAbortError(err) || ctrl.isRoleStale(roleAtStart)) return;
@@ -516,16 +509,7 @@ export function CopilotPage({
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (
-        isAbortError(err) ||
-        msg.includes('OPERATION_IN_PROGRESS') ||
-        msg.includes('OPERATION_UNCERTAIN') ||
-        msg.includes('HTTP 502') ||
-        msg.includes('HTTP 503') ||
-        msg.includes('HTTP 504') ||
-        msg.includes('Failed to fetch') ||
-        msg.includes('NetworkError')
-      ) {
+      if (isRetryableCopilotError(err, { includeOperationInFlight: true })) {
         retainForRetry = true;
       }
       if (isAbortError(err) || ctrl.isStale(snap)) return;
