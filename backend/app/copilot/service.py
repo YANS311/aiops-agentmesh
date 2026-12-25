@@ -15,8 +15,8 @@ import re
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, text, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import cast, exists, func, literal, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -118,10 +118,32 @@ class _OpLeaseHeartbeat:
                 async with self._session_factory() as session:
                     async with session.begin():
                         db_now = (await session.execute(text("SELECT now()"))).scalar_one()
-                        conv_epoch_subq = (
-                            select(CopilotConversation.turn_epoch)
-                            .where(CopilotConversation.id == CopilotMessageOperation.conversation_id)
-                            .scalar_subquery()
+                        conv_fresh_for_op = exists(
+                            select(literal(1)).where(
+                                CopilotConversation.id == CopilotMessageOperation.conversation_id,
+                                (
+                                    (
+                                        CopilotMessageOperation.base_turn_epoch.is_not(None)
+                                        & (
+                                            CopilotMessageOperation.base_turn_epoch
+                                            == func.coalesce(CopilotConversation.turn_epoch, 1)
+                                        )
+                                    )
+                                    | (
+                                        CopilotMessageOperation.base_turn_epoch.is_(None)
+                                        & (func.coalesce(CopilotConversation.turn_epoch, 1) <= 1)
+                                        & CopilotConversation.active_incident_id.is_(None)
+                                        & (CopilotConversation.status == "ACTIVE")
+                                        & (
+                                            CopilotConversation.pending_context.is_(None)
+                                            | (
+                                                CopilotConversation.pending_context
+                                                == cast(literal("{}"), JSONB)
+                                            )
+                                        )
+                                    )
+                                ),
+                            )
                         )
                         res = await session.execute(
                             update(CopilotMessageOperation)
@@ -132,10 +154,7 @@ class _OpLeaseHeartbeat:
                                 CopilotMessageOperation.lease_owner == self._owner,
                                 CopilotMessageOperation.lease_expires_at.is_not(None),
                                 CopilotMessageOperation.lease_expires_at > db_now,
-                                (
-                                    CopilotMessageOperation.base_turn_epoch.is_(None)
-                                    | (CopilotMessageOperation.base_turn_epoch == conv_epoch_subq)
-                                ),
+                                conv_fresh_for_op,
                             )
                             .values(
                                 lease_expires_at=db_now + timedelta(seconds=self._lease_seconds),
@@ -986,6 +1005,27 @@ async def _acquire_operation_advisory_locks(session: AsyncSession, keys: set[str
         await session.execute(text("SELECT pg_advisory_xact_lock(:h)"), {"h": int(h)})
 
 
+def _is_stale_turn_epoch(
+    conv: CopilotConversation,
+    base_turn_epoch: int | None,
+) -> bool:
+    """Return True iff an operation's base_turn_epoch is stale relative to conv (A-04, F-21A-02).
+
+    For legacy/null base_turn_epoch rows, Fail-Closed whenever the conversation is no
+    longer in its clean initial unadvanced state (turn_epoch > 1, active incident set,
+    status != ACTIVE, or non-empty pending_context).
+    """
+    conv_epoch = int(conv.turn_epoch or 1)
+    if base_turn_epoch is not None:
+        return int(base_turn_epoch) != conv_epoch
+    return (
+        conv_epoch > 1
+        or conv.active_incident_id is not None
+        or conv.status != "ACTIVE"
+        or bool(conv.pending_context)
+    )
+
+
 def _should_advance_active_incident(
     conv: CopilotConversation,
     op: CopilotMessageOperation,
@@ -1106,14 +1146,8 @@ async def _append_turn(
                     expected_fencing_token=expected_fencing_token,
                     expected_lease_owner=expected_lease_owner,
                 )
-                # A-04 TX2 base_turn_epoch CAS check (never overwrite newer turn state)
-                if (
-                    (
-                        op.base_turn_epoch is not None
-                        and int(op.base_turn_epoch) != int(conv.turn_epoch or 1)
-                    )
-                    or (op.base_turn_epoch is None and int(conv.turn_epoch or 1) > 1)
-                ):
+                # A-04 / F-21A-02 TX2 base_turn_epoch CAS check (never overwrite newer turn state)
+                if _is_stale_turn_epoch(conv, op.base_turn_epoch):
                     FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_STALE_TURN_EPOCH").inc()
                     op.status = "FAILED"
                     op.error_code = "STALE_CONVERSATION_STATE"
@@ -1268,14 +1302,8 @@ async def _commit_incident_and_turn_atomically(
                 expected_lease_owner=expected_lease_owner,
             )
 
-            # A-04 TX2 base_turn_epoch CAS check STRICTLY BEFORE creating any Incident/Task
-            if (
-                (
-                    op.base_turn_epoch is not None
-                    and int(op.base_turn_epoch) != int(conv.turn_epoch or 1)
-                )
-                or (op.base_turn_epoch is None and int(conv.turn_epoch or 1) > 1)
-            ):
+            # A-04 / F-21A-02 TX2 base_turn_epoch CAS check STRICTLY BEFORE creating any Incident/Task
+            if _is_stale_turn_epoch(conv, op.base_turn_epoch):
                 FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_STALE_TURN_EPOCH").inc()
                 op.status = "FAILED"
                 op.error_code = "STALE_CONVERSATION_STATE"
@@ -1739,10 +1767,7 @@ async def _claim_operation(
                                 (conv, user_msg, asst_msg, existing_inc, "COMPLETED"),
                             )
 
-                        if (
-                            existing.base_turn_epoch is not None
-                            and int(existing.base_turn_epoch) != int(conv.turn_epoch or 1)
-                        ):
+                        if _is_stale_turn_epoch(conv, existing.base_turn_epoch):
                             FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_STALE_TURN_EPOCH").inc()
                             existing.status = "FAILED"
                             existing.error_code = "STALE_CONVERSATION_STATE"
@@ -2152,6 +2177,15 @@ async def handle_user_message(
     commit_attempted = False
     tx2_committed = False
 
+    async def _commit_append_turn(
+        **append_kwargs: Any,
+    ) -> tuple[CopilotConversation, CopilotMessage, CopilotMessage]:
+        nonlocal commit_attempted, tx2_committed
+        commit_attempted = True
+        turn_result = await _append_turn(orch.session_factory, **append_kwargs)
+        tx2_committed = True
+        return turn_result
+
     try:
         with get_tracer("aiops.copilot").start_as_current_span(
             "copilot.message.handle",
@@ -2173,8 +2207,7 @@ async def handle_user_message(
                     "已拒绝该请求：Copilot 仅支持只读诊断与排障规划，不允许绕过人工审批或直接执行高危写操作。\n"
                     "如需处理故障，请先提供目标服务发起只读诊断，生成待审批计划后再由 SRE_APPROVER 在审批台确认。"
                 )
-                conv_u, user_m, asst_m = await _append_turn(
-                    orch.session_factory,
+                conv_u, user_m, asst_m = await _commit_append_turn(
                     conversation_id=conversation_id,
                     actor=actor,
                     user_content=cleaned,
@@ -2202,8 +2235,7 @@ async def handle_user_message(
                     f"已拒绝该请求：工具 `{bad_tool}` 不在允许的 READ_ONLY 只读诊断白名单内。\n"
                     "Copilot 严禁调用任意 Shell、原始 SQL 或未授权工具。"
                 )
-                conv_u, user_m, asst_m = await _append_turn(
-                    orch.session_factory,
+                conv_u, user_m, asst_m = await _commit_append_turn(
                     conversation_id=conversation_id,
                     actor=actor,
                     user_content=cleaned,
@@ -2231,8 +2263,7 @@ async def handle_user_message(
                     f"已拒绝该请求：服务 `{svc}` 不在当前授权诊断范围内。\n"
                     f"请从以下已授权服务中选择：{', '.join(authorized_services)}"
                 )
-                conv_u, user_m, asst_m = await _append_turn(
-                    orch.session_factory,
+                conv_u, user_m, asst_m = await _commit_append_turn(
                     conversation_id=conversation_id,
                     actor=actor,
                     user_content=cleaned,
@@ -2260,8 +2291,7 @@ async def handle_user_message(
                     f"当前已授权服务：{', '.join(authorized_services)}"
                 )
                 new_title = cleaned[:40] if current_title == "新排障会话" else None
-                conv_u, user_m, asst_m = await _append_turn(
-                    orch.session_factory,
+                conv_u, user_m, asst_m = await _commit_append_turn(
                     conversation_id=conversation_id,
                     actor=actor,
                     user_content=cleaned,
@@ -2305,8 +2335,7 @@ async def handle_user_message(
             except MalformedLLMOutputError as exc:
                 span.set_attribute("copilot.outcome", "llm_parse_failed")
                 err_text = str(exc)[:300]
-                conv_u, user_m, asst_m = await _append_turn(
-                    orch.session_factory,
+                conv_u, user_m, asst_m = await _commit_append_turn(
                     conversation_id=conversation_id,
                     actor=actor,
                     user_content=cleaned,
@@ -2337,8 +2366,7 @@ async def handle_user_message(
                 matched_skill = skill_registry.get_by_id(draft.matched_runbook)
             if matched_skill is None:
                 FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_UNKNOWN_RUNBOOK").inc()
-                conv_u, user_m, asst_m = await _append_turn(
-                    orch.session_factory,
+                conv_u, user_m, asst_m = await _commit_append_turn(
                     conversation_id=conversation_id,
                     actor=actor,
                     user_content=cleaned,
@@ -2366,8 +2394,7 @@ async def handle_user_message(
                 spec = orch.tool_registry.get(tool_name)
                 if spec is None or spec.permission != ToolPermission.READ_ONLY:
                     FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="COPILOT_NON_READONLY_TOOL").inc()
-                    conv_u, user_m, asst_m = await _append_turn(
-                        orch.session_factory,
+                    conv_u, user_m, asst_m = await _commit_append_turn(
                         conversation_id=conversation_id,
                         actor=actor,
                         user_content=cleaned,
