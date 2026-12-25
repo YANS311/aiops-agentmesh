@@ -31,10 +31,14 @@ import {
 } from '../api/copilot';
 import type { ActorInfo, ConsensusReport, RoleType, TraceEvent } from '../types';
 import { CopilotSessionController, isAbortError } from '../copilot/sessionGuard';
-import { SubmitDeduplicator } from '../copilot/idempotency';
+import {
+  ExplicitCreateIdempotency,
+  SubmitDeduplicator,
+  buildActorScope,
+} from '../copilot/idempotency';
+import { ScopedTraceCache } from '../copilot/traceCursorStore';
 import {
   SingleFlightSync,
-  mergeTracesMonotonic,
   shouldAcceptConversationDetail,
 } from '../copilot/snapshotGuard';
 import {
@@ -117,17 +121,41 @@ export function CopilotPage({
   const [sseStatus, setSseStatus] = useState<SseStatus>('synced');
   const [preservedUrlConvId, setPreservedUrlConvId] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
-  const maxTraceIdRef = useRef<number>(0);
+  const verifiedActorScope = buildActorScope(actorInfo, activeRole);
+  const traceActorScope = verifiedActorScope ?? `role:${activeRole}`;
+  const traceCacheRef = useRef<ScopedTraceCache>(new ScopedTraceCache());
+  const explicitCreateRef = useRef<ExplicitCreateIdempotency>(new ExplicitCreateIdempotency());
   const sessionCtrlRef = useRef<CopilotSessionController | null>(null);
   if (sessionCtrlRef.current === null) {
     sessionCtrlRef.current = new CopilotSessionController(activeRole);
   }
-  const dedupRef = useRef<SubmitDeduplicator>(new SubmitDeduplicator());
+  const dedupRef = useRef<SubmitDeduplicator>(
+    new SubmitDeduplicator(undefined, { actorScope: verifiedActorScope })
+  );
+
+  useEffect(() => {
+    dedupRef.current.setActorScope(verifiedActorScope);
+  }, [verifiedActorScope]);
+
+  useEffect(() => {
+    traceCacheRef.current.clearAll();
+  }, [traceActorScope]);
+
+  useEffect(() => {
+    const onStorage = (ev: StorageEvent) => {
+      dedupRef.current.syncFromStorageEvent(ev);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
 
   useEffect(() => {
     const ctrl = new CopilotSessionController(activeRole);
     sessionCtrlRef.current = ctrl;
     return () => {
+      traceCacheRef.current.clearAll();
       ctrl.dispose();
     };
     // Dispose only on unmount; role switches update the same controller cleanly.
@@ -144,7 +172,6 @@ export function CopilotPage({
       setPreservedUrlConvId(null);
       setDetail(null);
       setTraces([]);
-      maxTraceIdRef.current = 0;
       setLoading(true);
       setErrorMsg(null);
       setSearchParams({ conversation: convId }, { replace: true });
@@ -155,16 +182,21 @@ export function CopilotPage({
         setDetail((prev) => (shouldAcceptConversationDetail(d, prev) ? d : prev));
         if (d.active_incident_id) {
           const targetIncId = d.active_incident_id;
+          const incSnap = ctrl.bindIncident(targetIncId);
+          const cached = traceCacheRef.current.get(traceActorScope, convId, targetIncId);
+          setTraces(cached.traces);
           const traceAbort = ctrl.trackAbortController('traces');
           const hist = await fetchCopilotIncidentTraces(
             targetIncId,
             token,
-            0,
+            cached.maxTraceId,
             traceAbort.signal
           ).catch(() => []);
-          if (ctrl.isStale(snap)) return;
-          setTraces((prev) => mergeTracesMonotonic(prev, hist, targetIncId));
+          if (ctrl.isIncidentStale(incSnap)) return;
+          const merged = traceCacheRef.current.merge(traceActorScope, convId, targetIncId, hist);
+          setTraces(merged.traces);
         } else {
+          ctrl.bindIncident(null);
           setTraces([]);
         }
       } catch (err) {
@@ -176,7 +208,7 @@ export function CopilotPage({
         }
       }
     },
-    [token, activeRole, setSearchParams]
+    [token, activeRole, traceActorScope, setSearchParams]
   );
 
   const loadInitial = useCallback(async () => {
@@ -212,7 +244,6 @@ export function CopilotPage({
         setActiveConvId(null);
         setDetail(null);
         setTraces([]);
-        maxTraceIdRef.current = 0;
         return;
       }
 
@@ -223,7 +254,6 @@ export function CopilotPage({
         setActiveConvId(null);
         setDetail(null);
         setTraces([]);
-        maxTraceIdRef.current = 0;
       }
     } catch (err) {
       if (isAbortError(err) || ctrl.isStale(snap)) return;
@@ -236,27 +266,21 @@ export function CopilotPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, activeRole]);
 
-  // Track latest trace ID in a ref so SSE re-mounts never replay from 0
-  useEffect(() => {
-    let maxId = 0;
-    for (const t of traces) {
-      if (t.id > maxId) maxId = t.id;
-    }
-    maxTraceIdRef.current = maxId;
-  }, [traces]);
-
   const isStreamingActive = isIncidentStreamingActive(
     detail?.active_incident_id,
     detail?.incident?.status
   );
 
   // Subscribe to SSE for linked active Incident (reuses battle-tested NET-02 SSE client)
-  // Depends on `isStreamingActive` (NOT raw intermediate status) so OPEN -> TRIAGING -> DIAGNOSING
-  // keeps one continuous SSE connection without teardown/reopen churn.
+  // Uses per-(actorScope, convId, incidentId) cursor cache & incidentGeneration guard (A-02)
+  // so switching IA -> IB inside the same conversation never leaks IA's cursor or late backfills.
   useEffect(() => {
     const ctrl = sessionCtrlRef.current;
     const incId = detail?.active_incident_id;
     if (!ctrl || !incId || !token || !activeConvId || detail?.id !== activeConvId || !isStreamingActive) {
+      if (ctrl && !incId) {
+        ctrl.bindIncident(null);
+      }
       setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
       return;
     }
@@ -267,8 +291,14 @@ export function CopilotPage({
       return;
     }
 
+    const incSnap = ctrl.bindIncident(incId);
+    const cached = traceCacheRef.current.get(traceActorScope, activeConvId, incId);
+    const initialCursor = cached.maxTraceId;
+    setTraces(cached.traces);
+
     let cancelled = false;
     const syncAbort = ctrl.trackAbortController('sync');
+    const backfillAbort = ctrl.trackAbortController('traces');
     const applyDetailIfFresh = (updated: CopilotConversationDetail) => {
       if (cancelled || ctrl.isStale(sseSnap) || updated.id !== sseSnap.activeConvId) return;
       let accepted = false;
@@ -288,7 +318,7 @@ export function CopilotPage({
       }
     };
     const singleFlight = new SingleFlightSync(async () => {
-      if (cancelled || ctrl.isStale(sseSnap)) return;
+      if (cancelled || ctrl.isIncidentStale(incSnap)) return;
       const updated = await syncCopilotConversation(activeConvId, token, syncAbort.signal).catch(
         () => null
       );
@@ -296,14 +326,26 @@ export function CopilotPage({
         applyDetailIfFresh(updated);
       }
     });
+
+    // Incident-scoped backfill using ONLY this incident's cursor (0 for unseen IB)
+    void fetchCopilotIncidentTraces(incId, token, initialCursor, backfillAbort.signal)
+      .then((hist) => {
+        if (cancelled || ctrl.isIncidentStale(incSnap)) return;
+        const merged = traceCacheRef.current.merge(traceActorScope, activeConvId, incId, hist);
+        setTraces(merged.traces);
+      })
+      .catch(() => {
+        // Non-fatal: SSE / manual sync will still deliver events
+      });
+
     setSseStatus((prev) => transitionSseStatus(prev, 'subscribe_started'));
     const unsub = subscribeIncidentEvents(
       incId,
       token,
       (ev) => {
-        if (cancelled || ctrl.isStale(sseSnap) || ev.incident_id !== incId) return;
-        if (ev.id > maxTraceIdRef.current) maxTraceIdRef.current = ev.id;
-        setTraces((prev) => mergeTracesMonotonic(prev, [ev], incId));
+        if (cancelled || ctrl.isIncidentStale(incSnap) || ev.incident_id !== incId) return;
+        const merged = traceCacheRef.current.merge(traceActorScope, activeConvId, incId, [ev]);
+        setTraces(merged.traces);
         if (
           [
             'TOOL_RESULT',
@@ -317,25 +359,26 @@ export function CopilotPage({
         }
       },
       () => {
-        if (cancelled || ctrl.isStale(sseSnap)) return;
+        if (cancelled || ctrl.isIncidentStale(incSnap)) return;
         setSseStatus((prev) => transitionSseStatus(prev, 'stream_completed'));
         void singleFlight.trigger();
       },
       () => {
-        if (cancelled || ctrl.isStale(sseSnap)) return;
+        if (cancelled || ctrl.isIncidentStale(incSnap)) return;
         // Explicitly surface degraded REST polling fallback (never show '已同步')
         setSseStatus((prev) => transitionSseStatus(prev, 'sse_error_fallback_polling'));
       },
-      { initialLastEventId: maxTraceIdRef.current }
+      { initialLastEventId: initialCursor }
     );
 
     return () => {
       cancelled = true;
       syncAbort.abort();
+      backfillAbort.abort();
       unsub();
       setSseStatus((prev) => transitionSseStatus(prev, 'unsubscribed'));
     };
-  }, [detail?.id, detail?.active_incident_id, isStreamingActive, token, activeConvId, activeRole]);
+  }, [detail?.id, detail?.active_incident_id, isStreamingActive, token, activeConvId, activeRole, traceActorScope]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -348,11 +391,22 @@ export function CopilotPage({
     }
     const ctrl = sessionCtrlRef.current;
     if (!ctrl) return;
+    const createLease = explicitCreateRef.current.begin(verifiedActorScope);
+    if (!createLease) return;
+
     const roleAtStart = activeRole;
     const createAbort = ctrl.trackAbortController('create');
     setErrorMsg(null);
+    let createSucceeded = false;
+    let retainForRetry = false;
     try {
-      const created = await createCopilotConversation(token, undefined, createAbort.signal);
+      const created = await createCopilotConversation(
+        token,
+        undefined,
+        createAbort.signal,
+        createLease.createKey
+      );
+      createSucceeded = true;
       if (ctrl.isRoleStale(roleAtStart)) return;
       const { snapshot: snap, signal } = ctrl.beginContextSwitch(created.id, roleAtStart);
       setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
@@ -366,8 +420,22 @@ export function CopilotPage({
       setDetail((prev) => (shouldAcceptConversationDetail(fresh, prev) ? fresh : prev));
       setTraces([]);
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        !createSucceeded &&
+        (isAbortError(err) ||
+          msg.includes('HTTP 502') ||
+          msg.includes('HTTP 503') ||
+          msg.includes('HTTP 504') ||
+          msg.includes('Failed to fetch') ||
+          msg.includes('NetworkError'))
+      ) {
+        retainForRetry = true;
+      }
       if (isAbortError(err) || ctrl.isRoleStale(roleAtStart)) return;
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setErrorMsg(msg);
+    } finally {
+      explicitCreateRef.current.end(createLease.createKey, { retainForRetry });
     }
   };
 
@@ -381,9 +449,13 @@ export function CopilotPage({
     const ctrl = sessionCtrlRef.current;
     if (!ctrl) return;
 
-    // Synchronous lock before any await to prevent same-frame double clicks
+    // Synchronous frame lock + cross-tab Web Locks coordination (A-01)
     const initialConvKey = activeConvId ?? '__new__';
-    const lease = dedupRef.current.begin(initialConvKey, cleaned);
+    const lease = await dedupRef.current.beginCoordinated(
+      initialConvKey,
+      cleaned,
+      verifiedActorScope
+    );
     if (!lease) return;
 
     const roleAtStart = activeRole;
@@ -404,7 +476,7 @@ export function CopilotPage({
         if (ctrl.isRoleStale(roleAtStart)) return;
         targetConvId = created.id;
         // Rebind `__new__` -> real conversationId so retries after send drops reuse exact operationId
-        dedupRef.current.rebindScope(lease.operationId, created.id, cleaned);
+        dedupRef.current.rebindScope(lease.operationId, created.id, cleaned, verifiedActorScope);
         snap = ctrl.beginContextSwitch(created.id, roleAtStart).snapshot;
         setConversations((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
         setActiveConvId(created.id);
@@ -429,15 +501,18 @@ export function CopilotPage({
       setConversations(updatedList);
       if (updatedDetail.active_incident_id) {
         const targetIncId = updatedDetail.active_incident_id;
+        const incSnap = ctrl.bindIncident(targetIncId);
+        const afterId = traceCacheRef.current.getCursor(traceActorScope, targetConvId, targetIncId);
         const traceAbort = ctrl.trackAbortController('traces');
         const hist = await fetchCopilotIncidentTraces(
           targetIncId,
           token,
-          0,
+          afterId,
           traceAbort.signal
         ).catch(() => []);
-        if (ctrl.isStale(snap)) return;
-        setTraces((prev) => mergeTracesMonotonic(prev, hist, targetIncId));
+        if (ctrl.isIncidentStale(incSnap)) return;
+        const merged = traceCacheRef.current.merge(traceActorScope, targetConvId, targetIncId, hist);
+        setTraces(merged.traces);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -476,15 +551,21 @@ export function CopilotPage({
       setDetail((prev) => (shouldAcceptConversationDetail(updated, prev) ? updated : prev));
       if (updated.active_incident_id) {
         const targetIncId = updated.active_incident_id;
+        const incSnap = ctrl.bindIncident(targetIncId);
+        const afterId = traceCacheRef.current.getCursor(traceActorScope, activeConvId, targetIncId);
         const traceAbort = ctrl.trackAbortController('traces');
         const hist = await fetchCopilotIncidentTraces(
           targetIncId,
           token,
-          0,
+          afterId,
           traceAbort.signal
         ).catch(() => []);
-        if (ctrl.isStale(snap)) return;
-        setTraces((prev) => mergeTracesMonotonic(prev, hist, targetIncId));
+        if (ctrl.isIncidentStale(incSnap)) return;
+        const merged = traceCacheRef.current.merge(traceActorScope, activeConvId, targetIncId, hist);
+        setTraces(merged.traces);
+      } else {
+        ctrl.bindIncident(null);
+        setTraces([]);
       }
     } catch (err) {
       if (isAbortError(err) || ctrl.isStale(snap)) return;
