@@ -54,6 +54,7 @@ from app.api.schemas import (
     CopilotConversationSummaryOut,
     CopilotMessageCreateRequest,
     CopilotMessageOut,
+    CopilotOperationReconcileRequest,
     CopilotOperationReconcileResponse,
     CopilotTurnResponse,
     GuidanceConnectionOut,
@@ -2368,15 +2369,11 @@ async def sync_copilot_conversation_endpoint(
     )
 
 
-@router.post(
-    "/copilot/conversations/{conversation_id}/operations/{operation_id}/reconcile",
-    response_model=CopilotOperationReconcileResponse,
-)
-async def reconcile_copilot_operation_endpoint(
+async def _handle_reconcile_copilot_operation(
     conversation_id: UUID,
     operation_id: str,
     request: Request,
-    actor: Actor = Depends(require_authenticated),
+    actor: Actor,
 ) -> CopilotOperationReconcileResponse:
     from app.copilot.service import (
         CopilotAccessDeniedError,
@@ -2445,4 +2442,34 @@ async def reconcile_copilot_operation_endpoint(
             if incident is not None
             else None
         ),
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/operations/reconcile",
+    response_model=CopilotOperationReconcileResponse,
+)
+async def reconcile_copilot_operation_body_endpoint(
+    conversation_id: UUID,
+    body: CopilotOperationReconcileRequest,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotOperationReconcileResponse:
+    return await _handle_reconcile_copilot_operation(
+        conversation_id, body.operation_id, request, actor
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/operations/{operation_id}/reconcile",
+    response_model=CopilotOperationReconcileResponse,
+)
+async def reconcile_copilot_operation_endpoint(
+    conversation_id: UUID,
+    operation_id: str,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotOperationReconcileResponse:
+    return await _handle_reconcile_copilot_operation(
+        conversation_id, operation_id, request, actor
     )

@@ -25,6 +25,7 @@ from app.entrypoints.heartbeat import (
 from app.observability.logging import configure_json_logging
 from app.observability.telemetry import init_telemetry, shutdown_telemetry
 from app.redis_bus.events import RedisEventBus
+from app.skills.loader import SkillRegistry
 
 configure_json_logging()
 logger = logging.getLogger(__name__)
@@ -69,6 +70,7 @@ async def run_relay_service(
     redis_bus = RedisEventBus(redis_client)
 
     heartbeat_file = os.environ.get("RELAY_HEARTBEAT_FILE", DEFAULT_RELAY_HEARTBEAT_FILE)
+    skill_registry = SkillRegistry(cfg.skills_dir)
     outbox_relay = OutboxRelay(
         session_factory=session_factory,
         redis_bus=redis_bus,
@@ -76,6 +78,7 @@ async def run_relay_service(
         poll_interval_seconds=cfg.outbox_poll_interval_seconds,
         max_retries=cfg.outbox_max_retries,
         heartbeat_file=heartbeat_file,
+        skill_registry=skill_registry,
     )
     trajectory_consumer = TrajectoryStreamConsumer(
         session_factory=session_factory,

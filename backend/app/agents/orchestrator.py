@@ -162,7 +162,9 @@ class AIOpsOrchestrator:
         self.step_delay_ms = step_delay_ms
         self.trajectory_consumer = trajectory_consumer
         self.outbox_relay = outbox_relay or OutboxRelay(
-            session_factory=session_factory, redis_bus=redis_bus
+            session_factory=session_factory,
+            redis_bus=redis_bus,
+            skill_registry=skill_registry,
         )
         self.lease_seconds = lease_seconds
         self.approval_ttl_seconds = approval_ttl_seconds

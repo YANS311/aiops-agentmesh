@@ -876,8 +876,22 @@ async def sync_conversation_with_incident(
                 ).scalar_one_or_none()
                 _verify_incident_team_ownership(incident, conv, context="sync_active_incident")
                 if incident is not None:
+                    non_sync_msgs = [
+                        m
+                        for m in (conv.messages or [])
+                        if not (
+                            isinstance(m.metadata_json, dict)
+                            and "synced_incident_status" in m.metadata_json
+                        )
+                    ]
+                    latest_turn_msg = non_sync_msgs[-1] if non_sync_msgs else None
+                    has_newer_non_incident_turn = (
+                        conv.status == "NEEDS_CLARIFICATION"
+                        or bool(conv.pending_context)
+                        or (latest_turn_msg is not None and latest_turn_msg.incident_id is None)
+                    )
                     new_status = _map_incident_to_conv_status(incident.status)
-                    if conv.status != new_status:
+                    if not has_newer_non_incident_turn and conv.status != new_status:
                         conv.status = new_status
                         conv.updated_at = datetime.now(timezone.utc)
                         mutated = True
@@ -1011,7 +1025,8 @@ async def _resolve_legacy_incident_for_operation(
     """
     raw_legacy_key = f"copilot:{conv.id}:{clean_op_id}"
     trunc_legacy_key = raw_legacy_key[:128]
-    is_truncated = len(raw_legacy_key) > 128
+    # D-04: At >= 128 chars the legacy column width is saturated and cannot mathematically exclude truncation collisions.
+    is_truncated = len(raw_legacy_key) >= 128
 
     legacy_inc = (
         await session.execute(select(Incident).where(Incident.idempotency_key == trunc_legacy_key))
@@ -1825,8 +1840,13 @@ async def reconcile_operation(
     Incident | None,
 ]:
     """Reconcile an UNCERTAIN or expired IN_PROGRESS operation against authoritative PG16 state."""
-    clean_op_id = resolve_idempotency_key(operation_id, None)
-    assert clean_op_id is not None
+    raw_op_id = (operation_id or "").strip()
+    if not raw_op_id or len(raw_op_id) > 128 or any(c.isspace() or ord(c) < 32 for c in raw_op_id):
+        raise CopilotIdempotencyValidationError(
+            "INVALID_IDEMPOTENCY_KEY",
+            "Invalid operation_id: must be 1-128 non-control characters without whitespace.",
+            status_code=422,
+        )
 
     async with orch.session_factory() as session:
         async with session.begin():
@@ -1842,19 +1862,23 @@ async def reconcile_operation(
                 raise CopilotNotFoundError(f"Conversation {conversation_id} not found.")
             _check_owner(conv, actor)
 
+            # D-04: Look up exact existing operation FIRST so legacy short (<8) or slash keys remain reconcilable.
             op = (
                 await session.execute(
                     select(CopilotMessageOperation)
                     .where(
                         CopilotMessageOperation.conversation_id == conversation_id,
                         CopilotMessageOperation.owner_actor_id == actor.actor_id,
-                        CopilotMessageOperation.operation_id == clean_op_id,
+                        CopilotMessageOperation.operation_id == raw_op_id,
                     )
                     .with_for_update()
                 )
             ).scalar_one_or_none()
             if op is None:
-                raise CopilotNotFoundError(f"Operation {clean_op_id} not found.")
+                # Non-existent key must still satisfy unified format validation (422) before 404.
+                resolve_idempotency_key(raw_op_id, None)
+                raise CopilotNotFoundError(f"Operation {raw_op_id} not found.")
+            clean_op_id = op.operation_id
 
             if op.status == "COMPLETED":
                 u_msg = (
@@ -2125,6 +2149,7 @@ async def handle_user_message(
     await heartbeat.start()
 
     authorized_services = get_authorized_services(skill_registry, settings)
+    commit_attempted = False
     tx2_committed = False
 
     try:
@@ -2401,6 +2426,7 @@ async def handle_user_message(
                 "approval_policy": "HIGH_RISK_WRITE requires human SRE_APPROVER approval",
             }
 
+            commit_attempted = True
             (
                 conv_u,
                 user_m,
@@ -2452,6 +2478,36 @@ async def handle_user_message(
 
         return conv_u, user_m, asst_m, incident, effective_op_id, "COMPLETED", False
     except (CopilotFencingError, CopilotOperationConflictError):
+        raise
+    except asyncio.CancelledError:
+        if not tx2_committed:
+            cancel_status = "UNCERTAIN" if commit_attempted else "FAILED"
+            cancel_code = "REQUEST_CANCELLED_IN_TX2" if commit_attempted else "REQUEST_CANCELLED"
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(
+                        _mark_operation_status(
+                            orch.session_factory,
+                            operation_pk=op_pk,
+                            status=cancel_status,
+                            error_code=cancel_code,
+                            error_detail=(
+                                "Request cancelled during TX2 commit; reconcile before retrying."
+                                if commit_attempted
+                                else "Request cancelled before TX2 commit; lease released."
+                            ),
+                            expected_fencing_token=fencing_token,
+                            expected_lease_owner=lease_owner,
+                        )
+                    ),
+                    timeout=2.0,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to release Copilot op lease on cancellation for op_pk=%s",
+                    op_pk,
+                    exc_info=True,
+                )
         raise
     except Exception as exc:
         if not tx2_committed:

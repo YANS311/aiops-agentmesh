@@ -145,6 +145,7 @@ class TrajectoryOut(BaseModel):
 class IncidentSummaryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     _routing_context_applied: bool = PrivateAttr(default=False)
+    _is_copilot_incident: bool = PrivateAttr(default=False)
 
     id: UUID
     idempotency_key: str | None
@@ -184,10 +185,12 @@ class IncidentSummaryOut(BaseModel):
             redact_copilot_text,
         )
 
-        if bool(ctx.get("is_copilot_incident")) or is_copilot_incident_fields(
+        is_cop = bool(ctx.get("is_copilot_incident")) or obj._is_copilot_incident or is_copilot_incident_fields(
             obj.idempotency_key, obj.alert_payload, obj.blackboard
-        ):
+        )
+        if is_cop:
             allowlist = ctx.get("trusted_routing")
+            obj._is_copilot_incident = True
             obj.idempotency_key = None
             obj.alert_payload = project_copilot_shared_payload(
                 obj.alert_payload, allowlist=allowlist
@@ -295,14 +298,21 @@ class IncidentDetailOut(IncidentSummaryOut):
     trajectory: TrajectoryOut | None
 
     @model_validator(mode="after")
-    def _sanitize_copilot_tasks(self) -> "IncidentDetailOut":
+    def _sanitize_copilot_tasks(self, info: ValidationInfo) -> "IncidentDetailOut":
         from app.copilot.redaction import (
             _strip_forbidden_recursive,
             is_copilot_incident_fields,
             redact_copilot_text,
         )
 
-        if is_copilot_incident_fields(self.idempotency_key, self.alert_payload, self.blackboard):
+        ctx = info.context or {}
+        is_cop = (
+            self._is_copilot_incident
+            or bool(ctx.get("is_copilot_incident"))
+            or is_copilot_incident_fields(self.idempotency_key, self.alert_payload, self.blackboard)
+        )
+        if is_cop:
+            self._is_copilot_incident = True
             for t in self.tasks:
                 t.error_message = redact_copilot_text(t.error_message)
                 t.input_payload = _strip_forbidden_recursive(t.input_payload)
@@ -472,6 +482,10 @@ class CopilotTurnResponse(BaseModel):
     operation_id: str | None = None
     operation_status: str = "COMPLETED"
     idempotent_replay: bool = False
+
+
+class CopilotOperationReconcileRequest(BaseModel):
+    operation_id: str = Field(min_length=1, max_length=128)
 
 
 class CopilotOperationReconcileResponse(BaseModel):

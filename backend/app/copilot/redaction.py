@@ -12,11 +12,11 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.skills.loader import SkillRegistry
-from app.db.models import A2APeer, Incident, OutboxEvent, TraceEvent
+from app.db.models import A2APeer, AgentTask, Incident, OutboxEvent, TraceEvent
 
 _COPILOT_KEY_RE = re.compile(r"copilot:[^\s'\",;)}\]]+", re.IGNORECASE)
 _PEER_FRAG_RE = re.compile(r"\bpeer=[^\s,)\]]+", re.IGNORECASE)
@@ -360,24 +360,73 @@ async def sanitize_legacy_copilot_shared_records(
 
     Provided as a reusable helper for forward migration 0015 (Batch 2).
     """
-    incidents = (await session.execute(select(Incident))).scalars().all()
-    copilot_incidents = [inc for inc in incidents if is_copilot_incident(inc)]
+    candidate_ids = (
+        await session.execute(
+            text(
+                """
+                SELECT i.id
+                FROM incidents i
+                WHERE lower(COALESCE(i.idempotency_key, '')) LIKE 'copilot:%'
+                   OR i.alert_payload->>'source' = 'copilot_readonly'
+                   OR i.blackboard->'nl_intent'->>'source' = 'copilot_readonly'
+                   OR EXISTS (
+                        SELECT 1 FROM copilot_conversations c WHERE c.active_incident_id = i.id
+                   )
+                   OR EXISTS (
+                        SELECT 1 FROM copilot_messages m WHERE m.incident_id = i.id
+                   )
+                   OR EXISTS (
+                        SELECT 1 FROM copilot_message_operations o WHERE o.incident_id = i.id
+                   )
+                ORDER BY i.id ASC
+                """
+            )
+        )
+    ).scalars().all()
+    copilot_incidents = (
+        (await session.execute(select(Incident).where(Incident.id.in_(candidate_ids))))
+        .scalars()
+        .all()
+        if candidate_ids
+        else []
+    )
     inc_ids = [inc.id for inc in copilot_incidents]
 
     updated_incidents = 0
     for inc in copilot_incidents:
-        new_ap = project_copilot_shared_payload(inc.alert_payload, allowlist=allowlist)
+        ap = inc.alert_payload if isinstance(inc.alert_payload, dict) else {}
+        bb = inc.blackboard if isinstance(inc.blackboard, dict) else {}
+        was_0010_nl = ap.get("source") == "natural_language" or "nl_query" in ap or (
+            isinstance(bb.get("nl_intent"), dict)
+            and ("query" in bb["nl_intent"] or "parsed_summary" in bb["nl_intent"])
+        )
+        new_ap = project_copilot_shared_payload(ap, allowlist=allowlist)
+        if was_0010_nl or not new_ap.get("source"):
+            new_ap["source"] = "copilot_readonly"
         new_ap["legacy_sanitized"] = True
-        new_bb = project_copilot_blackboard(inc.blackboard, allowlist=allowlist)
+        new_bb = project_copilot_blackboard(bb, allowlist=allowlist)
         if isinstance(new_bb.get("nl_intent"), dict):
+            if was_0010_nl or not new_bb["nl_intent"].get("source"):
+                new_bb["nl_intent"]["source"] = "copilot_readonly"
             new_bb["nl_intent"]["legacy_sanitized"] = True
-        if new_ap != inc.alert_payload or new_bb != inc.blackboard:
+        orig_title = inc.title or ""
+        if was_0010_nl:
+            rb = str(new_ap.get("runbook_title") or new_ap.get("matched_runbook") or inc.fault_type)
+            new_title = (
+                new_ap.get("shared_title")
+                or f"[{inc.severity}] {rb} on {inc.service_name} ({inc.fault_type})"
+            )[:180]
+        else:
+            new_title = redact_copilot_text(orig_title) or orig_title
+        if new_title != orig_title or new_ap != ap or new_bb != bb:
+            inc.title = new_title
             inc.alert_payload = new_ap
             inc.blackboard = new_bb
             updated_incidents += 1
 
     updated_traces = 0
     updated_outbox = 0
+    updated_tasks = 0
     if inc_ids:
         traces = (
             await session.execute(select(TraceEvent).where(TraceEvent.incident_id.in_(inc_ids)))
@@ -419,8 +468,23 @@ async def sanitize_legacy_copilot_shared_records(
                 ob.dead_letter_reason = new_reason
                 updated_outbox += 1
 
+        tasks = (
+            await session.execute(select(AgentTask).where(AgentTask.incident_id.in_(inc_ids)))
+        ).scalars().all()
+        for t in tasks:
+            inp = t.input_payload if isinstance(t.input_payload, dict) else {}
+            new_inp = _strip_forbidden_recursive(inp)
+            new_err = redact_copilot_text(t.error_message)
+            new_dlq = redact_copilot_text(t.dead_letter_reason)
+            if new_inp != inp or new_err != t.error_message or new_dlq != t.dead_letter_reason:
+                t.input_payload = new_inp
+                t.error_message = new_err
+                t.dead_letter_reason = new_dlq
+                updated_tasks += 1
+
     return {
         "incidents_sanitized": updated_incidents,
         "traces_sanitized": updated_traces,
         "outbox_sanitized": updated_outbox,
+        "tasks_sanitized": updated_tasks,
     }
