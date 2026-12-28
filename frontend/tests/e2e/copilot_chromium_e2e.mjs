@@ -15,8 +15,8 @@ Usage:
   node tests/e2e/copilot_chromium_e2e.mjs [options]
 
 Options:
-  --mode=green|red|fb301      Scenario suite to run (default: green)
-  --browser-path=<path>       Chromium/Chrome executable path
+  --mode=green|red|fb301|selftest   Scenario suite to run (default: green)
+  --browser-path=<path>             Chromium/Chrome executable path
   --chrome-path=<path>        Alias for --browser-path
   --dist-dir=<path>           Built frontend static directory (default: ../../dist relative to script)
   --base-url=<http://h:p>     Bind URL for the local harness HTTP/SSE server (derives host/port)
@@ -82,7 +82,21 @@ function parseArgs(argv) {
   return opts;
 }
 
-function findPlaywrightChromiumInDir(baseDir) {
+export function compareChromiumDirNames(a, b) {
+  const ma = /^chromium-(\d+)$/.exec(a);
+  const mb = /^chromium-(\d+)$/.exec(b);
+  if (ma && mb) {
+    const diff = Number(mb[1]) - Number(ma[1]);
+    if (diff !== 0) return diff;
+  } else if (ma && !mb) {
+    return -1;
+  } else if (!ma && mb) {
+    return 1;
+  }
+  return b.localeCompare(a);
+}
+
+export function findPlaywrightChromiumInDir(baseDir) {
   if (!baseDir || !fs.existsSync(baseDir)) return null;
   let entries;
   try {
@@ -93,8 +107,7 @@ function findPlaywrightChromiumInDir(baseDir) {
   const chromiumDirs = entries
     .filter((d) => d.isDirectory() && d.name.startsWith('chromium'))
     .map((d) => d.name)
-    .sort()
-    .reverse();
+    .sort(compareChromiumDirNames);
 
   const relCandidates = [
     ['chrome-win64', 'chrome.exe'],
@@ -244,24 +257,61 @@ function resolveServerBind(cliOpts) {
   return { host, port };
 }
 
+export function getNonLoopbackSecurityWarning(host, protocol = 'http:') {
+  if (protocol === 'https:') {
+    return null;
+  }
+  const normalized = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    normalized === '127.0.0.1' ||
+    normalized === 'localhost' ||
+    normalized === '::1' ||
+    normalized.endsWith('.localhost')
+  ) {
+    return null;
+  }
+  return (
+    `WARNING: Binding plain HTTP on non-loopback host "${host}". ` +
+    'Chromium restricts Web Locks API (navigator.locks, used by A-01 multi-tab idempotency) ' +
+    'to secure contexts (localhost / 127.0.0.1 / ::1 or HTTPS). Plain LAN HTTP origins may run without Web Locks.'
+  );
+}
+
+export async function runCleanupSteps(steps) {
+  const errors = [];
+  for (const [label, fn] of steps) {
+    try {
+      await fn();
+    } catch (err) {
+      errors.push({ label, error: err instanceof Error ? err : new Error(String(err)) });
+    }
+  }
+  return errors;
+}
+
 function resolveMode(rawMode) {
   const candidate = (rawMode || process.env.E2E_MODE || 'green').trim().toLowerCase();
-  if (candidate !== 'green' && candidate !== 'red' && candidate !== 'fb301') {
-    throw new Error(`Invalid --mode: ${candidate} (expected green, red, or fb301)`);
+  if (
+    candidate !== 'green' &&
+    candidate !== 'red' &&
+    candidate !== 'fb301' &&
+    candidate !== 'selftest'
+  ) {
+    throw new Error(`Invalid --mode: ${candidate} (expected green, red, fb301, or selftest)`);
   }
   return candidate;
 }
 
-const cliOpts = parseArgs(process.argv.slice(2));
-if (cliOpts.help) {
-  process.stdout.write(USAGE);
-  process.exit(0);
-}
+const isDirectExecution =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
-const MODE = resolveMode(cliOpts.mode);
-const BIND = resolveServerBind(cliOpts);
+let cliOpts = {};
+let MODE = 'green';
+let BIND = { host: '127.0.0.1', port: 0 };
 let CHROME_PATH = '';
 let DIST_DIR = '';
+const activeServerErrors = [];
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -295,19 +345,66 @@ async function waitFor(fn, label, timeoutMs = 8000, intervalMs = 50) {
   throw new Error(`Timed out waiting for ${label}${lastErr ? `: ${lastErr.message}` : ''}`);
 }
 
-class CDPClient {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
+export class CDPClient {
+  constructor(wsUrl, { WebSocketImpl = WebSocket } = {}) {
+    this.ws = new WebSocketImpl(wsUrl);
     this.nextId = 1;
     this.pending = new Map();
+    this.closed = false;
+    this.disconnectReason = null;
+    this._readySettled = false;
+    let resolveReady;
+    let rejectReady;
     this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener('open', resolve, { once: true });
-      this.ws.addEventListener('error', (e) => reject(new Error(e.message || 'WS error')), {
-        once: true,
-      });
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    // Prevent unhandled rejection when caller awaits send() later or disconnects before send()
+    this.ready.catch(() => {});
+
+    this.ws.addEventListener(
+      'open',
+      () => {
+        if (!this._readySettled) {
+          this._readySettled = true;
+          resolveReady();
+        }
+      },
+      { once: true }
+    );
+    this.ws.addEventListener('error', (e) => {
+      const msg = e?.message || e?.error?.message || 'WebSocket error';
+      const err = this.disconnectReason || new Error(`CDP ${msg}`);
+      this.closed = true;
+      this.disconnectReason = err;
+      if (!this._readySettled) {
+        this._readySettled = true;
+        rejectReady(err);
+      }
+      this._rejectAllPending(err);
+    });
+    this.ws.addEventListener('close', (e) => {
+      const detail =
+        e && (e.code || e.reason)
+          ? ` (code=${e.code ?? 'none'}, reason=${e.reason || 'none'})`
+          : '';
+      const err = this.disconnectReason || new Error(`CDP WebSocket closed${detail}`);
+      this.closed = true;
+      this.disconnectReason = err;
+      if (!this._readySettled) {
+        this._readySettled = true;
+        rejectReady(err);
+      }
+      this._rejectAllPending(err);
     });
     this.ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(String(ev.data));
+      let msg;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch (err) {
+        console.warn('CDP_INVALID_JSON:', err.message);
+        return;
+      }
       if (msg.method === 'Runtime.exceptionThrown') {
         const desc = msg.params?.exceptionDetails?.exception?.description || msg.params?.exceptionDetails?.text;
         console.log('PAGE_EXC:', desc);
@@ -324,12 +421,38 @@ class CDPClient {
     });
   }
 
+  _rejectAllPending(err) {
+    for (const { reject } of this.pending.values()) {
+      reject(err);
+    }
+    this.pending.clear();
+  }
+
+  disconnect(reason = 'CDP disconnected') {
+    const err = reason instanceof Error ? reason : new Error(String(reason));
+    this.closed = true;
+    this.disconnectReason = this.disconnectReason || err;
+    this._rejectAllPending(this.disconnectReason);
+    this.close();
+  }
+
   async send(method, params = {}) {
+    if (this.closed) {
+      throw this.disconnectReason || new Error('CDP WebSocket is closed');
+    }
     await this.ready;
+    if (this.closed) {
+      throw this.disconnectReason || new Error('CDP WebSocket is closed');
+    }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -347,6 +470,7 @@ class CDPClient {
   }
 
   close() {
+    this.closed = true;
     try {
       this.ws.close();
     } catch {
@@ -357,6 +481,7 @@ class CDPClient {
 
 async function launchChrome() {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiops-b3-cdp-'));
+  const openClients = new Set();
   const proc = spawn(
     CHROME_PATH,
     [
@@ -373,22 +498,39 @@ async function launchChrome() {
     { stdio: ['ignore', 'pipe', 'pipe'] }
   );
 
-  const wsEndpoint = await new Promise((resolve, reject) => {
-    let stderrBuf = '';
-    const timer = setTimeout(() => reject(new Error(`Chrome startup timeout: ${stderrBuf}`)), 15000);
-    proc.stderr.on('data', (chunk) => {
-      const s = chunk.toString('utf8');
-      stderrBuf += s;
-      const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-      if (m) {
+  let wsEndpoint;
+  try {
+    wsEndpoint = await new Promise((resolve, reject) => {
+      let stderrBuf = '';
+      const timer = setTimeout(() => reject(new Error(`Chrome startup timeout: ${stderrBuf}`)), 15000);
+      proc.stderr.on('data', (chunk) => {
+        const s = chunk.toString('utf8');
+        stderrBuf += s;
+        const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      proc.once('exit', (code, signal) => {
         clearTimeout(timer);
-        resolve(m[1]);
-      }
+        reject(new Error(`Chrome exited early (code=${code}, signal=${signal}): ${stderrBuf}`));
+      });
     });
-    proc.on('exit', (code) => {
-      clearTimeout(timer);
-      reject(new Error(`Chrome exited early (${code}): ${stderrBuf}`));
-    });
+  } catch (err) {
+    await runCleanupSteps([
+      ['kill-chrome-on-startup-fail', () => proc.kill()],
+      ['rm-user-data-dir-on-startup-fail', () => fs.rmSync(userDataDir, { recursive: true, force: true })],
+    ]);
+    throw err;
+  }
+
+  proc.on('exit', (code, signal) => {
+    const exitErr = new Error(`Chromium exited unexpectedly (code=${code}, signal=${signal})`);
+    for (const client of openClients) {
+      client.disconnect(exitErr);
+    }
+    openClients.clear();
   });
 
   const debugPort = new URL(wsEndpoint).port;
@@ -398,34 +540,70 @@ async function launchChrome() {
     const res = await fetch(`${httpBase}/json/new?${encodeURIComponent(url)}`, { method: 'PUT' });
     const target = await res.json();
     const client = new CDPClient(target.webSocketDebuggerUrl);
-    await client.send('Page.enable');
-    await client.send('Runtime.enable');
-    // Wait for initial document load so origin is active before callers touch storage
-    await waitFor(
-      () => client.eval(`document.readyState === 'complete' && window.location.origin.startsWith('http')`),
-      'tab initial load',
-      8000
-    );
-    return { target, client };
+    openClients.add(client);
+    try {
+      await client.send('Page.enable');
+      await client.send('Runtime.enable');
+      // Wait for initial document load so origin is active before callers touch storage
+      await waitFor(
+        () => client.eval(`document.readyState === 'complete' && window.location.origin.startsWith('http')`),
+        'tab initial load',
+        8000
+      );
+      return { target, client };
+    } catch (err) {
+      openClients.delete(client);
+      client.disconnect(err);
+      await fetch(`${httpBase}/json/close/${target.id}`).catch(() => {});
+      throw err;
+    }
   }
 
   async function closeTab(tab) {
-    tab.client.close();
-    await fetch(`${httpBase}/json/close/${tab.target.id}`).catch(() => {});
+    if (!tab) return;
+    await runCleanupSteps([
+      [
+        'close-cdp-client',
+        () => {
+          openClients.delete(tab.client);
+          tab.client.disconnect('Tab closed');
+        },
+      ],
+      ['close-cdp-target', () => fetch(`${httpBase}/json/close/${tab.target.id}`)],
+    ]);
   }
 
   async function cleanup() {
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-    await sleep(300);
-    try {
-      fs.rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
+    return runCleanupSteps([
+      [
+        'disconnect-open-clients',
+        () => {
+          for (const client of openClients) {
+            client.disconnect('Harness cleanup');
+          }
+          openClients.clear();
+        },
+      ],
+      [
+        'kill-chrome',
+        async () => {
+          if (proc.exitCode === null && !proc.killed) {
+            proc.kill();
+          }
+          await sleep(300);
+          if (proc.exitCode === null) {
+            proc.kill('SIGKILL');
+            await sleep(150);
+          }
+        },
+      ],
+      [
+        'rm-user-data-dir',
+        () => {
+          fs.rmSync(userDataDir, { recursive: true, force: true });
+        },
+      ],
+    ]);
   }
 
   return { openTab, closeTab, cleanup };
@@ -493,58 +671,96 @@ function formatOriginHost(host) {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
 }
 
-function createHarnessServer(apiHandler) {
+export function createHarnessServer(apiHandler, { host = BIND.host, port = BIND.port, distDir = DIST_DIR, recordGlobal = true } = {}) {
+  const serverErrors = [];
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${formatOriginHost(BIND.host)}`);
-    if (url.pathname.startsWith('/api/')) {
-      let rawBody = '';
-      for await (const chunk of req) rawBody += chunk.toString('utf8');
-      let jsonBody = null;
-      if (rawBody) {
-        try {
-          jsonBody = JSON.parse(rawBody);
-        } catch {
-          jsonBody = null;
+    try {
+      const url = new URL(req.url || '/', `http://${formatOriginHost(host)}`);
+      if (url.pathname.startsWith('/api/')) {
+        let rawBody = '';
+        for await (const chunk of req) rawBody += chunk.toString('utf8');
+        let jsonBody = null;
+        if (rawBody) {
+          try {
+            jsonBody = JSON.parse(rawBody);
+          } catch {
+            jsonBody = null;
+          }
         }
-      }
-      if (url.pathname === '/api/v1/incidents/paged' || url.pathname === '/api/v1/traces/paged') {
-        writeJson(res, 200, { items: [], total: 0, page: 1, page_size: 8, total_pages: 0 });
+        if (url.pathname === '/api/v1/incidents/paged' || url.pathname === '/api/v1/traces/paged') {
+          writeJson(res, 200, { items: [], total: 0, page: 1, page_size: 8, total_pages: 0 });
+          return;
+        }
+        await apiHandler(req, res, url, jsonBody);
         return;
       }
-      await apiHandler(req, res, url, jsonBody);
-      return;
-    }
 
-    // Serve static SPA from configured DIST_DIR with path-traversal containment
-    let relPath = decodeURIComponent(url.pathname);
-    if (relPath === '/' || !path.extname(relPath)) {
-      relPath = '/index.html';
-    }
-    const resolvedPath = path.resolve(DIST_DIR, `.${path.sep}${relPath}`);
-    const isContained =
-      resolvedPath === DIST_DIR || resolvedPath.startsWith(DIST_DIR + path.sep);
-    if (!isContained) {
-      res.writeHead(403);
-      res.end('Forbidden');
-      return;
-    }
-    if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
-      const ext = path.extname(resolvedPath);
-      res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-      fs.createReadStream(resolvedPath).pipe(res);
-    } else {
-      res.writeHead(404);
-      res.end('Not Found');
+      // Serve static SPA from configured distDir with safe URI decoding & path-traversal containment
+      let relPath;
+      try {
+        relPath = decodeURIComponent(url.pathname);
+      } catch (err) {
+        if (err instanceof URIError) {
+          if (!res.headersSent) {
+            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          }
+          res.end('Invalid URL encoding');
+          return;
+        }
+        throw err;
+      }
+      if (relPath === '/' || !path.extname(relPath)) {
+        relPath = '/index.html';
+      }
+      const resolvedPath = path.resolve(distDir, `.${path.sep}${relPath}`);
+      const isContained =
+        resolvedPath === distDir || resolvedPath.startsWith(distDir + path.sep);
+      if (!isContained) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isFile()) {
+        const ext = path.extname(resolvedPath);
+        res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+        fs.createReadStream(resolvedPath).pipe(res);
+      } else {
+        res.writeHead(404);
+        res.end('Not Found');
+      }
+    } catch (err) {
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      serverErrors.push(normalized);
+      if (recordGlobal) {
+        activeServerErrors.push(normalized);
+      }
+      console.error('HARNESS_SERVER_ERROR:', normalized.message);
+      if (!res.writableEnded) {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        }
+        res.end('Harness internal error');
+      }
     }
   });
 
+  function assertNoServerErrors() {
+    if (serverErrors.length > 0) {
+      throw new Error(
+        `Harness server recorded ${serverErrors.length} error(s): ${serverErrors.map((e) => e.message).join(' | ')}`
+      );
+    }
+  }
+
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(BIND.port, BIND.host, () => {
+    server.listen(port, host, () => {
       const addr = server.address();
       resolve({
         server,
-        origin: `http://${formatOriginHost(BIND.host)}:${addr.port}`,
+        origin: `http://${formatOriginHost(host)}:${addr.port}`,
+        serverErrors,
+        assertNoServerErrors,
         close: () =>
           new Promise((r) => {
             try {
@@ -1438,7 +1654,190 @@ async function runFB301BrowserCreate(chrome) {
   }
 }
 
+async function runSelfTest() {
+  const checks = [
+    [
+      'SELFTEST-1: malformed percent-encoded URL returns 400 without unhandledRejection',
+      async () => {
+        const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'aiops-selftest-dist-'));
+        fs.writeFileSync(path.join(tmpDist, 'index.html'), '<html>ok</html>');
+        const srv = await createHarnessServer(
+          async (_req, res) => writeJson(res, 200, { ok: true }),
+          { host: '127.0.0.1', port: 0, distDir: tmpDist, recordGlobal: false }
+        );
+        try {
+          const resp = await fetch(`${srv.origin}/%E0%A4%A`);
+          assert.equal(resp.status, 400);
+          assert.equal(srv.serverErrors.length, 0);
+        } finally {
+          await srv.close();
+          fs.rmSync(tmpDist, { recursive: true, force: true });
+        }
+      },
+    ],
+    [
+      'SELFTEST-2: apiHandler async throw is caught, returns 500, and fails assertNoServerErrors',
+      async () => {
+        const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'aiops-selftest-dist-'));
+        fs.writeFileSync(path.join(tmpDist, 'index.html'), '<html>ok</html>');
+        const srv = await createHarnessServer(
+          async () => {
+            throw new Error('simulated apiHandler boom');
+          },
+          { host: '127.0.0.1', port: 0, distDir: tmpDist, recordGlobal: false }
+        );
+        try {
+          const resp = await fetch(`${srv.origin}/api/v1/boom`);
+          assert.equal(resp.status, 500);
+          assert.equal(srv.serverErrors.length, 1);
+          assert.throws(() => srv.assertNoServerErrors(), /simulated apiHandler boom/);
+        } finally {
+          await srv.close();
+          fs.rmSync(tmpDist, { recursive: true, force: true });
+        }
+      },
+    ],
+    [
+      'SELFTEST-3: CDPClient rejects pending requests on WebSocket close and error',
+      async () => {
+        class FakeWS extends EventTarget {
+          constructor() {
+            super();
+            this.closed = false;
+          }
+          send() {
+            // intentionally never reply
+          }
+          close() {
+            this.closed = true;
+          }
+        }
+        const wsClose = new CDPClient('ws://fake/close', { WebSocketImpl: FakeWS });
+        wsClose.ws.dispatchEvent(new Event('open'));
+        const pendingClose = wsClose.send('Runtime.evaluate', { expression: '1' });
+        await Promise.resolve();
+        assert.equal(wsClose.pending.size, 1);
+        wsClose.ws.dispatchEvent(Object.assign(new Event('close'), { code: 1006, reason: 'crash' }));
+        await assert.rejects(() => pendingClose, /closed/i);
+        await assert.rejects(() => wsClose.send('Page.enable'), /closed/i);
+
+        const wsErr = new CDPClient('ws://fake/err', { WebSocketImpl: FakeWS });
+        wsErr.ws.dispatchEvent(new Event('open'));
+        const pendingErr = wsErr.send('Runtime.evaluate', { expression: '2' });
+        await Promise.resolve();
+        assert.equal(wsErr.pending.size, 1);
+        wsErr.ws.dispatchEvent(Object.assign(new Event('error'), { message: 'socket hangup' }));
+        await assert.rejects(() => pendingErr, /socket hangup/i);
+
+        // Also cover error firing immediately while send() is still awaiting ready
+        const wsEarlyErr = new CDPClient('ws://fake/early-err', { WebSocketImpl: FakeWS });
+        wsEarlyErr.ws.dispatchEvent(new Event('open'));
+        const pendingEarlyErr = wsEarlyErr.send('Runtime.evaluate', { expression: '3' });
+        wsEarlyErr.ws.dispatchEvent(Object.assign(new Event('error'), { message: 'early disconnect' }));
+        await assert.rejects(() => pendingEarlyErr, /early disconnect/i);
+      },
+    ],
+    [
+      'SELFTEST-4: CDPClient.disconnect simulates mid-run Chromium exit rejecting pending requests',
+      async () => {
+        class FakeWS extends EventTarget {
+          send() {}
+          close() {}
+        }
+        const client = new CDPClient('ws://fake/exit', { WebSocketImpl: FakeWS });
+        client.ws.dispatchEvent(new Event('open'));
+        const pending = client.send('Page.navigate', { url: 'http://127.0.0.1' });
+        await Promise.resolve();
+        assert.equal(client.pending.size, 1);
+        client.disconnect(new Error('Chromium exited unexpectedly (code=137)'));
+        await assert.rejects(() => pending, /Chromium exited unexpectedly/);
+      },
+    ],
+    [
+      'SELFTEST-5: runCleanupSteps executes every step even when an earlier step throws',
+      async () => {
+        const order = [];
+        const errors = await runCleanupSteps([
+          ['step1', () => { order.push('step1'); throw new Error('first cleanup failed'); }],
+          ['step2', async () => { order.push('step2'); }],
+          ['step3', () => { order.push('step3'); throw new Error('third cleanup failed'); }],
+        ]);
+        assert.deepEqual(order, ['step1', 'step2', 'step3']);
+        assert.equal(errors.length, 2);
+        assert.equal(errors[0].label, 'step1');
+        assert.equal(errors[1].label, 'step3');
+      },
+    ],
+    [
+      'SELFTEST-6: Playwright Chromium dirs sort numerically descending (1255 > 999, 2000 > 1255)',
+      async () => {
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aiops-selftest-pw-'));
+        try {
+          for (const ver of ['chromium-999', 'chromium-1255', 'chromium-2000']) {
+            const rel = process.platform === 'win32' ? ['chrome-win64', 'chrome.exe'] : ['chrome-linux64', 'chrome'];
+            const full = path.join(tmpRoot, ver, ...rel);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, 'fake');
+          }
+          const picked = findPlaywrightChromiumInDir(tmpRoot);
+          assert.ok(picked && picked.includes('chromium-2000'), `Expected chromium-2000, got ${picked}`);
+          assert.deepEqual(
+            ['chromium-999', 'chromium-2000', 'chromium-1255', 'chromium_headless_shell-1200'].sort(compareChromiumDirNames),
+            ['chromium-2000', 'chromium-1255', 'chromium-999', 'chromium_headless_shell-1200']
+          );
+        } finally {
+          fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+      },
+    ],
+    [
+      'SELFTEST-7: getNonLoopbackSecurityWarning distinguishes loopback/HTTPS from plain LAN HTTP',
+      async () => {
+        assert.equal(getNonLoopbackSecurityWarning('127.0.0.1', 'http:'), null);
+        assert.equal(getNonLoopbackSecurityWarning('localhost', 'http:'), null);
+        assert.equal(getNonLoopbackSecurityWarning('::1', 'http:'), null);
+        assert.equal(getNonLoopbackSecurityWarning('[::1]', 'http:'), null);
+        assert.equal(getNonLoopbackSecurityWarning('192.168.1.20', 'https:'), null);
+        const lanWarn = getNonLoopbackSecurityWarning('192.168.1.20', 'http:');
+        assert.ok(lanWarn && lanWarn.includes('Web Locks') && lanWarn.includes('HTTPS'));
+        const anyWarn = getNonLoopbackSecurityWarning('0.0.0.0', 'http:');
+        assert.ok(anyWarn && anyWarn.includes('0.0.0.0'));
+      },
+    ],
+  ];
+
+  let failed = 0;
+  console.log('=== Batch 4.2 Harness Self-Test (mode=selftest) ===');
+  for (const [name, fn] of checks) {
+    try {
+      await fn();
+      console.log(`PASS: ${name}`);
+    } catch (err) {
+      failed += 1;
+      console.log(`FAIL: ${name} -> ${err.message}`);
+    }
+  }
+  console.log(`SUMMARY: total=${checks.length} pass=${checks.length - failed} fail=${failed}`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}
+
 async function main() {
+  cliOpts = parseArgs(process.argv.slice(2));
+  if (cliOpts.help) {
+    process.stdout.write(USAGE);
+    process.exit(0);
+  }
+  MODE = resolveMode(cliOpts.mode);
+  if (MODE === 'selftest') {
+    await runSelfTest();
+    return;
+  }
+
+  BIND = resolveServerBind(cliOpts);
+  const secWarn = getNonLoopbackSecurityWarning(BIND.host, 'http:');
+  if (secWarn) {
+    console.warn(secWarn);
+  }
   CHROME_PATH = resolveBrowserPath(cliOpts.browserPath);
   DIST_DIR = resolveDistDir(cliOpts.distDir);
 
@@ -1469,10 +1868,17 @@ async function main() {
           ];
 
   let failed = 0;
+  let cleanupErrors = [];
   try {
     for (const [name, fn] of scenarios) {
+      activeServerErrors.length = 0;
       try {
         await fn(chrome);
+        if (activeServerErrors.length > 0) {
+          throw new Error(
+            `Harness server recorded ${activeServerErrors.length} error(s): ${activeServerErrors.map((e) => e.message).join(' | ')}`
+          );
+        }
         console.log(`PASS: ${name}`);
       } catch (err) {
         failed += 1;
@@ -1480,13 +1886,20 @@ async function main() {
       }
     }
   } finally {
-    await chrome.cleanup();
+    cleanupErrors = await chrome.cleanup();
+    if (cleanupErrors.length > 0) {
+      for (const ce of cleanupErrors) {
+        console.warn(`CLEANUP_WARN [${ce.label}]: ${ce.error.message}`);
+      }
+    }
   }
   console.log(`SUMMARY: total=${scenarios.length} pass=${scenarios.length - failed} fail=${failed}`);
-  process.exit(failed === 0 ? 0 : 1);
+  process.exitCode = failed === 0 ? 0 : 1;
 }
 
-main().catch((err) => {
-  console.error('HARNESS_ERROR:', err);
-  process.exit(2);
-});
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error('HARNESS_ERROR:', err);
+    process.exit(2);
+  });
+}

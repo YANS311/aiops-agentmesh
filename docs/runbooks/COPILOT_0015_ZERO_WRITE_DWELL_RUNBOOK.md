@@ -2,7 +2,7 @@
 
 - **文档编号**：`RB-COPILOT-0015-ZWD`
 - **对应缺陷**：`F-CL-01`（`M1` 策略下的正式运维约束）
-- **适用基线**：`fix/phase90-stage102-p1-remediation` @ `6f746e85e8c45ac30977269b41401b8920741dd2`
+- **适用基线**：`fix/phase90-stage102-p1-remediation` @ `7b852c958341fccd83e36016ea0c50ce78d9c729`（Batch 4.2 依据独立审计 `F-B41-01` / `F-B41-02` 修订）
 - **涉及迁移**：
   - `0014_copilot_conv_idem_ver`（`backend/alembic/versions/0014_copilot_conv_idempotency_and_version.py`）
   - `0015_copilot_legacy_compat`（`backend/alembic/versions/0015_copilot_legacy_compat.py`）
@@ -57,13 +57,49 @@
 
 1. **宣布维护窗口并阻断全部写入口**：
    - 在网关/Ingress 或应用层停止/排空全部写流量（特别是 `/api/v1/copilot/conversations` 及其 `/messages`、`/operations/*/reconcile`、`/sync`）。
-   - 停止所有连接目标库的 `backend-worker` / `outbox-relay` 及写请求副本，确认无在途写连接。
-2. **确认安全停写开关维持开启（Fail-Closed）**：
-   - 只读访问 `GET /api/v1/safety/write-stop`，确认返回 `"enabled": true`。
-3. **创建完整逻辑备份（严禁省略）**：
-   ```bash
-   pg_dump --format=custom --no-owner --file="backup_pre_0014_downgrade_$(date -u +%Y%m%dT%H%M%SZ).dump" "$DATABASE_URL"
-   ```
+   - 停止所有连接目标库的 `backend-api`、`backend-worker`、`outbox-relay` 及写请求副本，确认 `pg_stat_activity` 中无在途业务写连接。
+2. **停服期间通过只读 SQL 核验安全停写开关（严禁依赖已停服的在线 API）**：
+   - 维护窗口内 API 进程已停止，**不得**依赖需要在线鉴权的 `GET /api/v1/safety/write-stop`。改为使用独立只读 `PG_DUMP_DATABASE_URL` / `libpq` 连接直查 `safety_write_controls`（表结构见 `0008_safety_write_controls.py`）：
+     ```sql
+     SELECT control_key, enabled, reason, updated_by, updated_at
+     FROM safety_write_controls
+     WHERE control_key = 'emergency_write_stop';
+     ```
+   - 预期：**严格返回 1 行且 `enabled = true`**。若表缺失、查询报错、无记录或 `enabled = false`，立即 **`HOLD`**，不得继续降级。
+3. **区分 SQLAlchemy URL 与 `libpq` / `pg_dump` URL 并创建完整逻辑备份（严禁省略）**：
+   - 项目应用与 Alembic 使用 SQLAlchemy 异步连接串 `DATABASE_URL`（例如 `postgresql+asyncpg://...`，详见 `backend/app/config.py:19` 与 `backend/alembic/env.py:29-33`），**不能**直接传给 `pg_dump` 或 `psql`（`libpq` 会因未知 URI scheme `postgresql+asyncpg://` 直接报错退出）。
+   - **推荐做法（优先）**：由运维/DBA 单独提供经过验证的标准 `libpq` 连接串环境变量 `PG_DUMP_DATABASE_URL`（`postgresql://...`），或使用 `PGHOST`、`PGPORT`、`PGUSER`、`PGDATABASE` 配合权限为 `0600` 的 `~/.pgpass`（或 `PGPASSFILE`）。**严禁将密码直接写入命令行参数、Shell 历史、日志或审计报告。**
+   - **SSL 参数兼容性**：`asyncpg` 常用 `ssl=require` 等参数，而 `libpq` 使用 `sslmode=require` / `sslmode=verify-ca` / `sslmode=verify-full`（及按需配置 `sslrootcert=...`）。遇到任何 `ssl=` 或非标准查询参数时，不得做猜测性字符串替换，必须由 DBA 显式提供已验证的 `PG_DUMP_DATABASE_URL`。
+   - **可选受控转换辅助（仅在无法预置独立连接串、且确认不含 `asyncpg` 专属参数时使用；仅从环境变量读取，绝不打印连接串）**：
+     ```bash
+     # 仅校验并将 scheme 从 postgresql+asyncpg 改为 postgresql；遇 ssl= 等不兼容参数立即 Fail-Loud 退出
+     python3 - <<'PY'
+     import os, sys, urllib.parse
+
+     raw = os.environ.get("DATABASE_URL", "")
+     if not raw:
+         sys.exit("ERROR: DATABASE_URL is empty; provide verified PG_DUMP_DATABASE_URL.")
+     parts = urllib.parse.urlsplit(raw)
+     if parts.scheme != "postgresql+asyncpg":
+         sys.exit(f"ERROR: unexpected scheme {parts.scheme!r}; provide verified PG_DUMP_DATABASE_URL.")
+     qs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+     allowed_libpq_keys = {"sslmode", "sslrootcert", "sslcert", "sslkey", "application_name", "connect_timeout", "target_session_attrs"}
+     bad = [k for k, _ in qs if k not in allowed_libpq_keys]
+     if bad:
+         sys.exit(f"ERROR: incompatible or unverified query params {bad}; provide verified PG_DUMP_DATABASE_URL.")
+     # 仅输出校验结果，绝不打印含凭证的 URL
+     print("COMPAT_CHECK=OK (scheme=postgresql, query_keys=" + ",".join(k for k, _ in qs) + ")")
+     PY
+     ```
+     > 上述脚本只做安全校验，不向 stdout 输出凭证。若输出 `ERROR`，必须由 DBA 独立提供经过验证的 `PG_DUMP_DATABASE_URL` 后再继续。
+   - **执行备份（通过 `PGPASSFILE` 或已注入的 `PG_DUMP_DATABASE_URL`；`--dbname` 不在文档中硬编码密码）**：
+     ```bash
+     : "${PG_DUMP_DATABASE_URL:?Provide a verified libpq postgresql:// URL via PG_DUMP_DATABASE_URL}"
+     export PGPASSFILE="${PGPASSFILE:-$HOME/.pgpass}"
+     pg_dump --format=custom --no-owner \
+       --dbname="$PG_DUMP_DATABASE_URL" \
+       --file="backup_pre_0014_downgrade_$(date -u +%Y%m%dT%H%M%SZ).dump"
+     ```
 4. **核查当前版本与活跃 `IN_PROGRESS` 操作**（只读 SQL）：
    ```sql
    SELECT version_num FROM alembic_version;
@@ -78,17 +114,75 @@
    ```
    - 预期：`version_num = '0015_copilot_legacy_compat'`；`active_lease_cnt = 0`（等待在途请求排空后再继续）。
    - 若发现意外的活跃写连接，终止降级并先完成排空。
-5. **记录停驻基准校验值**（用于第 6 节核对零写入）：
+5. **记录停驻基准快照**（覆盖可能发生原地 `UPDATE` 的关键表；字段严格对齐 `backend/app/db/models.py`）：
    ```sql
-   SELECT
-     (SELECT count(*) FROM copilot_conversations)       AS conv_cnt,
-     (SELECT count(*) FROM copilot_messages)            AS msg_cnt,
-     (SELECT count(*) FROM copilot_message_operations)  AS op_cnt,
-     (SELECT count(*) FROM incidents)                   AS inc_cnt,
-     (SELECT COALESCE(max(id), 0) FROM copilot_messages) AS max_msg_id,
-     (SELECT COALESCE(max(updated_at), '-infinity'::timestamptz) FROM copilot_conversations) AS max_conv_updated_at,
-     (SELECT COALESCE(max(updated_at), '-infinity'::timestamptz) FROM copilot_message_operations) AS max_op_updated_at;
+   -- 基准 A：行数、主键/版本累计值与时间戳水位（必须将输出保存为 pre_dwell_baseline.txt）
+   SELECT 'copilot_conversations' AS tbl,
+          count(*) AS row_cnt,
+          COALESCE(sum(version), 0) AS ver_or_cnt_sum,
+          COALESCE(max(updated_at), '-infinity'::timestamptz) AS ts_watermark_1,
+          '-infinity'::timestamptz AS ts_watermark_2
+   FROM copilot_conversations
+   UNION ALL
+   SELECT 'copilot_messages',
+          count(*),
+          COALESCE(max(id), 0),
+          COALESCE(max(created_at), '-infinity'::timestamptz),
+          '-infinity'::timestamptz
+   FROM copilot_messages
+   UNION ALL
+   SELECT 'copilot_message_operations',
+          count(*),
+          COALESCE(max(id), 0) + COALESCE(sum(fencing_token), 0),
+          COALESCE(max(updated_at), '-infinity'::timestamptz),
+          '-infinity'::timestamptz
+   FROM copilot_message_operations
+   UNION ALL
+   SELECT 'incidents',
+          count(*),
+          COALESCE(sum(version), 0),
+          COALESCE(max(updated_at), '-infinity'::timestamptz),
+          '-infinity'::timestamptz
+   FROM incidents
+   UNION ALL
+   SELECT 'agent_tasks',
+          count(*),
+          COALESCE(sum(attempt_count), 0),
+          COALESCE(max(locked_at), '-infinity'::timestamptz),
+          COALESCE(GREATEST(max(completed_at), max(dead_lettered_at)), '-infinity'::timestamptz)
+   FROM agent_tasks
+   UNION ALL
+   SELECT 'outbox_events',
+          count(*),
+          COALESCE(max(id), 0) + COALESCE(sum(retry_count), 0),
+          COALESCE(max(published_at), '-infinity'::timestamptz),
+          COALESCE(max(dead_lettered_at), '-infinity'::timestamptz)
+   FROM outbox_events
+   UNION ALL
+   SELECT 'trace_events',
+          count(*),
+          COALESCE(max(id), 0),
+          COALESCE(max(created_at), '-infinity'::timestamptz),
+          '-infinity'::timestamptz
+   FROM trace_events
+   ORDER BY tbl;
+
+   -- 基准 B：PostgreSQL 行级 DML 统计计数快照（保存为 pre_dwell_stats.txt）
+   SELECT relname, n_tup_ins, n_tup_upd, n_tup_del
+   FROM pg_stat_user_tables
+   WHERE relname IN (
+     'copilot_conversations',
+     'copilot_messages',
+     'copilot_message_operations',
+     'incidents',
+     'agent_tasks',
+     'outbox_events',
+     'trace_events',
+     'safety_write_controls'
+   )
+   ORDER BY relname;
    ```
+   > **准确性边界声明**：普通行数检查及上述水位/统计快照**不是**完整数据一致性的密码学证明（例如原地更新非版本化/非 `updated_at` 触发列或统计重置均可能影响单一指标）。必须与“应用完全停写 + 数据库只读会话限制 + 完整 `pg_dump` 备份”组合执行，不得单独依赖行数检查宣称零写入。
 
 ---
 
@@ -133,9 +227,13 @@ ORDER BY entity_type;
 
 ### 6.2 停驻期零写入复核（执行 `upgrade` 前）
 
-重新运行第 4 节步骤 5 的计数与水位 SQL，与降级前快照逐字段比对：
-- `conv_cnt`、`msg_cnt`、`op_cnt`、`inc_cnt`、`max_msg_id`、`max_conv_updated_at`、`max_op_updated_at` **必须完全一致**。
-- 若存在任何差异，**立即停止自动恢复**，转入第 7 节 `HOLD` 流程。
+在停驻于 `0014` 期间保持服务停服状态下，重新运行第 4 节步骤 5 的 **基准 A** 与 **基准 B** 只读 SQL，并导出至 `post_dwell_baseline.txt` / `post_dwell_stats.txt`，使用 `diff -u` 逐行比对：
+```bash
+diff -u pre_dwell_baseline.txt post_dwell_baseline.txt
+diff -u pre_dwell_stats.txt post_dwell_stats.txt
+```
+- 两份比对输出均必须为空（退出码 `0`）；所有 `row_cnt`、`ver_or_cnt_sum`、`ts_watermark_1`、`ts_watermark_2` 及 `n_tup_ins` / `n_tup_upd` / `n_tup_del` 必须完全一致。
+- 若存在**任何差异**（或发现 `pg_stat_user_tables` 计数被重置），**立即进入 `HOLD`，严禁自动继续执行 `alembic upgrade`**，转入第 7 节升级处置流程。
 
 ### 6.3 执行重新升级
 
@@ -169,10 +267,16 @@ alembic upgrade 0015_copilot_legacy_compat
    ```
 3. **Copilot 间接归属完整性只读预检**：
    通过只读数据库连接调用 `app.copilot.service.run_copilot_ownership_integrity_preflight(session)`（第 575 行），确认汇总违例数为 `0`（若大于 `0`，保持写流量关闭并人工审计）。
-4. **安全停写状态只读确认**：
-   调用 `GET /api/v1/safety/write-stop`，确认 `"enabled": true`。
-5. **逐步恢复应用流量**：
-   确认上述 1–4 项全部通过后，再恢复只读/常规应用副本与 Worker 进程。
+4. **安全停写状态只读 SQL 核验（应用恢复前）**：
+   在启动任何应用副本前，直查 `safety_write_controls`：
+   ```sql
+   SELECT control_key, enabled, reason, updated_by, updated_at
+   FROM safety_write_controls
+   WHERE control_key = 'emergency_write_stop';
+   ```
+   预期严格返回 1 行且 `enabled = true`（否则立即 **`HOLD`**）。
+5. **逐步恢复应用流量并执行 API 二次核验**：
+   确认上述 1–4 项全部通过后，先恢复只读/常规 API 副本（保持高危写开关关闭），随后携带有效 Bearer Token 调用 `GET /api/v1/safety/write-stop`，二次确认返回 `"enabled": true` 且 `"fail_closed_fallback": false`，再恢复 Worker 与 Relay 进程。
 
 ---
 
