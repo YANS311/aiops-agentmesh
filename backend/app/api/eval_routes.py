@@ -92,12 +92,14 @@ class EvalCompareOut(BaseModel):
     target_run_id: UUID
     base_prompt_version: str
     target_prompt_version: str
+    pairing_mode: str = "case_id"
     common_case_count: int
     quality_delta: float
     cost_delta: float
     latency_delta_ms: float
     regressions: list[EvalCaseRegressionItem]
     improvements: list[EvalCaseRegressionItem]
+    paired_report: dict[str, Any] = Field(default_factory=dict)
 
 
 def _serialize_case(row: EvalCaseResult) -> EvalCaseResultOut:
@@ -388,6 +390,67 @@ async def compare_eval_runs(
             },
         )
 
+    # E5 paired comparison strictly by stable case_id whenever either run uses Harness metadata
+    is_legacy_pair = (
+        base_run.dataset_version is None
+        and target_run.dataset_version is None
+        and (base_run.execution_track or "UNKNOWN") == "UNKNOWN"
+        and (target_run.execution_track or "UNKNOWN") == "UNKNOWN"
+        and all(not c.case_id for c in base_run.case_results)
+        and all(not c.case_id for c in target_run.case_results)
+    )
+    if not is_legacy_pair:
+        from app.eval.harness.regression import IncomparableRunsError, compare_eval_runs_paired
+
+        try:
+            paired = compare_eval_runs_paired(base_run, target_run)
+        except IncomparableRunsError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": exc.code, "message": exc.message},
+            ) from exc
+
+        reg_items = [
+            EvalCaseRegressionItem(
+                incident_id=UUID(item["target_incident_id"]),
+                base_score=item["base_score"],
+                target_score=item["target_score"],
+                delta=item["delta"],
+                base_category=item["base_category"],
+                target_category=item["target_category"],
+            )
+            for item in paired["regressions"]
+        ]
+        imp_items = [
+            EvalCaseRegressionItem(
+                incident_id=UUID(item["target_incident_id"]),
+                base_score=item["base_score"],
+                target_score=item["target_score"],
+                delta=item["delta"],
+                base_category=item["base_category"],
+                target_category=item["target_category"],
+            )
+            for item in paired["improvements"]
+        ]
+        b_cost = paired["base_metrics"].get("estimated_cost_usd") or 0.0
+        t_cost = paired["target_metrics"].get("estimated_cost_usd") or 0.0
+        b_lat = paired["base_metrics"].get("p50_duration_ms") or 0.0
+        t_lat = paired["target_metrics"].get("p50_duration_ms") or 0.0
+        return EvalCompareOut(
+            base_run_id=base_run.id,
+            target_run_id=target_run.id,
+            base_prompt_version=base_run.prompt_version,
+            target_prompt_version=target_run.prompt_version,
+            pairing_mode="case_id",
+            common_case_count=paired["common_case_count"],
+            quality_delta=paired["quality_delta"],
+            cost_delta=round(t_cost - b_cost, 6),
+            latency_delta_ms=round(t_lat - b_lat, 2),
+            regressions=reg_items,
+            improvements=imp_items,
+            paired_report=paired,
+        )
+
     base_map = {c.incident_id: c for c in base_run.case_results}
     target_map = {c.incident_id: c for c in target_run.case_results}
     common_ids = [iid for iid in base_map if iid in target_map]
@@ -440,10 +503,12 @@ async def compare_eval_runs(
         target_run_id=target_run.id,
         base_prompt_version=base_run.prompt_version,
         target_prompt_version=target_run.prompt_version,
+        pairing_mode="legacy_incident_id_compat",
         common_case_count=len(common_ids),
         quality_delta=quality_delta,
         cost_delta=cost_delta,
         latency_delta_ms=latency_delta_ms,
         regressions=regressions,
         improvements=improvements,
+        paired_report={"pairing_mode": "legacy_incident_id_compat", "note": "Pre-Stage-2.3 legacy runs without case_id."},
     )

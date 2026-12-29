@@ -350,12 +350,8 @@ async def run_benchmark(args: argparse.Namespace) -> int:
             inc_id = str(wh_resp.json()["results"][0]["incident_id"])
             incident_ids.append(inc_id)
             case_labels[inc_id] = case["case_id"]
-            # Base version uses baseline ground-truth matching, Target version tests optimized prompt alignment
-            base_truths[inc_id] = (
-                "unmatched_v12_baseline"
-                if case["case_id"] in {"case_redis_pool", "case_loki_5xx"}
-                else case["expected_root_cause"]
-            )
+            # Both base and target runs use identical ground-truth labels for honest comparison
+            base_truths[inc_id] = case["expected_root_cause"]
             target_truths[inc_id] = case["expected_root_cause"]
 
         for idx, inc_id in enumerate(incident_ids):
