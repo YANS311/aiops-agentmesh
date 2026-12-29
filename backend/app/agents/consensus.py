@@ -15,6 +15,11 @@ from app.agents.shapley import (
     ShapleyAttributionReport,
     compute_exact_shapley,
 )
+from app.agents.taxonomy import (
+    TAXONOMY_VERSION,
+    get_controlled_fault_types,
+    normalize_root_cause_label,
+)
 from app.skills.loader import RunbookSkill
 
 SPECIALIST_AGENT_ROLES: tuple[str, ...] = ("DB_AGENT", "CACHE_AGENT", "LOG_AGENT")
@@ -579,6 +584,8 @@ class ConsensusReport(BaseModel):
     hypotheses: list[DiagnosticHypothesis]
     valid_voter_count: int = 0
     unavailable_agents: list[str] = Field(default_factory=list)
+    non_confirmable_agents: list[str] = Field(default_factory=list)
+    taxonomy_version: str = TAXONOMY_VERSION
     evidence_sufficient: bool = True
     evidence_sufficiency_reason: str = ""
 
@@ -620,12 +627,35 @@ class ConsensusArbiter:
                 hypotheses=[],
             )
 
-        voting_items = [
-            hyp
-            for hyp in items
+        controlled_faults = get_controlled_fault_types()
+        normalized_items: list[DiagnosticHypothesis] = []
+        norm_by_idx: list[Any] = []
+        for hyp in items:
+            norm = normalize_root_cause_label(hyp.raw_root_cause_label or hyp.root_cause_label)
+            normalized_items.append(
+                hyp.model_copy(
+                    update={
+                        "raw_root_cause_label": norm.raw_label,
+                        "canonical_root_cause_label": norm.canonical_label,
+                        "normalization_reason": norm.normalization_reason,
+                        "label_category": norm.label_category,
+                        "is_confirmable_fault": norm.is_confirmable_fault,
+                    }
+                )
+            )
+            norm_by_idx.append(norm)
+
+        voting_pairs = [
+            (hyp, norm)
+            for hyp, norm in zip(normalized_items, norm_by_idx, strict=True)
             if float(hyp.weight) > 0.0 and str(hyp.evidence_source).upper() != "UNAVAILABLE"
         ]
-        unavailable_agents = [hyp.agent_id for hyp in items if hyp not in voting_items]
+        voting_items = [pair[0] for pair in voting_pairs]
+        unavailable_agents = [
+            hyp.agent_id
+            for hyp in normalized_items
+            if not (float(hyp.weight) > 0.0 and str(hyp.evidence_source).upper() != "UNAVAILABLE")
+        ]
         if not voting_items:
             return ConsensusReport(
                 status="CONFLICT_FAIL_CLOSED",
@@ -641,27 +671,52 @@ class ConsensusArbiter:
                     "缺乏可验证事实证据，触发 Fail-Closed 挂起等待人工研判。"
                 ),
                 label_scores={},
-                hypotheses=items,
+                hypotheses=normalized_items,
                 valid_voter_count=0,
                 unavailable_agents=unavailable_agents,
+                non_confirmable_agents=[],
                 evidence_sufficient=False,
                 evidence_sufficiency_reason=(
                     evidence_verdict.reason if evidence_verdict is not None else "所有遥测源均不可用。"
                 ),
             )
 
+        # Executable Fault Allowlist (DR-B1 / DR-B2):
+        # Only canonical, confirmable fault types may contribute positive voting mass.
+        # Non-confirmable labels (control, healthy, negated, ambiguous, unknown) STILL
+        # count in total_weight / total_mass so they can never inflate confidence.
         label_scores: dict[str, float] = {}
+        non_confirmable_scores: dict[str, float] = {}
+        non_confirmable_agents: list[str] = []
         total_weight = 0.0
-        for hyp in voting_items:
-            weighted_conf = float(hyp.weight) * float(hyp.confidence)
-            label_scores[hyp.root_cause_label] = (
-                label_scores.get(hyp.root_cause_label, 0.0) + weighted_conf
-            )
-            total_weight += float(hyp.weight)
+        total_mass = 0.0
+        for hyp, norm in voting_pairs:
+            w = float(hyp.weight)
+            weighted_conf = w * float(hyp.confidence)
+            total_weight += w
+            total_mass += weighted_conf
+            if norm.is_confirmable_fault and norm.canonical_label in controlled_faults:
+                label_scores[norm.canonical_label] = (
+                    label_scores.get(norm.canonical_label, 0.0) + weighted_conf
+                )
+            else:
+                non_confirmable_agents.append(hyp.agent_id)
+                non_confirmable_scores[norm.canonical_label] = (
+                    non_confirmable_scores.get(norm.canonical_label, 0.0) + weighted_conf
+                )
 
-        total_mass = sum(label_scores.values())
-        top_label = max(label_scores.items(), key=lambda kv: (kv[1], kv[0]))[0]
-        top_score = label_scores[top_label]
+        if label_scores:
+            top_label = max(label_scores.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            top_score = label_scores[top_label]
+            top_is_confirmable = top_label in controlled_faults
+        else:
+            top_label = (
+                max(non_confirmable_scores.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                if non_confirmable_scores
+                else "unknown_fault"
+            )
+            top_score = 0.0
+            top_is_confirmable = False
 
         agreement_ratio = (top_score / total_mass) if total_mass > 0.0 else 0.0
         disagreement_score = max(0.0, 1.0 - agreement_ratio)
@@ -675,31 +730,44 @@ class ConsensusArbiter:
         # only strong direct primary-domain evidence (>= 0.85, e.g. real PG row-lock blocking
         # or >= 80% pool saturation) may proceed when other telemetry sources are UNAVAILABLE.
         insufficient_quorum = (
-            len(items) >= 2 and len(voting_items) < 2 and consensus_confidence < 0.85
+            len(normalized_items) >= 2 and len(voting_items) < 2 and consensus_confidence < 0.85
         )
+        non_confirmable_top = not top_is_confirmable
         insufficient_evidence = (
-            top_label in {"insufficient_evidence", "evidence_unavailable"}
+            non_confirmable_top
+            or top_label in {"insufficient_evidence", "evidence_unavailable"}
             or (evidence_verdict is not None and not evidence_verdict.sufficient)
         )
-        ev_sufficient_flag = not insufficient_evidence
+        ev_sufficient_flag = (
+            False
+            if (
+                top_label in {"insufficient_evidence", "evidence_unavailable"}
+                or (evidence_verdict is not None and not evidence_verdict.sufficient)
+            )
+            else not non_confirmable_top
+        )
         ev_reason = evidence_verdict.reason if evidence_verdict is not None else ""
         unavail_suffix = (
-            f"（有效投票智能体 {len(voting_items)}/{len(items)}，不可用数据源：{', '.join(unavailable_agents)} 已标记 UNAVAILABLE 且未参与正向投票）"
+            f"（有效投票智能体 {len(voting_items)}/{len(normalized_items)}，不可用数据源：{', '.join(unavailable_agents)} 已标记 UNAVAILABLE 且未参与正向投票）"
             if unavailable_agents
             else ""
         )
 
         if has_conflict or below_threshold or insufficient_quorum or insufficient_evidence:
             reasons: list[str] = []
+            if non_confirmable_top:
+                reasons.append(
+                    f"最高候选标签 `{top_label}` 不在受控可确认故障白名单内（控制/健康/否定/歧义/未知标签禁止达成自动共识）"
+                )
             if has_conflict:
                 reasons.append(
                     f"多智能体诊断意见存在严重分歧（分歧度 {disagreement_score:.2f} > 阈值 {self.max_disagreement:.2f}）"
                 )
             if insufficient_quorum:
                 reasons.append(
-                    f"有效投票智能体不足（仅 {len(voting_items)}/{len(items)} 个），单一数据源无法形成多智能体共识"
+                    f"有效投票智能体不足（仅 {len(voting_items)}/{len(normalized_items)} 个），单一数据源无法形成多智能体共识"
                 )
-            if insufficient_evidence:
+            if insufficient_evidence and not non_confirmable_top:
                 reasons.append(ev_reason or "现有实测证据不足以确认根因（insufficient_evidence）")
             if below_threshold:
                 reasons.append(
@@ -716,9 +784,10 @@ class ConsensusArbiter:
                 max_disagreement=self.max_disagreement,
                 reason="；".join(reasons) + f"。{unavail_suffix}已触发 Fail-Closed 挂起等待人工研判，严禁盲目生成高危修复。",
                 label_scores=rounded_scores,
-                hypotheses=items,
+                hypotheses=normalized_items,
                 valid_voter_count=len(voting_items),
                 unavailable_agents=unavailable_agents,
+                non_confirmable_agents=non_confirmable_agents,
                 evidence_sufficient=ev_sufficient_flag,
                 evidence_sufficiency_reason=ev_reason,
             )
@@ -737,9 +806,10 @@ class ConsensusArbiter:
                 f"（加权共识置信度 {consensus_confidence:.2f}，一致率 {agreement_ratio * 100:.1f}%）。{unavail_suffix}"
             ),
             label_scores=rounded_scores,
-            hypotheses=items,
+            hypotheses=normalized_items,
             valid_voter_count=len(voting_items),
             unavailable_agents=unavailable_agents,
+            non_confirmable_agents=non_confirmable_agents,
             evidence_sufficient=True,
             evidence_sufficiency_reason=ev_reason,
         )

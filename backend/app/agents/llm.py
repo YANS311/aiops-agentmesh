@@ -643,12 +643,15 @@ class OpenAICompatibleLLMProvider:
         alert_payload: dict[str, Any],
         skill: RunbookSkill,
     ) -> DiagnosticHypothesis:
+        from app.agents.taxonomy import format_taxonomy_prompt_guidance
+
         system_prompt = (
             f"你是 {agent_id} 专业诊断智能体。请基于当前故障上下文、只读遥测证据与匹配的 Runbook Skill 独立给出根因假设。"
             "仅输出一个 JSON 对象，包含以下键："
-            '"root_cause_label"（标准英文故障标签，如 db_connection_pool_exhausted）、'
+            '"root_cause_label"（必须严格遵守下方受控词表枚举）、'
             '"confidence"（0.0 到 1.0 之间的浮点数置信度）、'
-            '"evidence_summary"（使用简体中文简述支持该假设的关键证据）。'
+            '"evidence_summary"（使用简体中文简述支持该假设的关键证据）。\n'
+            f"{format_taxonomy_prompt_guidance()}"
         )
         from app.agents.consensus import build_effective_evidence
 
@@ -668,12 +671,20 @@ class OpenAICompatibleLLMProvider:
             stage=f"diagnose:{agent_id}",
         )
         assert isinstance(validated, _SpecialistHypothesisSchema)
+        from app.agents.taxonomy import normalize_root_cause_label
+
+        norm = normalize_root_cause_label(validated.root_cause_label)
         return DiagnosticHypothesis(
             agent_id=agent_id,
             root_cause_label=validated.root_cause_label,
             confidence=validated.confidence,
             weight=1.0,
             evidence_summary=validated.evidence_summary,
+            raw_root_cause_label=norm.raw_label,
+            canonical_root_cause_label=norm.canonical_label,
+            normalization_reason=norm.normalization_reason,
+            label_category=norm.label_category,
+            is_confirmable_fault=norm.is_confirmable_fault,
         )
 
     async def propose_remediation(
