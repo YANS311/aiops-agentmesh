@@ -185,24 +185,29 @@ async def test_eval_runs_and_cases_server_side_pagination_and_sorting(
     test_db_url, test_redis_url = _test_urls()
 
     async with session_factory() as sess:
-        inc = Incident(
-            title="eval-paged-inc",
-            severity="warning",
-            service_name="order-svc",
-            fault_type="db_lock",
-            status="RESOLVED",
-        )
-        sess.add(inc)
+        incs = []
+        for idx in range(3):
+            inc = Incident(
+                team_id="default-sre-team",
+                title=f"eval-paged-inc-{idx}",
+                severity="warning",
+                service_name="order-svc",
+                fault_type="db_lock",
+                status="RESOLVED",
+            )
+            sess.add(inc)
+            incs.append(inc)
         await sess.flush()
 
         run_ids = []
         for idx in range(3):
             run = EvalRun(
+                team_id="default-sre-team",
                 name=f"eval-batch-{idx}",
                 model_tag="mock",
                 prompt_version=f"v1.{idx}",
                 status="COMPLETED",
-                incident_ids=[str(inc.id)],
+                incident_ids=[str(incs[idx].id)],
                 summary_metrics={"total_cases": 3},
             )
             sess.add(run)
@@ -210,15 +215,19 @@ async def test_eval_runs_and_cases_server_side_pagination_and_sorting(
             run_ids.append(run.id)
 
         target_run_id = run_ids[0]
-        for score, cat in (
-            (55.0, "EVIDENCE_UNAVAILABLE"),
-            (92.0, "PASS"),
-            (65.0, "DIAGNOSIS_LOW_QUALITY"),
+        for inc_item, (score, cat) in zip(
+            incs,
+            (
+                (55.0, "EVIDENCE_UNAVAILABLE"),
+                (92.0, "PASS"),
+                (65.0, "DIAGNOSIS_LOW_QUALITY"),
+            ),
         ):
             sess.add(
                 EvalCaseResult(
                     run_id=target_run_id,
-                    incident_id=inc.id,
+                    incident_id=inc_item.id,
+                    team_id="default-sre-team",
                     rule_score=score,
                     judge_score=score,
                     overall_score=score,
