@@ -421,8 +421,8 @@ async def test_alembic_0016_isolated_empty_and_0015_upgrade_and_downgrade() -> N
             await conn.execute(text(f'CREATE DATABASE "{db_empty}"'))
             await conn.execute(text(f'CREATE DATABASE "{db_upg}"'))
 
-        # 1. Fresh empty DB upgrade head
-        _run_alembic(db_empty, "upgrade", "head")
+        # 1. Fresh empty DB upgrade to 0016_stage22_agent_harness
+        _run_alembic(db_empty, "upgrade", "0016_stage22_agent_harness")
         eng_empty = create_async_engine(_db_url(db_empty))
         try:
             async with eng_empty.connect() as conn:
