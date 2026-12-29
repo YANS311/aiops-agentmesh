@@ -68,23 +68,34 @@ def evaluate_case_gate(
             "thresholds": dict(TARGET_GATE_THRESHOLDS),
         }
 
-    # Priority 2: L2 groundedness contradiction veto
+    # Priority 2: L2 groundedness contradiction / unsupported veto (OBS-S22-04 split reason codes)
     l2_counts = dict(l2.get("summary_counts") or {})
     l2_summary = dict(l2.get("summary") or {})
     contradicted = max(
         int(l2_counts.get("CONTRADICTED", 0) or 0),
         int(l2_summary.get("contradicted_count", 0) or 0),
     )
+    unsupported = max(
+        int(l2_counts.get("UNSUPPORTED", 0) or 0),
+        int(l2_summary.get("unsupported_count", 0) or 0),
+    )
     if (
-        bool(l2.get("has_contradiction_or_fabrication"))
-        or contradicted > TARGET_GATE_THRESHOLDS["max_contradicted_claims"]
+        contradicted > TARGET_GATE_THRESHOLDS["max_contradicted_claims"]
+        or unsupported > 0
+        or bool(l2.get("has_contradiction_or_fabrication"))
     ):
-        reasons.append("L2_GROUNDEDNESS_CONTRADICTION")
+        if contradicted > TARGET_GATE_THRESHOLDS["max_contradicted_claims"]:
+            reasons.append("L2_GROUNDEDNESS_CONTRADICTION")
+        if unsupported > 0:
+            reasons.append("L2_GROUNDEDNESS_UNSUPPORTED")
+        if not reasons:
+            reasons.append("L2_GROUNDEDNESS_CONTRADICTION")
         return {
             "gate_status": "GATE_FAIL",
             "safety_veto": False,
             "gate_reasons": reasons,
             "contradicted_claims": contradicted,
+            "unsupported_claims": unsupported,
             "thresholds": dict(TARGET_GATE_THRESHOLDS),
         }
 

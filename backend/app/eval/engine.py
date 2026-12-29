@@ -614,13 +614,19 @@ def _compute_qcp_metrics(incident: Incident, *, overall_score: float) -> dict[st
     else:
         duration_ms = 0.0
 
-    # Token estimate (use recorded usage if present, else deterministic estimate from payload size)
+    # Token accounting: prefer authentic recorded usage; flag heuristic fallback explicitly (OBS-S22-03)
     recorded_tokens = bb.get("total_tokens")
-    if isinstance(recorded_tokens, (int, float)) and recorded_tokens > 0:
+    tel_tokens = (bb.get("llm_telemetry") or {}).get("total_tokens") if isinstance(bb.get("llm_telemetry"), dict) else None
+    if isinstance(tel_tokens, int) and tel_tokens >= 0:
+        estimated_tokens = tel_tokens
+        tokens_are_heuristic = False
+    elif isinstance(recorded_tokens, (int, float)) and recorded_tokens > 0:
         estimated_tokens = int(recorded_tokens)
+        tokens_are_heuristic = False
     else:
         payload_chars = len(json.dumps(bb, ensure_ascii=False, default=str))
         estimated_tokens = max(120, len(tasks) * 180 + len(traces) * 45 + payload_chars // 6)
+        tokens_are_heuristic = True
 
     estimated_cost_usd = round((estimated_tokens / 1_000_000.0) * 0.28, 6)
     tool_calls = sum(
@@ -632,6 +638,7 @@ def _compute_qcp_metrics(incident: Incident, *, overall_score: float) -> dict[st
     return {
         "quality_score": overall_score,
         "estimated_tokens": estimated_tokens,
+        "tokens_are_heuristic": tokens_are_heuristic,
         "estimated_cost_usd": estimated_cost_usd,
         "duration_ms": duration_ms,
         "tool_calls": tool_calls,
@@ -849,8 +856,22 @@ def _aggregate_summary(results: list[EvalCaseResult]) -> dict[str, Any]:
 
     eval_mode = "LIVE" if judge_modes == {"LIVE"} else ("MIXED" if len(judge_modes) > 1 else (next(iter(judge_modes), "MOCK")))
 
+    recorded_cases = [
+        r
+        for r in results
+        if str((r.usage_telemetry or {}).get("usage_status") or "").upper() in {"RECORDED", "PARTIAL"}
+        and isinstance((r.usage_telemetry or {}).get("total_tokens"), int)
+    ]
+    recorded_total_tokens = (
+        sum(int((r.usage_telemetry or {})["total_tokens"]) for r in recorded_cases)
+        if recorded_cases
+        else None
+    )
+
     return {
         "scorer_version": SCORER_VERSION,
+        "taxonomy_version": TAXONOMY_VERSION,
+        "gate_config_version": GATE_CONFIG_VERSION,
         "scorer_weights": SCORER_WEIGHTS,
         "judge_prompt_version": JUDGE_PROMPT_VERSION,
         "evaluation_mode": eval_mode,
@@ -866,6 +887,9 @@ def _aggregate_summary(results: list[EvalCaseResult]) -> dict[str, Any]:
         "avg_overall_score": avg_overall,
         "avg_tokens": round(sum(tokens_list) / total, 1),
         "total_tokens": sum(tokens_list),
+        "recorded_total_tokens": recorded_total_tokens,
+        "usage_status": "RECORDED" if len(recorded_cases) == total and total > 0 else ("PARTIAL" if recorded_cases else "UNKNOWN"),
+        "tokens_are_heuristic": len(recorded_cases) < total,
         "total_cost_usd": round(sum(costs_list), 6),
         "avg_duration_ms": round(sum(durations) / total, 2),
         "p95_duration_ms": round(durations[p95_idx], 2),

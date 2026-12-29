@@ -44,6 +44,9 @@ class GroundednessReport(BaseModel):
     groundedness_ratio: float | None = None
     has_contradiction_or_fabrication: bool = False
     evidence_basis: str = "effective_evidence"
+    capability_scope: str = "STRUCTURED_METRIC_AND_ENTITY_CLAIMS_ONLY"
+    free_text_policy: str = "UNVERIFIABLE_NOT_CONTRADICTED"
+    stripped_mock_sources_in_live: list[str] = Field(default_factory=list)
 
     def to_json_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -106,14 +109,22 @@ def _normalize_numeric(val: float, unit: str, metric: str) -> float:
     return val
 
 
-def _index_effective_evidence(eff_ev: dict[str, Any]) -> tuple[dict[str, tuple[Any, str]], set[str]]:
-    """Index authoritative metrics -> (value, source_key) and unavailable source keys."""
+def _index_effective_evidence(
+    eff_ev: dict[str, Any], *, is_live: bool = False
+) -> tuple[dict[str, tuple[Any, str]], set[str], list[str]]:
+    """Index authoritative metrics -> (value, source_key), unavailable keys, and stripped MOCK keys in LIVE mode."""
     observed: dict[str, tuple[Any, str]] = {}
     unavailable: set[str] = set()
+    stripped_mock: list[str] = []
     for src_key, block in eff_ev.items():
         if not isinstance(block, dict):
             continue
-        is_unavail = str(block.get("evidence_source") or "").upper() == "UNAVAILABLE" or any(
+        src_tag = str(block.get("evidence_source") or "").upper()
+        # OBS-S22-01 defense-in-depth: independently strip any MOCK block in LIVE mode
+        if is_live and src_tag == "MOCK":
+            stripped_mock.append(src_key)
+            continue
+        is_unavail = src_tag == "UNAVAILABLE" or any(
             block.get(k) is False for k in ("available", "probe_available", "log_source_available", "tempo_available")
         )
         if is_unavail:
@@ -123,7 +134,7 @@ def _index_effective_evidence(eff_ev: dict[str, Any]) -> tuple[dict[str, tuple[A
             canon = _METRIC_ALIASES.get(k.lower(), k.lower())
             if canon not in observed and v is not None:
                 observed[canon] = (v, src_key)
-    return observed, unavailable
+    return observed, unavailable, stripped_mock
 
 
 def _extract_claims(text: str) -> list[dict[str, Any]]:
@@ -179,7 +190,13 @@ def evaluate_groundedness(incident: Any) -> GroundednessReport:
     if not isinstance(eff_ev, dict):
         eff_ev = {}
 
-    observed, unavailable = _index_effective_evidence(eff_ev)
+    is_live = (
+        str(bb.get("effective_execution_mode") or bb.get("execution_mode") or bb.get("mode") or "")
+        .strip()
+        .lower()
+        == "live"
+    )
+    observed, unavailable, stripped_mock = _index_effective_evidence(eff_ev, is_live=is_live)
 
     text_parts: list[str] = []
     if isinstance(getattr(incident, "root_cause_summary", None), str):
@@ -331,4 +348,5 @@ def evaluate_groundedness(incident: Any) -> GroundednessReport:
         groundedness_ratio=ratio,
         has_contradiction_or_fabrication=has_bad,
         evidence_basis=evidence_basis,
+        stripped_mock_sources_in_live=stripped_mock,
     )

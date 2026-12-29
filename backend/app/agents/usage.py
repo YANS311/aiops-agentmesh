@@ -72,8 +72,24 @@ class LLMUsageScope:
         failed_tokens = 0
         has_any_real_usage = False
         has_missing_usage = False
+        by_purpose: dict[str, dict[str, Any]] = {}
+
+        def _classify_purpose(stage: str) -> str:
+            st = str(stage or "").lower()
+            if "judge" in st:
+                return "judge"
+            if "diagnose" in st or "triage" in st or "plan" in st:
+                return "diagnosis"
+            if "remediation" in st:
+                return "remediation"
+            return "other"
 
         for e in self.events:
+            purpose = _classify_purpose(str(e.get("stage") or ""))
+            bucket = by_purpose.setdefault(
+                purpose, {"call_count": 0, "total_tokens": 0, "has_real_usage": False}
+            )
+            bucket["call_count"] += 1
             pt = e.get("prompt_tokens")
             ct = e.get("completion_tokens")
             tt = e.get("total_tokens")
@@ -86,10 +102,20 @@ class LLMUsageScope:
                 prompt_sum += p_val
                 completion_sum += c_val
                 total_sum += t_val
+                bucket["total_tokens"] += t_val
+                bucket["has_real_usage"] = True
                 if not ok:
                     failed_tokens += t_val
             else:
                 has_missing_usage = True
+
+        purpose_summary = {
+            k: {
+                "call_count": v["call_count"],
+                "total_tokens": v["total_tokens"] if v["has_real_usage"] else None,
+            }
+            for k, v in sorted(by_purpose.items())
+        }
 
         if has_any_real_usage:
             usage_status = "RECORDED" if not has_missing_usage else "PARTIAL"
@@ -114,6 +140,7 @@ class LLMUsageScope:
                 "completion_tokens": completion_sum,
                 "total_tokens": total_sum,
                 "failed_call_tokens": failed_tokens,
+                "by_purpose": purpose_summary,
                 "estimated_cost_usd": est_cost,
                 "cost_is_estimated": True,
                 "pricing_version": PRICING_CONFIG_VERSION,
@@ -134,6 +161,7 @@ class LLMUsageScope:
             "completion_tokens": None,
             "total_tokens": None,
             "failed_call_tokens": 0,
+            "by_purpose": purpose_summary,
             "estimated_cost_usd": None,
             "cost_is_estimated": None,
             "pricing_version": PRICING_CONFIG_VERSION,
