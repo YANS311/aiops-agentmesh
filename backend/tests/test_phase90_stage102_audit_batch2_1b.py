@@ -457,7 +457,7 @@ async def test_r06_and_d02_0015_migration_fail_loud_skills_complete_scrub_and_do
             await eng_fail.dispose()
 
         # 2. Successful upgrade to 0015 with valid SKILLS_DIR
-        _assert_alembic(temp_url, "upgrade", "head")
+        _assert_alembic(temp_url, "upgrade", "0015_copilot_legacy_compat")
         eng_ok = create_async_engine(temp_url)
         try:
             async with eng_ok.begin() as conn:

@@ -282,8 +282,8 @@ async def test_a03_upgrade_0012_seeded_business_rows_and_legacy_reconcile_real_p
         finally:
             await eng.dispose()
 
-        # Upgrade REAL 0012 DB with business rows to HEAD (0015_copilot_legacy_compat)
-        _run_alembic(temp_url, "upgrade", "head")
+        # Upgrade REAL 0012 DB with business rows to 0015_copilot_legacy_compat
+        _run_alembic(temp_url, "upgrade", "0015_copilot_legacy_compat")
 
         eng_check = create_async_engine(temp_url)
         try:
@@ -335,6 +335,9 @@ async def test_a03_upgrade_0012_seeded_business_rows_and_legacy_reconcile_real_p
                 assert priv_msg == private_msg_keep
         finally:
             await eng_check.dispose()
+
+        # Advance temp DB to current HEAD before launching live FastAPI app
+        _run_alembic(temp_url, "upgrade", "head")
 
         # Exercise all 5 scenarios through real FastAPI app backed by upgraded temp PG16
         app = create_app(settings=_make_settings(temp_url))
