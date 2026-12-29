@@ -655,10 +655,7 @@ async def evaluate_incident_case(
     execution_track: str = "UNKNOWN",
     llm_provider: LLMProvider | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a single PG16 incident + trajectory into hybrid scores, QCP, L1 assertions, and failure category."""
-    from app.eval.harness.l1_assertions import evaluate_l1_assertions
-    from app.eval.harness.schemas import EvalCaseSpec
-
+    """Load one PG16 incident + trajectory and delegate to unified evaluate_loaded_incident_case."""
     stmt = (
         select(Incident)
         .where(Incident.id == incident_id)
@@ -672,6 +669,28 @@ async def evaluate_incident_case(
     incident = (await session.execute(stmt)).scalar_one_or_none()
     if incident is None:
         raise LookupError(f"Incident {incident_id} not found for evaluation")
+    return await evaluate_loaded_incident_case(
+        incident,
+        expected_root_cause=expected_root_cause,
+        expect_reject=expect_reject,
+        case_spec=case_spec,
+        execution_track=execution_track,
+        llm_provider=llm_provider,
+    )
+
+
+async def evaluate_loaded_incident_case(
+    incident: Any,
+    *,
+    expected_root_cause: str | None = None,
+    expect_reject: bool = False,
+    case_spec: dict[str, Any] | None = None,
+    execution_track: str = "UNKNOWN",
+    llm_provider: LLMProvider | None = None,
+) -> dict[str, Any]:
+    """Evaluate an already-loaded Incident (DB or deterministic in-memory) via unified L1-L4 pipeline."""
+    from app.eval.harness.l1_assertions import evaluate_l1_assertions
+    from app.eval.harness.schemas import EvalCaseSpec
 
     merged_spec_raw = dict(case_spec or {})
     if expected_root_cause is not None and not merged_spec_raw.get("expected_root_cause"):

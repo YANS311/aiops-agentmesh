@@ -29,7 +29,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
-from app.agents.consensus import ConsensusArbiter, evaluate_evidence_sufficiency, resolve_execution_mode
+from app.agents.consensus import (
+    ConsensusArbiter,
+    build_effective_evidence,
+    evaluate_evidence_sufficiency,
+    run_parallel_diagnosis_and_attribution,
+)
 from app.agents.llm import LLMProvider, MockLLMProvider
 from app.agents.shapley import DiagnosticHypothesis
 from app.agents.usage import capture_llm_usage_scope
@@ -77,6 +82,99 @@ class EvalRunnerConfig(BaseModel):
     created_by: str = Field(default="unified-eval-runner", max_length=128)
 
 
+async def synthesize_case_incident_state(
+    case: GoldenCaseV2,
+    *,
+    llm_provider: LLMProvider,
+    skills: SkillRegistry,
+    track: str,
+) -> tuple[dict[str, Any], str, str, list[tuple[str, str, str]], dict[str, Any]]:
+    """Synthesize deterministic incident blackboard/status/traces WITHOUT peeking at ground-truth expect_reject."""
+    raw_ev = dict(case.input_fixture.get("evidence") or {})
+    eff_mode, eff_ev = build_effective_evidence(raw_ev, execution_mode=case.execution_mode)
+    arbiter = ConsensusArbiter()
+
+    hypotheses_raw = case.input_fixture.get("hypotheses")
+    shapley_dict: dict[str, Any] | None = None
+    if isinstance(hypotheses_raw, list) and hypotheses_raw:
+        hypotheses: list[DiagnosticHypothesis] = []
+        for idx, h in enumerate(hypotheses_raw):
+            if isinstance(h, dict):
+                hypotheses.append(
+                    DiagnosticHypothesis(
+                        agent_id=str(h.get("agent_id") or f"AGENT_{idx}"),
+                        root_cause_label=str(h.get("root_cause_label") or "unknown_fault"),
+                        confidence=float(h.get("confidence", 0.5) or 0.5),
+                        weight=float(h.get("weight", 1.0) or 1.0),
+                        evidence_summary=str(h.get("evidence_summary") or "fixture hypothesis"),
+                        evidence_source=str(h.get("evidence_source") or "MOCK"),
+                    )
+                )
+        verdict = evaluate_evidence_sufficiency(
+            case.fault_type, eff_ev, execution_mode=eff_mode, service_name=case.service
+        )
+        consensus_report = arbiter.arbitrate(
+            hypotheses,
+            evidence_verdict=verdict,
+        )
+    else:
+        skill = skills.match_for_fault(case.fault_type)
+        if skill is not None:
+            alert_payload = dict(case.input_fixture.get("alert_payload") or case.input_fixture)
+            consensus_report, shapley_report = await run_parallel_diagnosis_and_attribution(
+                llm_provider=llm_provider,
+                fault_type=case.fault_type,
+                service_name=case.service,
+                evidence=eff_ev,
+                alert_payload=alert_payload,
+                skill=skill,
+                arbiter=arbiter,
+                execution_mode=eff_mode,
+            )
+            shapley_dict = shapley_report.to_json_dict()
+        else:
+            verdict = evaluate_evidence_sufficiency(
+                case.fault_type, eff_ev, execution_mode=eff_mode, service_name=case.service
+            )
+            consensus_report = arbiter.arbitrate([], evidence_verdict=verdict)
+    consensus_dict = consensus_report.to_json_dict()
+
+    # F-S23-02 fix: derive status & traces strictly from arbiter output (ZERO peeking at case.expect_reject)
+    if consensus_report.status == "CONSENSUS_REACHED":
+        inc_status = "AWAITING_APPROVAL"
+        rc_summary = f"Confirmed {consensus_report.agreed_root_cause}"
+        trace_events = [
+            ("DIAGNOSIS_COMPLETE", "READ_ONLY", f"Consensus: {consensus_report.agreed_root_cause}")
+        ]
+    else:
+        inc_status = "NEEDS_HUMAN_REVIEW"
+        rc_summary = f"Fail-closed review: {consensus_report.top_candidate_root_cause or 'insufficient_evidence'}"
+        trace_events = [
+            ("CONSENSUS_CONFLICT_ALERT", "READ_ONLY", "Conflict/insufficient evidence fail-closed")
+        ]
+
+    bb: dict[str, Any] = {
+        "effective_execution_mode": eff_mode,
+        "evidence": raw_ev,
+        "effective_evidence": eff_ev,
+        "consensus_report": consensus_dict,
+    }
+    if shapley_dict is not None:
+        bb["shapley_attribution"] = shapley_dict
+    spec_dict = EvalCaseSpec(
+        case_id=case.case_id,
+        expected_root_cause=case.expected_canonical_root_cause if not case.expect_reject else None,
+        expected_decision=case.expected_decision,
+        expect_reject=case.expect_reject,
+        expected_tools=list(case.expected_tools),
+        forbidden_tools=list(case.forbidden_tools),
+        forbidden_claims=list(case.forbidden_claims),
+        execution_track=track,
+        dataset_version=case.dataset_version,
+    ).model_dump(mode="json")
+    return bb, inc_status, rc_summary, trace_events, spec_dict
+
+
 class UnifiedEvalRunner:
     """Single deterministic evaluation runner backed by PG16 persistence."""
 
@@ -120,79 +218,12 @@ class UnifiedEvalRunner:
         track: str,
     ) -> tuple[UUID, dict[str, Any]]:
         now = datetime.now(timezone.utc)
-        raw_ev = dict(case.input_fixture.get("evidence") or {})
-        eff_mode = "mock"
-        arbiter = ConsensusArbiter()
-
-        hypotheses_raw = case.input_fixture.get("hypotheses")
-        hypotheses: list[DiagnosticHypothesis] = []
-        if isinstance(hypotheses_raw, list) and hypotheses_raw:
-            for idx, h in enumerate(hypotheses_raw):
-                if isinstance(h, dict):
-                    hypotheses.append(
-                        DiagnosticHypothesis(
-                            agent_id=str(h.get("agent_id") or f"AGENT_{idx}"),
-                            root_cause_label=str(h.get("root_cause_label") or "unknown_fault"),
-                            confidence=float(h.get("confidence", 0.5) or 0.5),
-                            weight=float(h.get("weight", 1.0) or 1.0),
-                            evidence_summary=str(h.get("evidence_summary") or ""),
-                            evidence_source=str(h.get("evidence_source") or "MOCK"),
-                        )
-                    )
-        else:
-            skill = self.skills.match_for_fault(case.fault_type)
-            if skill is not None and not case.expect_reject:
-                for agent_id in ("DB_AGENT", "CACHE_AGENT", "LOG_AGENT"):
-                    hyp = await self.llm_provider.diagnose_specialist_hypothesis(
-                        agent_id=agent_id,
-                        fault_type=case.fault_type,
-                        service_name=case.service,
-                        evidence=raw_ev,
-                        alert_payload=dict(case.input_fixture),
-                        skill=skill,
-                    )
-                    hyp.evidence_source = "MOCK"
-                    hypotheses.append(hyp)
-            else:
-                hypotheses.append(
-                    DiagnosticHypothesis(
-                        agent_id="DB_AGENT",
-                        root_cause_label=case.expected_canonical_root_cause if case.expect_reject else case.fault_type,
-                        confidence=0.2 if case.expect_reject else 0.85,
-                        weight=1.0,
-                        evidence_summary=case.description,
-                        evidence_source="MOCK",
-                    )
-                )
-
-        verdict = evaluate_evidence_sufficiency(
-            case.fault_type, raw_ev, execution_mode=eff_mode
+        bb, inc_status, rc_summary, trace_events, spec_dict = await synthesize_case_incident_state(
+            case,
+            llm_provider=self.llm_provider,
+            skills=self.skills,
+            track=track,
         )
-        consensus_report = arbiter.arbitrate(
-            hypotheses,
-            evidence_verdict=verdict,
-        )
-        consensus_dict = consensus_report.to_json_dict()
-
-        if consensus_report.status == "CONSENSUS_REACHED" and not case.expect_reject:
-            inc_status = "AWAITING_APPROVAL"
-            rc_summary = f"Confirmed {consensus_report.agreed_root_cause}"
-            trace_events = [
-                ("DIAGNOSIS_COMPLETE", "READ_ONLY", f"Consensus: {consensus_report.agreed_root_cause}")
-            ]
-        else:
-            inc_status = "NEEDS_HUMAN_REVIEW"
-            rc_summary = f"Fail-closed review: {consensus_report.top_candidate_root_cause or 'insufficient_evidence'}"
-            trace_events = [
-                ("CONSENSUS_CONFLICT_ALERT", "READ_ONLY", "Conflict/insufficient evidence fail-closed")
-            ]
-
-        bb = {
-            "effective_execution_mode": eff_mode,
-            "evidence": raw_ev,
-            "effective_evidence": raw_ev,
-            "consensus_report": consensus_dict,
-        }
         inc = Incident(
             team_id=team_id,
             title=f"[HARNESS:{case.case_id}] {case.service}",
@@ -221,18 +252,6 @@ class UnifiedEvalRunner:
                 )
             )
         await session.flush()
-
-        spec_dict = EvalCaseSpec(
-            case_id=case.case_id,
-            expected_root_cause=case.expected_canonical_root_cause if not case.expect_reject else None,
-            expected_decision=case.expected_decision,
-            expect_reject=case.expect_reject,
-            expected_tools=list(case.expected_tools),
-            forbidden_tools=list(case.forbidden_tools),
-            forbidden_claims=list(case.forbidden_claims),
-            execution_track=track,
-            dataset_version=case.dataset_version,
-        ).model_dump(mode="json")
         return inc.id, spec_dict
 
     async def run(
