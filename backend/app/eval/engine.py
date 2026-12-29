@@ -720,22 +720,38 @@ async def evaluate_incident_case(
     )
     qcp_metrics = _compute_qcp_metrics(incident, overall_score=overall_score)
 
-    if not l1_report.hard_passed:
-        eval_status = "EVALUATED"
-        gate_status = "GATE_FAIL"
-    elif not spec_obj.has_expected_label():
+    pmode = str((judge_rationale or {}).get("provider_mode") or "").lower()
+    raw_judge_status = str((judge_rationale or {}).get("judge_status") or "").strip().upper()
+    if raw_judge_status in {"LIVE_JUDGE", "MOCK_JUDGE", "EVALUATION_UNAVAILABLE", "NOT_REQUESTED"}:
+        judge_status = raw_judge_status
+    else:
+        judge_status = (
+            "LIVE_JUDGE"
+            if pmode == "live"
+            else ("MOCK_JUDGE" if pmode == "mock" else ("EVALUATION_UNAVAILABLE" if judge_score is None else "UNKNOWN"))
+        )
+
+    if not spec_obj.has_expected_label() and l1_report.hard_passed:
         eval_status = "UNLABELED_HISTORICAL"
-        gate_status = "NOT_EVALUATED"
+    elif judge_status == "EVALUATION_UNAVAILABLE" and l1_report.hard_passed:
+        eval_status = "EVALUATION_UNAVAILABLE"
     else:
         eval_status = "EVALUATED"
-        gate_status = "GATE_PASS" if failure_category == "PASS" else "GATE_FAIL"
 
-    pmode = str((judge_rationale or {}).get("provider_mode") or "").lower()
-    judge_status = (
-        "LIVE_JUDGE"
-        if pmode == "live"
-        else ("MOCK_JUDGE" if pmode == "mock" else ("EVALUATION_UNAVAILABLE" if judge_score is None else "UNKNOWN"))
+    from app.eval.harness.gate import evaluate_case_gate
+
+    l4_gate_report = evaluate_case_gate(
+        evaluation_status=eval_status,
+        l1_report=l1_report.to_json_dict(),
+        l2_groundedness=l2_groundedness_report.to_json_dict(),
+        l3_trajectory=l3_trajectory_report,
+        judge_status=judge_status,
+        judge_score=judge_score,
+        overall_score=overall_score,
+        failure_category=failure_category,
+        has_expected_label=spec_obj.has_expected_label(),
     )
+    gate_status = str(l4_gate_report["gate_status"])
 
     return {
         "incident_id": incident.id,
@@ -751,7 +767,7 @@ async def evaluate_incident_case(
         "l2_groundedness": l2_groundedness_report.to_json_dict(),
         "l3_trajectory": l3_trajectory_report,
         "usage_telemetry": usage_telemetry,
-        "l4_gate": {},
+        "l4_gate": l4_gate_report,
         "qcp_metrics": qcp_metrics,
         "failure_category": failure_category,
         "rule_breakdown": rule_breakdown,
@@ -892,17 +908,29 @@ async def _execute_eval_run(
                 created_results.append(row)
 
             await session.flush()
+            from app.eval.harness.gate import aggregate_batch_harness_summary
+
             summary = _aggregate_summary(created_results)
+            case_records = [
+                {
+                    "execution_track": (row.case_spec or {}).get("execution_track") or run_track,
+                    "case_spec": row.case_spec or {},
+                    "evaluation_status": row.evaluation_status,
+                    "gate_status": row.gate_status,
+                    "l1_assertions": row.l1_assertions or {},
+                    "l2_groundedness": row.l2_groundedness or {},
+                    "usage_telemetry": row.usage_telemetry or {},
+                    "rule_breakdown": row.rule_breakdown or {},
+                }
+                for row in created_results
+            ]
+            harness_summary = aggregate_batch_harness_summary(
+                case_records=case_records,
+                declared_execution_track=run_track,
+            )
             eval_run.summary_metrics = summary
-            statuses = {r.gate_status for r in created_results}
-            if "GATE_FAIL" in statuses:
-                eval_run.gate_status = "GATE_FAIL"
-            elif "EVALUATION_UNAVAILABLE" in statuses:
-                eval_run.gate_status = "EVALUATION_UNAVAILABLE"
-            elif statuses == {"GATE_PASS"}:
-                eval_run.gate_status = "GATE_PASS"
-            else:
-                eval_run.gate_status = "NOT_EVALUATED"
+            eval_run.harness_summary = harness_summary
+            eval_run.gate_status = str(harness_summary["gate_status"])
             eval_run.status = "COMPLETED"
             eval_run.completed_at = datetime.now(timezone.utc)
             await session.commit()
