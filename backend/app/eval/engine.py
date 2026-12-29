@@ -901,6 +901,10 @@ async def _execute_eval_run(
                     execution_track=run_track,
                     llm_provider=llm_provider,
                 )
+                if eval_run.team_id is not None and str(evaluated.get("team_id") or "") != str(eval_run.team_id):
+                    raise PermissionError(
+                        f"Cross-team Incident {iid} rejected for EvalRun {eval_run.id} (team mismatch)"
+                    )
                 row = EvalCaseResult(
                     run_id=eval_run.id,
                     incident_id=evaluated["incident_id"],

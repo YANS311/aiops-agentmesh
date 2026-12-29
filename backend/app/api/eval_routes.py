@@ -7,6 +7,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, or_, select
 from sqlalchemy.orm import selectinload
@@ -14,7 +15,7 @@ from sqlalchemy.orm import selectinload
 from app.api.pagination import PaginatedResponse, paginate_query
 
 from app.auth.rbac import Actor, require_authenticated, require_sre_approver
-from app.db.models import EvalCaseResult, EvalRun
+from app.db.models import EvalCaseResult, EvalRun, Incident
 from app.eval.engine import evaluate_run_by_id
 
 eval_router = APIRouter(prefix="/api/v1/eval", tags=["agent-eval"])
@@ -58,11 +59,16 @@ class EvalCaseResultOut(BaseModel):
 
 class EvalRunSummaryOut(BaseModel):
     id: UUID
+    team_id: str | None = None
     name: str
     model_tag: str
     prompt_version: str
     execution_track: str = "UNKNOWN"
     dataset_version: str | None = None
+    dataset_hash: str | None = None
+    scorer_version: str = "UNKNOWN"
+    taxonomy_version: str = "UNKNOWN"
+    gate_config_version: str = "UNKNOWN"
     gate_status: str = "UNKNOWN"
     harness_summary: dict[str, Any] = Field(default_factory=dict)
     status: str
@@ -131,11 +137,16 @@ def _serialize_case(row: EvalCaseResult) -> EvalCaseResultOut:
 def _serialize_run_summary(run: EvalRun) -> EvalRunSummaryOut:
     return EvalRunSummaryOut(
         id=run.id,
+        team_id=run.team_id,
         name=run.name,
         model_tag=run.model_tag,
         prompt_version=run.prompt_version,
         execution_track=run.execution_track or "UNKNOWN",
         dataset_version=run.dataset_version,
+        dataset_hash=run.dataset_hash,
+        scorer_version=run.scorer_version or "UNKNOWN",
+        taxonomy_version=run.taxonomy_version or "UNKNOWN",
+        gate_config_version=run.gate_config_version or "UNKNOWN",
         gate_status=run.gate_status or "UNKNOWN",
         harness_summary=dict(run.harness_summary or {}),
         status=run.status,
@@ -146,6 +157,16 @@ def _serialize_run_summary(run: EvalRun) -> EvalRunSummaryOut:
         created_at=run.created_at,
         completed_at=run.completed_at,
     )
+
+
+def _require_actor_team(actor: Actor) -> str:
+    team_id = (actor.team_id or "").strip()
+    if not team_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "MISSING_TEAM_SCOPE", "message": "Authenticated actor lacks team scope."},
+        )
+    return team_id
 
 
 @eval_router.post(
@@ -160,6 +181,7 @@ async def create_eval_run(
 ) -> EvalRunDetailOut:
     session_factory = request.app.state.session_factory
     orchestrator = request.app.state.orchestrator
+    actor_team = _require_actor_team(actor)
     from app.eval.harness.schemas import EvalCaseSpec
 
     validated_specs: dict[str, dict[str, Any]] = {}
@@ -168,7 +190,24 @@ async def create_eval_run(
         validated_specs[str(k)] = spec_obj.model_dump(mode="json")
 
     async with session_factory() as session:
+        # Strict multi-tenant check: every referenced Incident must exist AND belong to actor_team
+        unique_iids = list(dict.fromkeys(payload.incident_ids))
+        inc_rows = (
+            await session.execute(
+                select(Incident.id, Incident.team_id).where(Incident.id.in_(unique_iids))
+            )
+        ).all()
+        found_map = {row[0]: row[1] for row in inc_rows}
+        for iid in unique_iids:
+            inc_team = found_map.get(iid)
+            if inc_team is None or str(inc_team) != actor_team:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={"code": "INCIDENT_NOT_FOUND", "message": f"Incident {iid} not found"},
+                )
+
         run = EvalRun(
+            team_id=actor_team,
             name=payload.name,
             model_tag=payload.model_tag,
             prompt_version=payload.prompt_version,
@@ -212,13 +251,17 @@ async def create_eval_run(
 async def list_eval_runs(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
-    _actor: Actor = Depends(require_authenticated),
+    actor: Actor = Depends(require_authenticated),
 ) -> list[EvalRunSummaryOut]:
+    actor_team = _require_actor_team(actor)
     session_factory = request.app.state.session_factory
     async with session_factory() as session:
         rows = (
             await session.execute(
-                select(EvalRun).order_by(desc(EvalRun.created_at), desc(EvalRun.id)).limit(limit)
+                select(EvalRun)
+                .where(EvalRun.team_id == actor_team)
+                .order_by(desc(EvalRun.created_at), desc(EvalRun.id))
+                .limit(limit)
             )
         ).scalars().all()
         return [_serialize_run_summary(r) for r in rows]
@@ -247,9 +290,10 @@ async def list_eval_runs_paged(
     q: str | None = Query(default=None, max_length=128),
     sort_by: Literal["created_at", "completed_at", "name"] = Query(default="created_at"),
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
-    _actor: Actor = Depends(require_authenticated),
+    actor: Actor = Depends(require_authenticated),
 ) -> PaginatedResponse[EvalRunSummaryOut]:
-    stmt = select(EvalRun)
+    actor_team = _require_actor_team(actor)
+    stmt = select(EvalRun).where(EvalRun.team_id == actor_team)
     if status_filter and status_filter.strip():
         stmt = stmt.where(EvalRun.status == status_filter.strip())
     if q and q.strip():
@@ -292,11 +336,14 @@ async def list_eval_run_cases_paged(
         default="created_at"
     ),
     sort_order: Literal["asc", "desc"] = Query(default="asc"),
-    _actor: Actor = Depends(require_authenticated),
+    actor: Actor = Depends(require_authenticated),
 ) -> PaginatedResponse[EvalCaseResultOut]:
+    actor_team = _require_actor_team(actor)
     async with request.app.state.session_factory() as session:
         exists = (
-            await session.execute(select(EvalRun.id).where(EvalRun.id == run_id))
+            await session.execute(
+                select(EvalRun.id).where(EvalRun.id == run_id, EvalRun.team_id == actor_team)
+            )
         ).scalar_one_or_none()
         if exists is None:
             raise HTTPException(
@@ -326,18 +373,59 @@ async def list_eval_run_cases_paged(
     )
 
 
+@eval_router.get("/runs/{run_id}/export")
+async def export_eval_run(
+    run_id: UUID,
+    request: Request,
+    export_format: Literal["json", "markdown"] = Query(default="json", alias="format"),
+    actor: Actor = Depends(require_authenticated),
+):
+    actor_team = _require_actor_team(actor)
+    async with request.app.state.session_factory() as session:
+        run = (
+            await session.execute(
+                select(EvalRun)
+                .where(EvalRun.id == run_id, EvalRun.team_id == actor_team)
+                .options(selectinload(EvalRun.case_results))
+            )
+        ).scalar_one_or_none()
+        if run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "EVAL_RUN_NOT_FOUND", "message": f"EvalRun {run_id} not found"},
+            )
+        detail = EvalRunDetailOut(
+            **_serialize_run_summary(run).model_dump(),
+            case_results=[_serialize_case(c) for c in run.case_results],
+        )
+    if export_format == "markdown":
+        lines = [
+            f"# EvalRun Report: {detail.name}",
+            "",
+            f"- **ID**: `{detail.id}`",
+            f"- **Team**: `{detail.team_id}`",
+            f"- **Track**: `{detail.execution_track}`",
+            f"- **Gate Status**: `{detail.gate_status}`",
+            f"- **Cases**: `{len(detail.case_results)}`",
+            "",
+        ]
+        return PlainTextResponse("\n".join(lines), media_type="text/markdown")
+    return detail
+
+
 @eval_router.get("/runs/{run_id}", response_model=EvalRunDetailOut)
 async def get_eval_run_detail(
     run_id: UUID,
     request: Request,
-    _actor: Actor = Depends(require_authenticated),
+    actor: Actor = Depends(require_authenticated),
 ) -> EvalRunDetailOut:
+    actor_team = _require_actor_team(actor)
     session_factory = request.app.state.session_factory
     async with session_factory() as session:
         run = (
             await session.execute(
                 select(EvalRun)
-                .where(EvalRun.id == run_id)
+                .where(EvalRun.id == run_id, EvalRun.team_id == actor_team)
                 .options(selectinload(EvalRun.case_results))
             )
         ).scalar_one_or_none()
@@ -357,21 +445,22 @@ async def compare_eval_runs(
     request: Request,
     base_run_id: UUID = Query(...),
     target_run_id: UUID = Query(...),
-    _actor: Actor = Depends(require_authenticated),
+    actor: Actor = Depends(require_authenticated),
 ) -> EvalCompareOut:
+    actor_team = _require_actor_team(actor)
     session_factory = request.app.state.session_factory
     async with session_factory() as session:
         base_run = (
             await session.execute(
                 select(EvalRun)
-                .where(EvalRun.id == base_run_id)
+                .where(EvalRun.id == base_run_id, EvalRun.team_id == actor_team)
                 .options(selectinload(EvalRun.case_results))
             )
         ).scalar_one_or_none()
         target_run = (
             await session.execute(
                 select(EvalRun)
-                .where(EvalRun.id == target_run_id)
+                .where(EvalRun.id == target_run_id, EvalRun.team_id == actor_team)
                 .options(selectinload(EvalRun.case_results))
             )
         ).scalar_one_or_none()
