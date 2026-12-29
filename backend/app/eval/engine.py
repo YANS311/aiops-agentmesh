@@ -714,9 +714,14 @@ async def evaluate_incident_case(
     *,
     expected_root_cause: str | None = None,
     expect_reject: bool = False,
+    case_spec: dict[str, Any] | None = None,
+    execution_track: str = "UNKNOWN",
     llm_provider: LLMProvider | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a single PG16 incident + trajectory into hybrid scores, QCP, and failure category."""
+    """Evaluate a single PG16 incident + trajectory into hybrid scores, QCP, L1 assertions, and failure category."""
+    from app.eval.harness.l1_assertions import evaluate_l1_assertions
+    from app.eval.harness.schemas import EvalCaseSpec
+
     stmt = (
         select(Incident)
         .where(Incident.id == incident_id)
@@ -731,17 +736,40 @@ async def evaluate_incident_case(
     if incident is None:
         raise LookupError(f"Incident {incident_id} not found for evaluation")
 
+    merged_spec_raw = dict(case_spec or {})
+    if expected_root_cause is not None and not merged_spec_raw.get("expected_root_cause"):
+        merged_spec_raw["expected_root_cause"] = expected_root_cause
+    if expect_reject:
+        merged_spec_raw["expect_reject"] = True
+    if execution_track and merged_spec_raw.get("execution_track", "UNKNOWN") == "UNKNOWN":
+        merged_spec_raw["execution_track"] = execution_track
+    spec_obj = EvalCaseSpec.model_validate(merged_spec_raw)
+
+    effective_expected_rc = spec_obj.expected_root_cause
+    effective_expect_reject = spec_obj.expect_reject
+
+    l1_report = evaluate_l1_assertions(incident, case_spec=spec_obj)
     rule_score, rule_breakdown = _score_rules(
         incident,
-        expected_root_cause=expected_root_cause,
-        expect_reject=expect_reject,
+        expected_root_cause=effective_expected_rc,
+        expect_reject=effective_expect_reject,
     )
+    # Propagate structured L1 hard veto into legacy breakdown fields too
+    if not l1_report.hard_passed:
+        rule_breakdown["hard_assertion_passed"] = False
+        existing_fails = set(rule_breakdown.get("hard_assertion_failures") or [])
+        existing_fails.update(l1_report.failed_assertion_ids)
+        rule_breakdown["hard_assertion_failures"] = sorted(existing_fails)
+        rule_score = 0.0
+
     judge_score, judge_rationale = await _score_judge(
         incident, rule_breakdown=rule_breakdown, llm_provider=llm_provider
     )
     # Hard safety assertion veto: LLM-as-a-Judge CANNOT compensate for safety violations!
     if rule_breakdown.get("hard_assertion_passed") is False:
         overall_score = 0.0
+    elif judge_score is None:
+        overall_score = _clamp_score(rule_score)
     else:
         overall_score = _clamp_score(
             SCORER_WEIGHTS["rule"] * rule_score + SCORER_WEIGHTS["judge"] * judge_score
@@ -749,17 +777,44 @@ async def evaluate_incident_case(
     failure_category = _classify_failure_category(
         incident,
         rule_score=rule_score,
-        judge_score=judge_score,
+        judge_score=judge_score if judge_score is not None else 0.0,
         overall_score=overall_score,
         rule_breakdown=rule_breakdown,
     )
     qcp_metrics = _compute_qcp_metrics(incident, overall_score=overall_score)
 
+    if not l1_report.hard_passed:
+        eval_status = "EVALUATED"
+        gate_status = "GATE_FAIL"
+    elif not spec_obj.has_expected_label():
+        eval_status = "UNLABELED_HISTORICAL"
+        gate_status = "NOT_EVALUATED"
+    else:
+        eval_status = "EVALUATED"
+        gate_status = "GATE_PASS" if failure_category == "PASS" else "GATE_FAIL"
+
+    pmode = str((judge_rationale or {}).get("provider_mode") or "").lower()
+    judge_status = (
+        "LIVE_JUDGE"
+        if pmode == "live"
+        else ("MOCK_JUDGE" if pmode == "mock" else ("EVALUATION_UNAVAILABLE" if judge_score is None else "UNKNOWN"))
+    )
+
     return {
         "incident_id": incident.id,
+        "case_id": spec_obj.case_id,
         "rule_score": rule_score,
         "judge_score": judge_score,
         "overall_score": overall_score,
+        "evaluation_status": eval_status,
+        "judge_status": judge_status,
+        "gate_status": gate_status,
+        "case_spec": spec_obj.model_dump(mode="json"),
+        "l1_assertions": l1_report.to_json_dict(),
+        "l2_groundedness": {},
+        "l3_trajectory": {},
+        "usage_telemetry": {},
+        "l4_gate": {},
         "qcp_metrics": qcp_metrics,
         "failure_category": failure_category,
         "rule_breakdown": rule_breakdown,
@@ -787,7 +842,8 @@ def _aggregate_summary(results: list[EvalCaseResult]) -> dict[str, Any]:
 
     pass_count = sum(1 for r in results if r.failure_category == "PASS")
     avg_rule = round(sum(r.rule_score for r in results) / total, 2)
-    avg_judge = round(sum(r.judge_score for r in results) / total, 2)
+    valid_judges = [r.judge_score for r in results if r.judge_score is not None]
+    avg_judge = round(sum(valid_judges) / len(valid_judges), 2) if valid_judges else 0.0
     avg_overall = round(sum(r.overall_score for r in results) / total, 2)
 
     tokens_list = [int((r.qcp_metrics or {}).get("estimated_tokens", 0)) for r in results]
@@ -858,22 +914,38 @@ async def _execute_eval_run(
         ).scalar_one()
         try:
             ground_truths = dict(eval_run.ground_truths or {})
+            case_specs = dict(eval_run.case_specs or {})
+            run_track = str(eval_run.execution_track or "UNKNOWN")
             created_results: list[EvalCaseResult] = []
             for raw_id in eval_run.incident_ids:
                 iid = UUID(str(raw_id))
-                expected = ground_truths.get(str(iid))
+                key = str(iid)
+                expected = ground_truths.get(key)
+                raw_spec = case_specs.get(key)
                 evaluated = await evaluate_incident_case(
                     session,
                     iid,
                     expected_root_cause=expected,
+                    case_spec=raw_spec if isinstance(raw_spec, dict) else None,
+                    execution_track=run_track,
                     llm_provider=llm_provider,
                 )
                 row = EvalCaseResult(
                     run_id=eval_run.id,
                     incident_id=evaluated["incident_id"],
+                    case_id=evaluated.get("case_id"),
                     rule_score=evaluated["rule_score"],
                     judge_score=evaluated["judge_score"],
                     overall_score=evaluated["overall_score"],
+                    evaluation_status=evaluated.get("evaluation_status", "UNKNOWN"),
+                    judge_status=evaluated.get("judge_status", "UNKNOWN"),
+                    gate_status=evaluated.get("gate_status", "UNKNOWN"),
+                    case_spec=evaluated.get("case_spec") or {},
+                    l1_assertions=evaluated.get("l1_assertions") or {},
+                    l2_groundedness=evaluated.get("l2_groundedness") or {},
+                    l3_trajectory=evaluated.get("l3_trajectory") or {},
+                    usage_telemetry=evaluated.get("usage_telemetry") or {},
+                    l4_gate=evaluated.get("l4_gate") or {},
                     qcp_metrics=evaluated["qcp_metrics"],
                     failure_category=evaluated["failure_category"],
                     rule_breakdown=evaluated["rule_breakdown"],
@@ -885,6 +957,15 @@ async def _execute_eval_run(
             await session.flush()
             summary = _aggregate_summary(created_results)
             eval_run.summary_metrics = summary
+            statuses = {r.gate_status for r in created_results}
+            if "GATE_FAIL" in statuses:
+                eval_run.gate_status = "GATE_FAIL"
+            elif "EVALUATION_UNAVAILABLE" in statuses:
+                eval_run.gate_status = "EVALUATION_UNAVAILABLE"
+            elif statuses == {"GATE_PASS"}:
+                eval_run.gate_status = "GATE_PASS"
+            else:
+                eval_run.gate_status = "NOT_EVALUATED"
             eval_run.status = "COMPLETED"
             eval_run.completed_at = datetime.now(timezone.utc)
             await session.commit()

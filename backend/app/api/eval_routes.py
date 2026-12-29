@@ -24,8 +24,11 @@ class EvalRunCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     model_tag: str = Field(default="mock", min_length=1, max_length=128)
     prompt_version: str = Field(default="v1.0", min_length=1, max_length=64)
+    execution_track: str = Field(default="UNKNOWN", min_length=1, max_length=64)
+    dataset_version: str | None = Field(default=None, max_length=64)
     incident_ids: list[UUID] = Field(min_length=1)
     ground_truths: dict[str, str] = Field(default_factory=dict)
+    case_specs: dict[str, dict[str, Any]] = Field(default_factory=dict)
     execute_inline: bool = False
 
 
@@ -33,9 +36,19 @@ class EvalCaseResultOut(BaseModel):
     id: UUID
     run_id: UUID
     incident_id: UUID
+    case_id: str | None = None
     rule_score: float
-    judge_score: float
+    judge_score: float | None = None
     overall_score: float
+    evaluation_status: str = "UNKNOWN"
+    judge_status: str = "UNKNOWN"
+    gate_status: str = "UNKNOWN"
+    case_spec: dict[str, Any] = Field(default_factory=dict)
+    l1_assertions: dict[str, Any] = Field(default_factory=dict)
+    l2_groundedness: dict[str, Any] = Field(default_factory=dict)
+    l3_trajectory: dict[str, Any] = Field(default_factory=dict)
+    usage_telemetry: dict[str, Any] = Field(default_factory=dict)
+    l4_gate: dict[str, Any] = Field(default_factory=dict)
     qcp_metrics: dict[str, Any]
     failure_category: str
     rule_breakdown: dict[str, Any]
@@ -48,6 +61,10 @@ class EvalRunSummaryOut(BaseModel):
     name: str
     model_tag: str
     prompt_version: str
+    execution_track: str = "UNKNOWN"
+    dataset_version: str | None = None
+    gate_status: str = "UNKNOWN"
+    harness_summary: dict[str, Any] = Field(default_factory=dict)
     status: str
     incident_ids: list[str]
     summary_metrics: dict[str, Any]
@@ -88,9 +105,19 @@ def _serialize_case(row: EvalCaseResult) -> EvalCaseResultOut:
         id=row.id,
         run_id=row.run_id,
         incident_id=row.incident_id,
+        case_id=row.case_id,
         rule_score=row.rule_score,
         judge_score=row.judge_score,
         overall_score=row.overall_score,
+        evaluation_status=row.evaluation_status or "UNKNOWN",
+        judge_status=row.judge_status or "UNKNOWN",
+        gate_status=row.gate_status or "UNKNOWN",
+        case_spec=dict(row.case_spec or {}),
+        l1_assertions=dict(row.l1_assertions or {}),
+        l2_groundedness=dict(row.l2_groundedness or {}),
+        l3_trajectory=dict(row.l3_trajectory or {}),
+        usage_telemetry=dict(row.usage_telemetry or {}),
+        l4_gate=dict(row.l4_gate or {}),
         qcp_metrics=dict(row.qcp_metrics or {}),
         failure_category=row.failure_category,
         rule_breakdown=dict(row.rule_breakdown or {}),
@@ -105,6 +132,10 @@ def _serialize_run_summary(run: EvalRun) -> EvalRunSummaryOut:
         name=run.name,
         model_tag=run.model_tag,
         prompt_version=run.prompt_version,
+        execution_track=run.execution_track or "UNKNOWN",
+        dataset_version=run.dataset_version,
+        gate_status=run.gate_status or "UNKNOWN",
+        harness_summary=dict(run.harness_summary or {}),
         status=run.status,
         incident_ids=list(run.incident_ids or []),
         summary_metrics=dict(run.summary_metrics or {}),
@@ -127,15 +158,27 @@ async def create_eval_run(
 ) -> EvalRunDetailOut:
     session_factory = request.app.state.session_factory
     orchestrator = request.app.state.orchestrator
+    from app.eval.harness.schemas import EvalCaseSpec
+
+    validated_specs: dict[str, dict[str, Any]] = {}
+    for k, raw_spec in (payload.case_specs or {}).items():
+        spec_obj = EvalCaseSpec.model_validate(raw_spec)
+        validated_specs[str(k)] = spec_obj.model_dump(mode="json")
+
     async with session_factory() as session:
         run = EvalRun(
             name=payload.name,
             model_tag=payload.model_tag,
             prompt_version=payload.prompt_version,
+            execution_track=payload.execution_track,
+            dataset_version=payload.dataset_version,
             status="PENDING",
+            gate_status="UNKNOWN",
             incident_ids=[str(i) for i in payload.incident_ids],
             ground_truths=dict(payload.ground_truths or {}),
+            case_specs=validated_specs,
             summary_metrics={},
+            harness_summary={},
             created_by=actor.actor_id,
         )
         session.add(run)
