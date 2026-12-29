@@ -27,6 +27,7 @@ from app.redis_bus.events import RedisEventBus
 
 if TYPE_CHECKING:
     from app.agents.orchestrator import AIOpsOrchestrator
+    from app.skills.loader import SkillRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ class OutboxRelay:
         max_backoff_seconds: float = 5.0,
         max_retries: int = 5,
         heartbeat_file: str | Path | None = None,
+        skill_registry: SkillRegistry | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.redis_bus = redis_bus
@@ -58,12 +60,24 @@ class OutboxRelay:
         self.max_backoff_seconds = max_backoff_seconds
         self.max_retries = max(1, int(max_retries))
         self.heartbeat_file = Path(heartbeat_file) if heartbeat_file is not None else None
+        self.skill_registry = skill_registry
+        self._cached_skill_registry: SkillRegistry | None = None
         self.published_total = 0
         self.failed_attempts_total = 0
         self.dead_lettered_total = 0
         self._wakeup = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+
+    def _resolve_skill_registry(self) -> SkillRegistry:
+        if self.skill_registry is not None:
+            return self.skill_registry
+        if self._cached_skill_registry is None:
+            from app.config import get_settings
+            from app.skills.loader import SkillRegistry
+
+            self._cached_skill_registry = SkillRegistry(get_settings().skills_dir)
+        return self._cached_skill_registry
 
     def notify(self) -> None:
         self._wakeup.set()
@@ -102,6 +116,29 @@ class OutboxRelay:
                 ).scalars().all()
 
                 tracer = get_tracer("aiops.relay")
+                parent_incidents: dict[Any, Incident] = {}
+                allowlist = None
+                if rows:
+                    from app.copilot.redaction import (
+                        is_copilot_incident,
+                        load_trusted_routing_allowlist,
+                        project_copilot_outbox_payload,
+                    )
+
+                    inc_ids = list({r.incident_id for r in rows})
+                    parent_incidents = {
+                        inc.id: inc
+                        for inc in (
+                            await session.execute(select(Incident).where(Incident.id.in_(inc_ids)))
+                        )
+                        .scalars()
+                        .all()
+                    }
+                    if any(is_copilot_incident(inc) for inc in parent_incidents.values()):
+                        allowlist = await load_trusted_routing_allowlist(
+                            session, self._resolve_skill_registry()
+                        )
+
                 for row in rows:
                     parent_ctx = extract_trace_context(row.payload)
                     with tracer.start_as_current_span(
@@ -116,6 +153,14 @@ class OutboxRelay:
                         },
                     ):
                         enriched_payload = inject_trace_context(dict(row.payload or {}))
+                        parent_inc = parent_incidents.get(row.incident_id)
+                        if parent_inc is not None and is_copilot_incident(parent_inc):
+                            enriched_payload = project_copilot_outbox_payload(
+                                enriched_payload,
+                                event_type=row.event_type,
+                                is_copilot=True,
+                                allowlist=allowlist,
+                            )
                         try:
                             await self.redis_bus.publish_trace_event(
                                 row.incident_id, enriched_payload

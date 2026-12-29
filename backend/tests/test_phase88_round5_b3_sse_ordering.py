@@ -20,6 +20,7 @@ from uuid import uuid4
 import pytest
 
 from app.api.routes import stream_incident_events
+from app.auth.rbac import Actor, Role
 
 
 def _parse_sse_chunks(chunks: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -92,9 +93,9 @@ class _FakeSessionFactory:
                 return False
 
             async def execute(self, stmt):
-                # First call is `exists` check, subsequent calls are `Incident.status`
+                # First call is `Incident.team_id` scope check, subsequent calls are `Incident.status`
                 if factory.session_calls == 1:
-                    return _FakeScalarResult(factory.incident_id)
+                    return _FakeScalarResult("default-sre-team")
                 idx = min(factory.status_idx, len(factory.statuses) - 1)
                 factory.status_idx += 1
                 return _FakeScalarResult(factory.statuses[idx])
@@ -176,7 +177,12 @@ async def test_r5_b3_out_of_order_redis_publish_7_9_8_delivers_7_8_9_from_pg(mon
         ]
     )
     req = _make_fake_request(session_factory, redis_bus)
-    resp = await stream_incident_events(incident_id, req, after_id=0)
+    resp = await stream_incident_events(
+        incident_id,
+        req,
+        after_id=0,
+        actor=Actor(actor_id="sre-lead-01", role=Role.SRE_APPROVER, team_id="default-sre-team"),
+    )
 
     chunks: list[str] = []
     async for chunk in resp.body_iterator:
@@ -230,7 +236,12 @@ async def test_r5_b3_non_consecutive_global_ids_and_duplicates_delivered_cleanly
         ]
     )
     req = _make_fake_request(session_factory, redis_bus)
-    resp = await stream_incident_events(incident_id, req, after_id=0)
+    resp = await stream_incident_events(
+        incident_id,
+        req,
+        after_id=0,
+        actor=Actor(actor_id="sre-lead-01", role=Role.SRE_APPROVER, team_id="default-sre-team"),
+    )
 
     chunks: list[str] = []
     async for chunk in resp.body_iterator:
@@ -270,7 +281,12 @@ async def test_r5_b3_pg_backfill_failure_never_emits_false_complete(monkeypatch)
         ]
     )
     req = _make_fake_request(session_factory, redis_bus)
-    resp = await stream_incident_events(incident_id, req, after_id=0)
+    resp = await stream_incident_events(
+        incident_id,
+        req,
+        after_id=0,
+        actor=Actor(actor_id="sre-lead-01", role=Role.SRE_APPROVER, team_id="default-sre-team"),
+    )
 
     chunks: list[str] = []
     with pytest.raises(RuntimeError, match="simulated PG outage"):

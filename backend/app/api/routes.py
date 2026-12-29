@@ -48,6 +48,15 @@ from app.api.schemas import (
     DLQItemOut,
     DLQListResponse,
     DLQReplayResponse,
+    CopilotCapabilitiesOut,
+    CopilotConversationCreateRequest,
+    CopilotConversationDetailOut,
+    CopilotConversationSummaryOut,
+    CopilotMessageCreateRequest,
+    CopilotMessageOut,
+    CopilotOperationReconcileRequest,
+    CopilotOperationReconcileResponse,
+    CopilotTurnResponse,
     GuidanceConnectionOut,
     GuidanceDependencyStatus,
     HealthResponse,
@@ -549,6 +558,55 @@ async def get_skills(
     ]
 
 
+async def _load_routing_allowlist(request: Request, session: Any) -> Any:
+    from app.copilot.redaction import load_trusted_routing_allowlist
+
+    return await load_trusted_routing_allowlist(
+        session, getattr(request.app.state, "skill_registry", None)
+    )
+
+
+def _incident_validation_context(incident: Incident, allowlist: Any) -> dict[str, Any]:
+    from app.copilot.redaction import is_copilot_incident
+
+    return {
+        "is_copilot_incident": is_copilot_incident(incident),
+        "trusted_routing": allowlist,
+    }
+
+
+def _assert_incident_team_access(incident_team_id: str, actor: Actor) -> None:
+    """Enforce single-team shared Incident boundary (fail-closed HTTP 403 cross-team)."""
+    if incident_team_id != actor.team_id:
+        FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+        logger.warning(
+            "Cross-team access blocked: actor=%s actor_team=%s resource_team=%s",
+            actor.actor_id,
+            actor.team_id,
+            incident_team_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "CROSS_TEAM_ACCESS_DENIED",
+                "message": "Access denied: resource belongs to another team.",
+            },
+        )
+
+
+async def _ensure_incident_team_or_404(
+    session_factory: Any, incident_id: UUID, actor: Actor
+) -> str:
+    async with session_factory() as session:
+        team_id = (
+            await session.execute(select(Incident.team_id).where(Incident.id == incident_id))
+        ).scalar_one_or_none()
+    if team_id is None:
+        raise HTTPException(status_code=404, detail="Incident not found")
+    _assert_incident_team_access(str(team_id), actor)
+    return str(team_id)
+
+
 @router.post("/incidents/inject", response_model=IncidentSummaryOut, status_code=status.HTTP_201_CREATED)
 async def inject_incident(
     body: InjectIncidentRequest,
@@ -572,6 +630,7 @@ async def inject_incident(
         service_name=body.service_name,
         alert_payload=body.alert_payload,
         idempotency_key=body.idempotency_key,
+        team_id=actor.team_id,
     )
     return IncidentSummaryOut.model_validate(incident)
 
@@ -622,6 +681,7 @@ async def confirm_nl_incident_intent(
         suggested_skill=body.suggested_skill,
         severity=body.severity,
         parsed_summary=body.parsed_summary,
+        team_id=actor.team_id,
     )
     return IncidentSummaryOut.model_validate(incident)
 
@@ -833,9 +893,18 @@ async def get_incidents(
 
     async with request.app.state.session_factory() as session:
         rows = await list_incidents(
-            session, fault_type=fault_type, blackboard_contains=parsed_bb
+            session,
+            fault_type=fault_type,
+            blackboard_contains=parsed_bb,
+            team_id=actor.team_id,
         )
-    return [IncidentSummaryOut.model_validate(r) for r in rows]
+        allowlist = await _load_routing_allowlist(request, session)
+    return [
+        IncidentSummaryOut.model_validate(
+            r, context=_incident_validation_context(r, allowlist)
+        )
+        for r in rows
+    ]
 
 
 _INCIDENT_SORT_COLUMNS = {
@@ -858,7 +927,7 @@ async def get_incidents_paged(
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
     _actor: Actor = Depends(require_authenticated),
 ) -> PaginatedResponse[IncidentSummaryOut]:
-    stmt = select(Incident)
+    stmt = select(Incident).where(Incident.team_id == _actor.team_id)
     if status_filter and status_filter.strip():
         stmt = stmt.where(Incident.status == status_filter.strip())
     if fault_type and fault_type.strip():
@@ -883,8 +952,14 @@ async def get_incidents_paged(
         rows, total, total_pages = await paginate_query(
             session, stmt, page=page, page_size=page_size
         )
+        allowlist = await _load_routing_allowlist(request, session)
     return PaginatedResponse(
-        items=[IncidentSummaryOut.model_validate(r) for r in rows],
+        items=[
+            IncidentSummaryOut.model_validate(
+                r, context=_incident_validation_context(r, allowlist)
+            )
+            for r in rows
+        ],
         total=total,
         page=page,
         page_size=page_size,
@@ -903,7 +978,13 @@ async def get_traces_paged(
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
     _actor: Actor = Depends(require_authenticated),
 ) -> PaginatedResponse[TraceEventOut]:
-    stmt = select(TraceEvent)
+    from app.copilot.redaction import is_copilot_incident
+
+    stmt = (
+        select(TraceEvent)
+        .join(Incident, Incident.id == TraceEvent.incident_id)
+        .where(Incident.team_id == _actor.team_id)
+    )
     if incident_id is not None:
         stmt = stmt.where(TraceEvent.incident_id == incident_id)
     if event_type and event_type.strip():
@@ -927,8 +1008,25 @@ async def get_traces_paged(
         rows, total, total_pages = await paginate_query(
             session, stmt, page=page, page_size=page_size
         )
+        parent_map: dict[UUID, bool] = {}
+        if rows:
+            inc_ids = list({r.incident_id for r in rows})
+            incs = (
+                await session.execute(select(Incident).where(Incident.id.in_(inc_ids)))
+            ).scalars().all()
+            parent_map = {inc.id: is_copilot_incident(inc) for inc in incs}
+        allowlist = await _load_routing_allowlist(request, session)
     return PaginatedResponse(
-        items=[TraceEventOut.model_validate(r) for r in rows],
+        items=[
+            TraceEventOut.model_validate(
+                r,
+                context={
+                    "is_copilot_incident": parent_map.get(r.incident_id, False),
+                    "trusted_routing": allowlist,
+                },
+            )
+            for r in rows
+        ],
         total=total,
         page=page,
         page_size=page_size,
@@ -944,9 +1042,13 @@ async def get_incident_detail(
 ) -> IncidentDetailOut:
     async with request.app.state.session_factory() as session:
         incident = await get_incident_full(session, incident_id)
-    if incident is None:
-        raise HTTPException(status_code=404, detail="Incident not found")
-    return IncidentDetailOut.model_validate(incident)
+        if incident is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
+        _assert_incident_team_access(incident.team_id, actor)
+        allowlist = await _load_routing_allowlist(request, session)
+    return IncidentDetailOut.model_validate(
+        incident, context=_incident_validation_context(incident, allowlist)
+    )
 
 
 @router.get("/incidents/{incident_id}/traces", response_model=list[TraceEventOut])
@@ -956,14 +1058,18 @@ async def get_incident_traces(
     after_id: int = Query(default=0, ge=0),
     actor: Actor = Depends(require_authenticated),
 ) -> list[TraceEventOut]:
+    from app.copilot.redaction import is_copilot_incident
+
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     async with request.app.state.session_factory() as session:
-        exists = (
-            await session.execute(select(Incident.id).where(Incident.id == incident_id))
-        ).scalar_one_or_none()
-        if exists is None:
-            raise HTTPException(status_code=404, detail="Incident not found")
+        parent_inc = (
+            await session.execute(select(Incident).where(Incident.id == incident_id))
+        ).scalar_one()
+        is_cop = is_copilot_incident(parent_inc)
+        allowlist = await _load_routing_allowlist(request, session)
         traces = await list_trace_events(session, incident_id, after_id=after_id)
-    return [TraceEventOut.model_validate(t) for t in traces]
+    ctx = {"is_copilot_incident": is_cop, "trusted_routing": allowlist}
+    return [TraceEventOut.model_validate(t, context=ctx) for t in traces]
 
 
 @router.get("/incidents/{incident_id}/events")
@@ -976,18 +1082,15 @@ async def stream_incident_events(
     session_factory = request.app.state.session_factory
     redis_bus = request.app.state.redis_bus
 
-    async with session_factory() as session:
-        exists = (
-            await session.execute(select(Incident.id).where(Incident.id == incident_id))
-        ).scalar_one_or_none()
-        if exists is None:
-            raise HTTPException(status_code=404, detail="Incident not found")
+    await _ensure_incident_team_or_404(session_factory, incident_id, actor)
 
     header_last_id = request.headers.get("last-event-id")
     parsed_header_id = int(header_last_id) if header_last_id and header_last_id.isdigit() else 0
     resume_after_id = max(after_id, parsed_header_id)
 
     async def event_generator():
+        from app.copilot.redaction import is_copilot_incident, project_copilot_trace_fields
+
         stream_key = incident_events_stream(incident_id)
         group_name = f"cg:sse:{uuid4().hex}"
         consumer_name = "sse-1"
@@ -995,25 +1098,47 @@ async def stream_incident_events(
         await redis_bus.ensure_consumer_group(stream_key, group_name, start_id="0")
         last_sent_id = resume_after_id
 
+        def _serialize_projected(ev: TraceEvent, is_cop: bool, allowlist: Any) -> dict[str, Any]:
+            raw = serialize_trace_event(ev)
+            if is_cop:
+                safe_sum, safe_pl = project_copilot_trace_fields(
+                    event_type=ev.event_type,
+                    summary=ev.summary,
+                    payload=ev.payload,
+                    is_copilot=True,
+                    allowlist=allowlist,
+                )
+                raw["summary"] = safe_sum
+                raw["payload"] = safe_pl
+            return raw
+
+        is_cop_stream = False
+        allowlist_stream: Any = None
+
         async def _backfill_missed_pg_traces() -> list[tuple[int, dict[str, Any]]]:
             """Authoritative PostgreSQL backfill before emitting terminal `complete`.
             Propagates DB exceptions so `complete` is NEVER falsely emitted on PG failure.
             """
             async with session_factory() as pg_sess:
                 missed = await list_trace_events(pg_sess, incident_id, after_id=last_sent_id)
-            return [(ev.id, serialize_trace_event(ev)) for ev in missed]
+            return [(ev.id, _serialize_projected(ev, is_cop_stream, allowlist_stream)) for ev in missed]
 
         try:
             async with session_factory() as session:
-                history = await list_trace_events(session, incident_id, after_id=resume_after_id)
-                current_status = (
-                    await session.execute(
-                        select(Incident.status).where(Incident.id == incident_id)
-                    )
+                parent_inc = (
+                    await session.execute(select(Incident).where(Incident.id == incident_id))
                 ).scalar_one()
+                if isinstance(parent_inc, str):
+                    current_status = parent_inc
+                else:
+                    is_cop_stream = is_copilot_incident(parent_inc)
+                    if is_cop_stream:
+                        allowlist_stream = await _load_routing_allowlist(request, session)
+                    current_status = parent_inc.status
+                history = await list_trace_events(session, incident_id, after_id=resume_after_id)
 
             for ev in history:
-                payload = serialize_trace_event(ev)
+                payload = _serialize_projected(ev, is_cop_stream, allowlist_stream)
                 last_sent_id = max(last_sent_id, ev.id)
                 yield f"id: {ev.id}\nevent: trace\ndata: {json.dumps(payload)}\n\n"
 
@@ -1134,6 +1259,7 @@ async def approve_incident(
     actor: Actor = Depends(require_sre_approver),
 ) -> IncidentDetailOut:
     orch = _get_orchestrator(request)
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     try:
         incident = await orch.approve_remediation(
             incident_id,
@@ -1165,7 +1291,11 @@ async def approve_incident(
         ) from exc
     except ConflictStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return IncidentDetailOut.model_validate(incident)
+    async with request.app.state.session_factory() as session:
+        allowlist = await _load_routing_allowlist(request, session)
+    return IncidentDetailOut.model_validate(
+        incident, context=_incident_validation_context(incident, allowlist)
+    )
 
 
 @router.post("/incidents/{incident_id}/reject", response_model=IncidentDetailOut)
@@ -1176,6 +1306,7 @@ async def reject_incident(
     actor: Actor = Depends(require_sre_approver),
 ) -> IncidentDetailOut:
     orch = _get_orchestrator(request)
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     try:
         incident = await orch.reject_remediation(
             incident_id,
@@ -1207,7 +1338,11 @@ async def reject_incident(
         ) from exc
     except ConflictStateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return IncidentDetailOut.model_validate(incident)
+    async with request.app.state.session_factory() as session:
+        allowlist = await _load_routing_allowlist(request, session)
+    return IncidentDetailOut.model_validate(
+        incident, context=_incident_validation_context(incident, allowlist)
+    )
 
 
 @router.post("/incidents/{incident_id}/execute", response_model=IncidentDetailOut)
@@ -1217,6 +1352,7 @@ async def execute_incident_remediation(
     actor: Actor = Depends(require_sre_approver),
 ) -> IncidentDetailOut:
     orch = _get_orchestrator(request)
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     try:
         incident = await orch.execute_remediation_direct(
             incident_id,
@@ -1254,7 +1390,11 @@ async def execute_incident_remediation(
                 "trace_event_id": exc.trace_event.id,
             },
         ) from exc
-    return IncidentDetailOut.model_validate(incident)
+    async with request.app.state.session_factory() as session:
+        allowlist = await _load_routing_allowlist(request, session)
+    return IncidentDetailOut.model_validate(
+        incident, context=_incident_validation_context(incident, allowlist)
+    )
 
 
 @router.get("/trajectories", response_model=list[TrajectoryOut])
@@ -1263,7 +1403,7 @@ async def get_trajectories(
     actor: Actor = Depends(require_authenticated),
 ) -> list[TrajectoryOut]:
     async with request.app.state.session_factory() as session:
-        rows = await list_trajectories(session)
+        rows = await list_trajectories(session, team_id=actor.team_id)
     return [TrajectoryOut.model_validate(r) for r in rows]
 
 
@@ -1273,6 +1413,7 @@ async def get_trajectory(
     request: Request,
     actor: Actor = Depends(require_authenticated),
 ) -> TrajectoryOut:
+    await _ensure_incident_team_or_404(request.app.state.session_factory, incident_id, actor)
     async with request.app.state.session_factory() as session:
         row = await get_trajectory_by_incident(session, incident_id)
     if row is None:
@@ -1294,6 +1435,7 @@ async def get_incident_observability(
         ).scalar_one_or_none()
     if incident is None:
         raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+    _assert_incident_team_access(incident.team_id, actor)
 
     trace_ctx = (incident.blackboard or {}).get("_trace_context")
     traceparent = trace_ctx.get("traceparent") if isinstance(trace_ctx, dict) else None
@@ -1344,6 +1486,43 @@ async def get_incident_observability(
 
 
 _SIDE_EFFECT_OUTCOMES = {"VERIFIED", "SIMULATED", "EXECUTED"}
+_DLQ_NOT_FOUND_DETAIL = "DLQ item not found"
+
+
+def _classify_dlq_ownership(
+    *,
+    item_type: str,
+    item_incident_id: UUID,
+    incident: Incident | None,
+    actor: Actor,
+    trace_event: TraceEvent | None = None,
+    embedded_payloads: tuple[dict[str, Any] | None, ...] = (),
+) -> str:
+    """Classify DLQ record ownership strictly (Fail-Closed).
+
+    Returns one of: "authorized", "cross_team", or "anomalous".
+    Never raises so list endpoints can quarantine/report anomalous rows
+    without masking them via INNER JOIN filters.
+    """
+    actor_team = (actor.team_id or "").strip()
+    if not actor_team:
+        return "anomalous"
+    if incident is None:
+        return "anomalous"
+    inc_team = (incident.team_id or "").strip()
+    if not inc_team:
+        return "anomalous"
+    if item_type == "outbox":
+        if trace_event is None or trace_event.incident_id != item_incident_id:
+            return "anomalous"
+    for payload in (*embedded_payloads, incident.alert_payload):
+        if isinstance(payload, dict) and "team_id" in payload and payload["team_id"] is not None:
+            p_team = str(payload["team_id"]).strip()
+            if not p_team or p_team != inc_team:
+                return "anomalous"
+    if inc_team != actor_team:
+        return "cross_team"
+    return "authorized"
 
 
 @router.get("/reliability/dlq", response_model=DLQListResponse)
@@ -1354,18 +1533,49 @@ async def list_dlq_items(
     offset: int = Query(default=0, ge=0),
     actor: Actor = Depends(require_sre_approver),
 ) -> DLQListResponse:
-    """List DEAD_LETTER outbox events and failed/dead-lettered agent tasks (SRE_APPROVER only)."""
+    """List team-scoped DEAD_LETTER outbox events and agent tasks (SRE_APPROVER only).
+
+    Uses LEFT OUTER JOIN so orphan or broken-ownership records are explicitly
+    detected, quarantined (Fail-Closed), and counted rather than silently masked.
+    """
+    from app.copilot.redaction import is_copilot_incident, redact_copilot_dlq_error
+
     items: list[DLQItemOut] = []
+    quarantined_orphan_count = 0
     async with request.app.state.session_factory() as session:
+        allowlist = await _load_routing_allowlist(request, session)
         if item_type in {"all", "outbox"}:
             outbox_rows = (
                 await session.execute(
-                    select(OutboxEvent)
+                    select(OutboxEvent, Incident, TraceEvent)
+                    .outerjoin(Incident, Incident.id == OutboxEvent.incident_id)
+                    .outerjoin(TraceEvent, TraceEvent.id == OutboxEvent.trace_event_id)
                     .where(OutboxEvent.status == "DEAD_LETTER")
                     .order_by(OutboxEvent.dead_lettered_at.desc().nullslast(), OutboxEvent.id.desc())
                 )
-            ).scalars().all()
-            for row in outbox_rows:
+            ).all()
+            for row, inc, tr in outbox_rows:
+                cls = _classify_dlq_ownership(
+                    item_type="outbox",
+                    item_incident_id=row.incident_id,
+                    incident=inc,
+                    actor=actor,
+                    trace_event=tr,
+                    embedded_payloads=(row.payload, tr.payload if tr is not None else None),
+                )
+                if cls == "anomalous":
+                    quarantined_orphan_count += 1
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Quarantined anomalous outbox DLQ item=%s incident=%s actor=%s",
+                        row.id,
+                        row.incident_id,
+                        actor.actor_id,
+                    )
+                    continue
+                if cls != "authorized":
+                    continue
+                is_cop = is_copilot_incident(inc)
                 items.append(
                     DLQItemOut(
                         item_type="outbox",
@@ -1375,8 +1585,8 @@ async def list_dlq_items(
                         event_or_role=row.event_type,
                         action_type="OUTBOX_RELAY",
                         retry_count=row.retry_count,
-                        last_error=row.last_error,
-                        dead_letter_reason=row.dead_letter_reason,
+                        last_error=redact_copilot_dlq_error(row.last_error, is_copilot=is_cop, allowlist=allowlist),
+                        dead_letter_reason=redact_copilot_dlq_error(row.dead_letter_reason, is_copilot=is_cop, allowlist=allowlist),
                         dead_lettered_at=row.dead_lettered_at,
                         created_at=row.created_at,
                     )
@@ -1385,15 +1595,36 @@ async def list_dlq_items(
         if item_type in {"all", "task"}:
             task_rows = (
                 await session.execute(
-                    select(AgentTask)
+                    select(AgentTask, Incident)
+                    .outerjoin(Incident, Incident.id == AgentTask.incident_id)
                     .where(
                         (AgentTask.status == "DEAD_LETTER")
                         | (AgentTask.dead_lettered_at.is_not(None))
                     )
                     .order_by(AgentTask.dead_lettered_at.desc().nullslast(), AgentTask.created_at.desc())
                 )
-            ).scalars().all()
-            for t in task_rows:
+            ).all()
+            for t, inc in task_rows:
+                cls = _classify_dlq_ownership(
+                    item_type="task",
+                    item_incident_id=t.incident_id,
+                    incident=inc,
+                    actor=actor,
+                    embedded_payloads=(t.input_payload, t.output_payload),
+                )
+                if cls == "anomalous":
+                    quarantined_orphan_count += 1
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Quarantined anomalous task DLQ item=%s incident=%s actor=%s",
+                        t.id,
+                        t.incident_id,
+                        actor.actor_id,
+                    )
+                    continue
+                if cls != "authorized":
+                    continue
+                is_cop = is_copilot_incident(inc)
                 items.append(
                     DLQItemOut(
                         item_type="task",
@@ -1403,8 +1634,8 @@ async def list_dlq_items(
                         event_or_role=t.agent_role,
                         action_type=t.action_type,
                         retry_count=t.attempt_count,
-                        last_error=t.error_message,
-                        dead_letter_reason=t.dead_letter_reason,
+                        last_error=redact_copilot_dlq_error(t.error_message, is_copilot=is_cop, allowlist=allowlist),
+                        dead_letter_reason=redact_copilot_dlq_error(t.dead_letter_reason, is_copilot=is_cop, allowlist=allowlist),
                         dead_lettered_at=t.dead_lettered_at,
                         created_at=t.created_at,
                     )
@@ -1416,7 +1647,120 @@ async def list_dlq_items(
     )
     total = len(items)
     sliced = items[offset : offset + limit]
-    return DLQListResponse(total=total, limit=limit, offset=offset, items=sliced)
+    return DLQListResponse(
+        total=total,
+        limit=limit,
+        offset=offset,
+        quarantined_orphan_count=quarantined_orphan_count,
+        items=sliced,
+    )
+
+
+@router.get("/reliability/dlq/{item_type}/{item_id}", response_model=DLQItemOut)
+async def get_dlq_item(
+    item_type: str,
+    item_id: str,
+    request: Request,
+    actor: Actor = Depends(require_sre_approver),
+) -> DLQItemOut:
+    """Fetch a single team-scoped DLQ item detail (uniform 404 anti-enumeration)."""
+    if item_type not in {"outbox", "task"}:
+        raise HTTPException(status_code=400, detail="item_type must be 'outbox' or 'task'")
+
+    from app.copilot.redaction import is_copilot_incident, redact_copilot_dlq_error
+
+    async with request.app.state.session_factory() as session:
+        allowlist = await _load_routing_allowlist(request, session)
+        if item_type == "outbox":
+            try:
+                outbox_pk = int(item_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid outbox item_id") from exc
+            row_pair = (
+                await session.execute(
+                    select(OutboxEvent, Incident, TraceEvent)
+                    .outerjoin(Incident, Incident.id == OutboxEvent.incident_id)
+                    .outerjoin(TraceEvent, TraceEvent.id == OutboxEvent.trace_event_id)
+                    .where(OutboxEvent.id == outbox_pk)
+                )
+            ).first()
+            if row_pair is None:
+                raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+            row, inc, tr = row_pair
+            cls = _classify_dlq_ownership(
+                item_type="outbox",
+                item_incident_id=row.incident_id,
+                incident=inc,
+                actor=actor,
+                trace_event=tr,
+                embedded_payloads=(row.payload, tr.payload if tr is not None else None),
+            )
+            if cls == "anomalous":
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                logger.warning("Blocked anomalous outbox DLQ detail item=%s actor=%s", item_id, actor.actor_id)
+                raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+            if cls != "authorized" or row.status != "DEAD_LETTER":
+                if cls == "cross_team":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+                raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+            is_cop = is_copilot_incident(inc)
+            return DLQItemOut(
+                item_type="outbox",
+                item_id=str(row.id),
+                incident_id=row.incident_id,
+                status=row.status,
+                event_or_role=row.event_type,
+                action_type="OUTBOX_RELAY",
+                retry_count=row.retry_count,
+                last_error=redact_copilot_dlq_error(row.last_error, is_copilot=is_cop, allowlist=allowlist),
+                dead_letter_reason=redact_copilot_dlq_error(row.dead_letter_reason, is_copilot=is_cop, allowlist=allowlist),
+                dead_lettered_at=row.dead_lettered_at,
+                created_at=row.created_at,
+            )
+
+        try:
+            task_pk = UUID(item_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid task UUID item_id") from exc
+        row_pair = (
+            await session.execute(
+                select(AgentTask, Incident)
+                .outerjoin(Incident, Incident.id == AgentTask.incident_id)
+                .where(AgentTask.id == task_pk)
+            )
+        ).first()
+        if row_pair is None:
+            raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+        t, inc = row_pair
+        cls = _classify_dlq_ownership(
+            item_type="task",
+            item_incident_id=t.incident_id,
+            incident=inc,
+            actor=actor,
+            embedded_payloads=(t.input_payload, t.output_payload),
+        )
+        if cls == "anomalous":
+            FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+            logger.warning("Blocked anomalous task DLQ detail item=%s actor=%s", item_id, actor.actor_id)
+            raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+        if cls != "authorized" or (t.status != "DEAD_LETTER" and t.dead_lettered_at is None):
+            if cls == "cross_team":
+                FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+            raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+        is_cop = is_copilot_incident(inc)
+        return DLQItemOut(
+            item_type="task",
+            item_id=str(t.id),
+            incident_id=t.incident_id,
+            status=t.status,
+            event_or_role=t.agent_role,
+            action_type=t.action_type,
+            retry_count=t.attempt_count,
+            last_error=redact_copilot_dlq_error(t.error_message, is_copilot=is_cop, allowlist=allowlist),
+            dead_letter_reason=redact_copilot_dlq_error(t.dead_letter_reason, is_copilot=is_cop, allowlist=allowlist),
+            dead_lettered_at=t.dead_lettered_at,
+            created_at=t.created_at,
+        )
 
 
 @router.post("/reliability/dlq/{item_type}/{item_id}/replay", response_model=DLQReplayResponse)
@@ -1426,7 +1770,7 @@ async def replay_dlq_item(
     request: Request,
     actor: Actor = Depends(require_sre_approver),
 ) -> DLQReplayResponse:
-    """Safely replay a DEAD_LETTER outbox event or task (Fail-Closed if side effects exist)."""
+    """Safely replay a team-scoped DEAD_LETTER outbox event or task (uniform 404 anti-enumeration, Fail-Closed)."""
     if item_type not in {"outbox", "task"}:
         raise HTTPException(status_code=400, detail="item_type must be 'outbox' or 'task'")
 
@@ -1450,19 +1794,57 @@ async def replay_dlq_item(
                     )
                 ).scalar_one_or_none()
                 if outbox_row is None:
-                    raise HTTPException(status_code=404, detail=f"Outbox DLQ item {item_id} not found")
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+
+                incident_id = outbox_row.incident_id
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+                trace_row = (
+                    await session.execute(
+                        select(TraceEvent).where(TraceEvent.id == outbox_row.trace_event_id)
+                    )
+                ).scalar_one_or_none()
+
+                cls = _classify_dlq_ownership(
+                    item_type="outbox",
+                    item_incident_id=incident_id,
+                    incident=incident,
+                    actor=actor,
+                    trace_event=trace_row,
+                    embedded_payloads=(
+                        outbox_row.payload,
+                        trace_row.payload if trace_row is not None else None,
+                    ),
+                )
+                if cls == "anomalous":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Security audit: blocked anomalous outbox DLQ replay item=%s incident=%s actor=%s",
+                        item_id,
+                        incident_id,
+                        actor.actor_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                if cls != "authorized":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+                    logger.warning(
+                        "Security audit: blocked cross-team outbox DLQ replay item=%s actor=%s team=%s",
+                        item_id,
+                        actor.actor_id,
+                        actor.team_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                assert incident is not None
+
                 if outbox_row.status != "DEAD_LETTER":
                     raise HTTPException(
                         status_code=409,
                         detail=f"Outbox item {item_id} is in status={outbox_row.status}, not DEAD_LETTER",
                     )
-                incident_id = outbox_row.incident_id
                 replayed_incident_id = incident_id
-                incident = (
-                    await session.execute(
-                        select(Incident).where(Incident.id == incident_id).with_for_update()
-                    )
-                ).scalar_one()
                 approval = (
                     await session.execute(
                         select(RemediationApproval).where(
@@ -1538,20 +1920,49 @@ async def replay_dlq_item(
                     )
                 ).scalar_one_or_none()
                 if task_row is None:
-                    raise HTTPException(status_code=404, detail=f"Task DLQ item {item_id} not found")
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+
+                incident_id = task_row.incident_id
+                incident = (
+                    await session.execute(
+                        select(Incident).where(Incident.id == incident_id).with_for_update()
+                    )
+                ).scalar_one_or_none()
+
+                cls = _classify_dlq_ownership(
+                    item_type="task",
+                    item_incident_id=incident_id,
+                    incident=incident,
+                    actor=actor,
+                    embedded_payloads=(task_row.input_payload, task_row.output_payload),
+                )
+                if cls == "anomalous":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="DLQ_ORPHAN_OR_BROKEN_OWNERSHIP").inc()
+                    logger.warning(
+                        "Security audit: blocked anomalous task DLQ replay item=%s incident=%s actor=%s",
+                        item_id,
+                        incident_id,
+                        actor.actor_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                if cls != "authorized":
+                    FAIL_CLOSED_BLOCKS_TOTAL.labels(reason="CROSS_TEAM_ACCESS_DENIED").inc()
+                    logger.warning(
+                        "Security audit: blocked cross-team task DLQ replay item=%s actor=%s team=%s",
+                        item_id,
+                        actor.actor_id,
+                        actor.team_id,
+                    )
+                    raise HTTPException(status_code=404, detail=_DLQ_NOT_FOUND_DETAIL)
+                assert incident is not None
+
                 if task_row.status != "DEAD_LETTER" and task_row.dead_lettered_at is None:
                     raise HTTPException(
                         status_code=409,
                         detail=f"Task {item_id} is in status={task_row.status}, not dead-lettered",
                     )
 
-                incident_id = task_row.incident_id
                 replayed_incident_id = incident_id
-                incident = (
-                    await session.execute(
-                        select(Incident).where(Incident.id == incident_id).with_for_update()
-                    )
-                ).scalar_one()
                 approval = (
                     await session.execute(
                         select(RemediationApproval).where(
@@ -1672,4 +2083,393 @@ async def replay_dlq_item(
         incident_id=replayed_incident_id,
         replayed_by=actor.actor_id,
         new_status=new_status,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 9.0 Stage 1: Interactive AIOps Copilot Endpoints (Read-Only MVP)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/copilot/capabilities", response_model=CopilotCapabilitiesOut)
+async def get_copilot_capabilities_endpoint(
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotCapabilitiesOut:
+    from app.copilot.service import get_copilot_capabilities
+
+    orch = _get_orchestrator(request)
+    data = get_copilot_capabilities(
+        request.app.state.skill_registry,
+        orch.tool_registry,
+        request.app.state.settings,
+    )
+    return CopilotCapabilitiesOut(**data)
+
+
+@router.post(
+    "/copilot/conversations",
+    response_model=CopilotConversationSummaryOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_copilot_conversation_endpoint(
+    body: CopilotConversationCreateRequest,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotConversationSummaryOut:
+    from app.copilot.service import (
+        CopilotIdempotencyValidationError,
+        CopilotOperationConflictError,
+        create_conversation,
+        resolve_idempotency_key,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        create_key = resolve_idempotency_key(
+            body.idempotency_key,
+            request.headers.get("idempotency-key"),
+            field_name="idempotency_key",
+        )
+        conv = await create_conversation(
+            orch.session_factory,
+            actor,
+            title=body.title,
+            creation_idempotency_key=create_key,
+        )
+    except CopilotIdempotencyValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except CopilotOperationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    return CopilotConversationSummaryOut.model_validate(conv)
+
+
+@router.get("/copilot/conversations", response_model=list[CopilotConversationSummaryOut])
+async def list_copilot_conversations_endpoint(
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> list[CopilotConversationSummaryOut]:
+    from app.copilot.service import list_conversations
+
+    orch = _get_orchestrator(request)
+    convs = await list_conversations(orch.session_factory, actor)
+    return [CopilotConversationSummaryOut.model_validate(c) for c in convs]
+
+
+@router.get(
+    "/copilot/conversations/{conversation_id}",
+    response_model=CopilotConversationDetailOut,
+)
+async def get_copilot_conversation_endpoint(
+    conversation_id: UUID,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotConversationDetailOut:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotNotFoundError,
+        CopilotOwnershipIntegrityError,
+        get_conversation_detail,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        conv, incident, latest_msg_id, latest_trace_id = await get_conversation_detail(
+            orch.session_factory, conversation_id, actor
+        )
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotOwnershipIntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+
+    allowlist = None
+    if incident is not None:
+        async with request.app.state.session_factory() as session:
+            allowlist = await _load_routing_allowlist(request, session)
+    return CopilotConversationDetailOut(
+        **CopilotConversationSummaryOut.model_validate(conv).model_dump(),
+        pending_context=dict(conv.pending_context or {}),
+        messages=[CopilotMessageOut.model_validate(m) for m in (conv.messages or [])],
+        incident=(
+            IncidentDetailOut.model_validate(
+                incident, context=_incident_validation_context(incident, allowlist)
+            )
+            if incident is not None
+            else None
+        ),
+        conversation_version=int(conv.version or 1),
+        latest_message_id=latest_msg_id,
+        latest_trace_id=latest_trace_id,
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/messages",
+    response_model=CopilotTurnResponse,
+)
+async def post_copilot_message_endpoint(
+    conversation_id: UUID,
+    body: CopilotMessageCreateRequest,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotTurnResponse:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotIdempotencyValidationError,
+        CopilotNotFoundError,
+        CopilotOperationConflictError,
+        CopilotOwnershipIntegrityError,
+        handle_user_message,
+        resolve_idempotency_key,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        op_id = resolve_idempotency_key(
+            body.operation_id,
+            request.headers.get("idempotency-key"),
+        )
+    except CopilotIdempotencyValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    peers = await list_a2a_peers(request, actor)
+    available_peers = [
+        {"base_url": p.base_url, "card": p.card}
+        for p in peers
+        if p.enabled and p.card is not None
+    ]
+    try:
+        conv, user_msg, asst_msg, incident, effective_op_id, op_status, is_replay = (
+            await handle_user_message(
+                orch=orch,
+                skill_registry=request.app.state.skill_registry,
+                settings=request.app.state.settings,
+                conversation_id=conversation_id,
+                actor=actor,
+                content=body.content,
+                available_peers=available_peers,
+                operation_id=op_id,
+            )
+        )
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotOwnershipIntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+    except CopilotOperationConflictError as exc:
+        headers = (
+            {"Retry-After": "1"}
+            if exc.code in {"OPERATION_IN_PROGRESS", "CONVERSATION_TURN_IN_PROGRESS"}
+            else None
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": exc.message},
+            headers=headers,
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+    allowlist = None
+    if incident is not None:
+        async with request.app.state.session_factory() as session:
+            allowlist = await _load_routing_allowlist(request, session)
+    return CopilotTurnResponse(
+        conversation=CopilotConversationSummaryOut.model_validate(conv),
+        user_message=CopilotMessageOut.model_validate(user_msg),
+        assistant_message=CopilotMessageOut.model_validate(asst_msg),
+        incident=(
+            IncidentSummaryOut.model_validate(
+                incident, context=_incident_validation_context(incident, allowlist)
+            )
+            if incident is not None
+            else None
+        ),
+        operation_id=effective_op_id,
+        operation_status=op_status,
+        idempotent_replay=is_replay,
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/sync",
+    response_model=CopilotConversationDetailOut,
+)
+async def sync_copilot_conversation_endpoint(
+    conversation_id: UUID,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotConversationDetailOut:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotNotFoundError,
+        CopilotOwnershipIntegrityError,
+        sync_conversation_with_incident,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        conv, incident, latest_msg_id, latest_trace_id = await sync_conversation_with_incident(
+            orch.session_factory, conversation_id, actor
+        )
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotOwnershipIntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+
+    allowlist = None
+    if incident is not None:
+        async with request.app.state.session_factory() as session:
+            allowlist = await _load_routing_allowlist(request, session)
+    return CopilotConversationDetailOut(
+        **CopilotConversationSummaryOut.model_validate(conv).model_dump(),
+        pending_context=dict(conv.pending_context or {}),
+        messages=[CopilotMessageOut.model_validate(m) for m in (conv.messages or [])],
+        incident=(
+            IncidentDetailOut.model_validate(
+                incident, context=_incident_validation_context(incident, allowlist)
+            )
+            if incident is not None
+            else None
+        ),
+        conversation_version=int(conv.version or 1),
+        latest_message_id=latest_msg_id,
+        latest_trace_id=latest_trace_id,
+    )
+
+
+async def _handle_reconcile_copilot_operation(
+    conversation_id: UUID,
+    operation_id: str,
+    request: Request,
+    actor: Actor,
+) -> CopilotOperationReconcileResponse:
+    from app.copilot.service import (
+        CopilotAccessDeniedError,
+        CopilotIdempotencyValidationError,
+        CopilotNotFoundError,
+        CopilotOperationConflictError,
+        CopilotOwnershipIntegrityError,
+        reconcile_operation,
+    )
+
+    orch = _get_orchestrator(request)
+    try:
+        (
+            op_status,
+            reconciled_action,
+            safe_to_retry,
+            conv,
+            user_msg,
+            asst_msg,
+            incident,
+        ) = await reconcile_operation(
+            orch=orch,
+            conversation_id=conversation_id,
+            operation_id=operation_id,
+            actor=actor,
+        )
+    except CopilotIdempotencyValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    except CopilotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except CopilotOwnershipIntegrityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": exc.code, "message": str(exc)},
+        ) from exc
+    except CopilotAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "COPILOT_ACCESS_DENIED", "message": str(exc)},
+        ) from exc
+    except CopilotOperationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+    allowlist = None
+    if incident is not None:
+        async with request.app.state.session_factory() as session:
+            allowlist = await _load_routing_allowlist(request, session)
+    return CopilotOperationReconcileResponse(
+        operation_id=operation_id,
+        operation_status=op_status,
+        reconciled_action=reconciled_action,
+        safe_to_retry=safe_to_retry,
+        conversation=CopilotConversationSummaryOut.model_validate(conv),
+        user_message=CopilotMessageOut.model_validate(user_msg) if user_msg is not None else None,
+        assistant_message=CopilotMessageOut.model_validate(asst_msg) if asst_msg is not None else None,
+        incident=(
+            IncidentSummaryOut.model_validate(
+                incident, context=_incident_validation_context(incident, allowlist)
+            )
+            if incident is not None
+            else None
+        ),
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/operations/reconcile",
+    response_model=CopilotOperationReconcileResponse,
+)
+async def reconcile_copilot_operation_body_endpoint(
+    conversation_id: UUID,
+    body: CopilotOperationReconcileRequest,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotOperationReconcileResponse:
+    return await _handle_reconcile_copilot_operation(
+        conversation_id, body.operation_id, request, actor
+    )
+
+
+@router.post(
+    "/copilot/conversations/{conversation_id}/operations/{operation_id}/reconcile",
+    response_model=CopilotOperationReconcileResponse,
+)
+async def reconcile_copilot_operation_endpoint(
+    conversation_id: UUID,
+    operation_id: str,
+    request: Request,
+    actor: Actor = Depends(require_authenticated),
+) -> CopilotOperationReconcileResponse:
+    return await _handle_reconcile_copilot_operation(
+        conversation_id, operation_id, request, actor
     )

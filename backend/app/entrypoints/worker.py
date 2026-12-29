@@ -99,7 +99,11 @@ async def run_worker_service(
 
     # Non-running OutboxRelay handle: worker only commits outbox_events in PG16;
     # the dedicated relay container publishes them to Redis Streams.
-    passive_relay = OutboxRelay(session_factory=session_factory, redis_bus=redis_bus)
+    passive_relay = OutboxRelay(
+        session_factory=session_factory,
+        redis_bus=redis_bus,
+        skill_registry=skill_registry,
+    )
     a2a_client = A2AClient(
         timeout_seconds=cfg.a2a_timeout_seconds,
         auth_token=cfg.a2a_auth_token,

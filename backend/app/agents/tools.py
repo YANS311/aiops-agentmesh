@@ -1914,6 +1914,9 @@ class ToolRegistry:
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
 
+    def list_specs(self) -> list[ToolSpec]:
+        return list(self._tools.values())
+
 
 class PolicyGuard:
     """Fail-Closed policy enforcement for all agent tool invocations."""

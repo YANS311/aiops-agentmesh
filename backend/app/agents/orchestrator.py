@@ -162,7 +162,9 @@ class AIOpsOrchestrator:
         self.step_delay_ms = step_delay_ms
         self.trajectory_consumer = trajectory_consumer
         self.outbox_relay = outbox_relay or OutboxRelay(
-            session_factory=session_factory, redis_bus=redis_bus
+            session_factory=session_factory,
+            redis_bus=redis_bus,
+            skill_registry=skill_registry,
         )
         self.lease_seconds = lease_seconds
         self.approval_ttl_seconds = approval_ttl_seconds
@@ -212,6 +214,7 @@ class AIOpsOrchestrator:
         service_name: str | None = None,
         alert_payload: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
+        team_id: str = "default-sre-team",
     ) -> Incident:
         skill = self.skill_registry.match_for_fault(fault_type)
         resolved_severity = severity or (skill.default_severity if skill else "P1")
@@ -243,6 +246,7 @@ class AIOpsOrchestrator:
                     title=resolved_title,
                     severity=resolved_severity,
                     service_name=resolved_service,
+                    team_id=team_id,
                     fault_type=fault_type,
                     status="OPEN",
                     alert_payload=payload,
@@ -280,6 +284,176 @@ class AIOpsOrchestrator:
         self.notify_worker()
         return incident
 
+    async def create_nl_incident_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        query: str,
+        fault_type: str,
+        service_name: str,
+        matched_runbook: str,
+        target_a2a_peer: str | None,
+        suggested_skill: str | None,
+        severity: str,
+        parsed_summary: str,
+        idempotency_key: str | None = None,
+        team_id: str = "default-sre-team",
+        source_channel: str = "natural_language",
+        shared_title: str | None = None,
+        runbook_title: str | None = None,
+        planned_read_only_tools: list[str] | None = None,
+        initiated_by_role: str | None = None,
+        after_incident_flush: Any = None,
+        after_task_flush: Any = None,
+    ) -> tuple[Incident, list[TraceEvent], dict[str, Any], bool]:
+        """Create (or look up by idempotency_key) an NL Incident INSIDE caller's open transaction.
+
+        Performs zero commit and zero worker/relay notification; the caller owns atomicity
+        and must publish pending events & notify workers strictly AFTER COMMIT.
+        """
+        is_copilot_private = source_channel == "copilot_readonly"
+        if is_copilot_private:
+            if severity not in {"P0", "P1", "P2", "P3"}:
+                raise ValueError(f"Invalid severity for copilot_readonly incident: {severity}")
+            if self.skill_registry.get_by_id(matched_runbook) is None:
+                raise ValueError(f"Unregistered runbook for copilot_readonly incident: {matched_runbook}")
+
+            def _safe_identifier(val: str | None, *, max_len: int) -> str | None:
+                if val is None:
+                    return None
+                cleaned_val = val.strip()
+                if not cleaned_val or len(cleaned_val) > max_len or any(c.isspace() or ord(c) < 32 for c in cleaned_val):
+                    return None
+                return cleaned_val
+
+            target_a2a_peer = _safe_identifier(target_a2a_peer, max_len=512)
+            suggested_skill = _safe_identifier(suggested_skill, max_len=128)
+            resolved_title = (
+                shared_title
+                or f"[{severity}] {runbook_title or matched_runbook} on {service_name} ({fault_type})"
+            )[:180]
+            payload: dict[str, Any] = {
+                "source": "copilot_readonly",
+                "fault_type": fault_type,
+                "service_name": service_name,
+                "severity": severity,
+                "matched_runbook": matched_runbook,
+                "runbook_title": runbook_title or matched_runbook,
+                "planned_read_only_tools": list(planned_read_only_tools or []),
+                "target_a2a_peer": target_a2a_peer,
+                "suggested_skill": suggested_skill,
+                "initiated_by_role": initiated_by_role or "UNKNOWN",
+                "team_id": team_id,
+            }
+            nl_intent_bb: dict[str, Any] = dict(payload)
+            trace_confirmed_summary = (
+                f"Copilot read-only diagnostic launched -> Runbook `{matched_runbook}` "
+                f"(service={service_name}, peer={target_a2a_peer or 'auto'})"
+            )
+            trace_alert_summary = f"Shared diagnostic incident created: {resolved_title}"
+        else:
+            resolved_title = f"[{severity}] {parsed_summary[:180]}"
+            payload = {
+                "source": "natural_language",
+                "nl_query": query,
+                "fault_type": fault_type,
+                "service_name": service_name,
+                "matched_runbook": matched_runbook,
+                "target_a2a_peer": target_a2a_peer,
+                "suggested_skill": suggested_skill,
+            }
+            nl_intent_bb = {
+                "query": query,
+                "matched_runbook": matched_runbook,
+                "target_a2a_peer": target_a2a_peer,
+                "suggested_skill": suggested_skill,
+                "parsed_summary": parsed_summary,
+            }
+            trace_confirmed_summary = (
+                f"User confirmed NL intent -> Runbook `{matched_runbook}` "
+                f"(peer={target_a2a_peer or 'auto'})"
+            )
+            trace_alert_summary = f"NL fault incident created: {resolved_title}"
+
+        if idempotency_key:
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                {"k": idempotency_key},
+            )
+            existing = (
+                await session.execute(
+                    select(Incident).where(Incident.idempotency_key == idempotency_key)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return existing, [], dict(existing.blackboard or {}), False
+
+        trace_ctx = inject_trace_context({})
+        incident = Incident(
+            idempotency_key=idempotency_key,
+            title=resolved_title,
+            severity=severity,
+            service_name=service_name,
+            team_id=team_id,
+            fault_type=fault_type,
+            status="OPEN",
+            alert_payload=payload,
+            blackboard={
+                "stage": "OPEN",
+                "evidence": {},
+                "_trace_context": trace_ctx,
+                "nl_intent": nl_intent_bb,
+            },
+        )
+        session.add(incident)
+        await session.flush()
+        if after_incident_flush is not None:
+            after_incident_flush()
+
+        pending_events: list[TraceEvent] = []
+        pending_events.append(
+            await append_trace_event(
+                session,
+                incident_id=incident.id,
+                agent_role="SYSTEM",
+                event_type="ALERT_INJECTED",
+                risk_tier="NONE",
+                summary=trace_alert_summary,
+                payload={
+                    "fault_type": fault_type,
+                    "service_name": service_name,
+                    "source": payload["source"],
+                },
+            )
+        )
+        pending_events.append(
+            await append_trace_event(
+                session,
+                incident_id=incident.id,
+                agent_role="SYSTEM",
+                event_type="NL_INCIDENT_CONFIRMED",
+                risk_tier="NONE",
+                summary=trace_confirmed_summary,
+                payload=payload,
+            )
+        )
+        session.add(
+            AgentTask(
+                incident_id=incident.id,
+                agent_role="COORDINATOR",
+                step_order=10,
+                action_type="ORCHESTRATE",
+                status="QUEUED",
+                input_payload=inject_trace_context(
+                    {"fault_type": fault_type, "source": payload["source"]}
+                ),
+            )
+        )
+        await session.flush()
+        if after_task_flush is not None:
+            after_task_flush()
+        return incident, pending_events, dict(incident.blackboard), True
+
     async def confirm_nl_incident(
         self,
         *,
@@ -291,85 +465,47 @@ class AIOpsOrchestrator:
         suggested_skill: str | None,
         severity: str,
         parsed_summary: str,
+        idempotency_key: str | None = None,
+        team_id: str = "default-sre-team",
+        source_channel: str = "natural_language",
+        shared_title: str | None = None,
+        runbook_title: str | None = None,
+        planned_read_only_tools: list[str] | None = None,
+        initiated_by_role: str | None = None,
     ) -> Incident:
-        """Confirm a parsed natural-language troubleshooting draft and launch the pipeline."""
-        resolved_title = f"[{severity}] {parsed_summary[:180]}"
-        payload: dict[str, Any] = {
-            "source": "natural_language",
-            "nl_query": query,
-            "fault_type": fault_type,
-            "service_name": service_name,
-            "matched_runbook": matched_runbook,
-            "target_a2a_peer": target_a2a_peer,
-            "suggested_skill": suggested_skill,
-        }
-        pending_events: list[TraceEvent] = []
+        """Confirm a parsed natural-language troubleshooting draft and launch the pipeline.
+
+        When `source_channel == 'copilot_readonly'`, strictly stores an allowlisted diagnostic
+        envelope in shared Incident/Trace/Outbox records — NEVER raw private user queries,
+        PII, or free-form LLM summary text derived from private chat history.
+        """
         async with self.session_factory() as session:
             async with session.begin():
-                trace_ctx = inject_trace_context({})
-                incident = Incident(
-                    title=resolved_title,
-                    severity=severity,
-                    service_name=service_name,
-                    fault_type=fault_type,
-                    status="OPEN",
-                    alert_payload=payload,
-                    blackboard={
-                        "stage": "OPEN",
-                        "evidence": {},
-                        "_trace_context": trace_ctx,
-                        "nl_intent": {
-                            "query": query,
-                            "matched_runbook": matched_runbook,
-                            "target_a2a_peer": target_a2a_peer,
-                            "suggested_skill": suggested_skill,
-                            "parsed_summary": parsed_summary,
-                        },
-                    },
-                )
-                session.add(incident)
-                await session.flush()
-
-                pending_events.append(
-                    await append_trace_event(
+                incident, pending_events, blackboard_copy, created_new = (
+                    await self.create_nl_incident_in_session(
                         session,
-                        incident_id=incident.id,
-                        agent_role="SYSTEM",
-                        event_type="ALERT_INJECTED",
-                        risk_tier="NONE",
-                        summary=f"NL fault incident created: {resolved_title}",
-                        payload={"fault_type": fault_type, "service_name": service_name},
+                        query=query,
+                        fault_type=fault_type,
+                        service_name=service_name,
+                        matched_runbook=matched_runbook,
+                        target_a2a_peer=target_a2a_peer,
+                        suggested_skill=suggested_skill,
+                        severity=severity,
+                        parsed_summary=parsed_summary,
+                        idempotency_key=idempotency_key,
+                        team_id=team_id,
+                        source_channel=source_channel,
+                        shared_title=shared_title,
+                        runbook_title=runbook_title,
+                        planned_read_only_tools=planned_read_only_tools,
+                        initiated_by_role=initiated_by_role,
                     )
                 )
-                pending_events.append(
-                    await append_trace_event(
-                        session,
-                        incident_id=incident.id,
-                        agent_role="SYSTEM",
-                        event_type="NL_INCIDENT_CONFIRMED",
-                        risk_tier="NONE",
-                        summary=f"User confirmed NL intent -> Runbook `{matched_runbook}` (peer={target_a2a_peer or 'auto'})",
-                        payload=payload,
-                    )
-                )
-                session.add(
-                    AgentTask(
-                        incident_id=incident.id,
-                        agent_role="COORDINATOR",
-                        step_order=10,
-                        action_type="ORCHESTRATE",
-                        status="QUEUED",
-                        input_payload=inject_trace_context(
-                            {"fault_type": fault_type, "source": "natural_language"}
-                        ),
-                    )
-                )
-                await session.flush()
                 incident_id = incident.id
-                blackboard_copy = dict(incident.blackboard)
 
-        await self._publish_pending(incident_id, pending_events, blackboard_copy)
-        self.notify_worker()
+        if created_new:
+            await self._publish_pending(incident_id, pending_events, blackboard_copy)
+            self.notify_worker()
         return incident
 
     async def ingest_alertmanager_alert(
