@@ -255,10 +255,16 @@ def _evaluate_ground_truth_match(
 
     pred_norm = normalize_root_cause_label(pred_raw)
 
-    # Canonical fault-type comparison (strict fail-closed for missing/healthy/negated/ambiguous/unknown)
-    if expected_norm.is_confirmable_fault:
+    # Canonical fault-type comparison: strict taxonomy match ONLY whenever either
+    # the expected ground truth is a canonical controlled fault type OR the prediction
+    # comes from structured ConsensusArbiter output (never free-text substring coercion).
+    from app.agents.taxonomy import get_controlled_fault_types
+
+    is_exact_canonical_expected = expected_raw.lower() in get_controlled_fault_types()
+    if is_exact_canonical_expected or pred_source == "consensus_agreed_root_cause":
         matched = (
-            pred_norm.is_confirmable_fault
+            expected_norm.is_confirmable_fault
+            and pred_norm.is_confirmable_fault
             and pred_norm.canonical_label == expected_norm.canonical_label
         )
         return {
