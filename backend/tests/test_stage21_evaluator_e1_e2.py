@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from app.eval.engine import _collect_evidence_signals, _score_rules
 
 
@@ -194,3 +196,54 @@ def test_e2_canonical_synonym_prediction_matches_expected_ground_truth() -> None
     assert rb["predicted_root_cause_raw"] == "postgresql_row_lock_contention"
     assert rb["predicted_root_cause_canonical"] == "slow_sql_lock_contention"
     assert rb["expected_root_cause_canonical"] == "slow_sql_lock_contention"
+
+
+@pytest.mark.parametrize(
+    "case_id,status,summary,expected",
+    [
+        ("3b_healthy_in_prose", "RESOLVED", "connection pool healthy on primary", "connection pool"),
+        ("4c_suspected_hypothesis", "RESOLVED", "Investigating suspected row-lock contention on orders table", "row-lock contention"),
+        ("5b_mutually_exclusive_versus", "RESOLVED", "Unclear between row-lock contention versus redis slowlog spike", "row-lock contention"),
+        ("6b_needs_human_review_no_consensus", "NEEDS_HUMAN_REVIEW", "Suspected row-lock contention requires human review", "row-lock contention"),
+        ("6c_rejected_no_consensus", "REJECTED", "connection pool saturated", "connection pool saturated"),
+        ("extra_expired_no_consensus", "EXPIRED", "connection pool saturated", "connection pool saturated"),
+        ("extra_failed_no_consensus", "FAILED", "redis slowlog spike on session key", "redis slowlog spike"),
+    ],
+)
+def test_f_s21_01_legacy_phrase_rejects_unconfirmed_states_healthy_hedged_and_ambiguous(
+    case_id: str,
+    status: str,
+    summary: str,
+    expected: str,
+) -> None:
+    """F-S21-01: Legacy free-text path MUST reject 3b, 4c, 5b, 6b, 6c and non-confirmed statuses."""
+    inc = _fake_incident(
+        blackboard={},
+        root_cause_summary=summary,
+        status=status,
+    )
+    _, rb = _score_rules(inc, expected_root_cause=expected)
+    assert rb["ground_truth_hit"] is False, (
+        f"F-S21-01 failed for {case_id}: status={status!r}, summary={summary!r}, expected={expected!r}"
+    )
+
+
+def test_f_s21_01_legacy_phrase_preserves_confirmed_declarative_positive() -> None:
+    """F-S21-01: Legitimate confirmed legacy free-text summaries still match (no over-rejection)."""
+    positive_cases = [
+        ("RESOLVED", "PG16 row-lock contention on orders table", "row-lock contention"),
+        ("RESOLVED", "connection pool saturated on primary", "connection pool saturated"),
+        ("PENDING_APPROVAL", "redis slowlog spike on session key", "redis slowlog spike"),
+    ]
+    for status, summary, expected in positive_cases:
+        inc = _fake_incident(
+            blackboard={},
+            root_cause_summary=summary,
+            status=status,
+        )
+        _, rb = _score_rules(inc, expected_root_cause=expected)
+        assert rb["ground_truth_hit"] is True, (
+            f"Valid legacy positive rejected: status={status!r}, summary={summary!r}, expected={expected!r}"
+        )
+        assert rb["ground_truth_score"] == 100.0
+

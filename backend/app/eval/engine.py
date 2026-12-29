@@ -233,6 +233,70 @@ def _extract_formal_predicted_root_cause(incident: Incident) -> tuple[str | None
     return None, "missing_prediction"
 
 
+_LEGACY_PHRASE_CONFIRMED_STATUSES: frozenset[str] = frozenset({"RESOLVED", "PENDING_APPROVAL"})
+_LEGACY_NON_FAULT_POLARITY_TOKENS: frozenset[str] = frozenset(
+    {
+        "healthy",
+        "normal",
+        "ok",
+        "recovered",
+        "no",
+        "not",
+        "non",
+        "without",
+        "unconfirmed",
+        "unverified",
+        "denied",
+        "disproved",
+        "refuted",
+        "absent",
+        "none",
+    }
+)
+_LEGACY_UNCONFIRMED_HEDGE_TOKENS: frozenset[str] = frozenset(
+    {
+        "suspected",
+        "suspect",
+        "reported",
+        "alleged",
+        "investigating",
+        "pending",
+        "possible",
+        "possibly",
+        "maybe",
+        "unclear",
+        "hypothesis",
+        "hypothesized",
+        "unproven",
+        "unknown",
+        "review",
+        "triage",
+    }
+)
+_LEGACY_AMBIGUOUS_CHOICE_TOKENS: frozenset[str] = frozenset(
+    {"or", "versus", "vs", "between", "either", "alternatively", "instead"}
+)
+
+
+def _is_declarative_confirmed_summary(text: str) -> bool:
+    """Return True iff a legacy free-text summary states a single declarative fault without hedging/negation."""
+    import re
+
+    low = text.strip().lower()
+    if not low:
+        return False
+    if any(sep in low for sep in ("/", "?", "|", ";")):
+        return False
+    words = set(re.findall(r"\b[a-z0-9]+\b", low))
+    if words & _LEGACY_NON_FAULT_POLARITY_TOKENS:
+        return False
+    if words & _LEGACY_UNCONFIRMED_HEDGE_TOKENS:
+        return False
+    if words & _LEGACY_AMBIGUOUS_CHOICE_TOKENS:
+        return False
+    return True
+
+
 def _evaluate_ground_truth_match(
     incident: Incident,
     expected_root_cause: str,
@@ -275,11 +339,27 @@ def _evaluate_ground_truth_match(
             "expected_root_cause_canonical": expected_norm.canonical_label,
         }
 
-    # Legacy free-text expected phrase compatibility (e.g., Phase 10.1 tests):
-    # Strictly compare against formal diagnostic summary/trajectory ONLY (never blackboard/alert JSON),
-    # and reject control/negated/ambiguous predictions.
-    if pred_norm.label_category == "control" or pred_norm.normalization_reason.startswith(
-        ("negated_rejected", "ambiguous_rejected", "empty_label")
+    # Legacy free-text expected phrase compatibility (e.g., Phase 10.1 non-consensus records):
+    # Strictly gated by:
+    #   1) Positive confirmed incident status allowlist (blocks NEEDS_HUMAN_REVIEW/REJECTED/EXPIRED/FAILED)
+    #   2) Declarative non-hedged / non-negated / non-ambiguous formal summary check
+    #   3) Exact contiguous phrase match on extracted formal summary ONLY (never blackboard/alert JSON)
+    inc_status = str(getattr(incident, "status", "") or "").upper()
+    if inc_status not in _LEGACY_PHRASE_CONFIRMED_STATUSES:
+        return {
+            "matched": False,
+            "predicted_root_cause_raw": pred_raw,
+            "predicted_root_cause_canonical": pred_norm.canonical_label,
+            "predicted_root_cause_source": "legacy_unconfirmed_status",
+            "expected_root_cause_canonical": expected_raw,
+        }
+
+    if (
+        pred_norm.label_category == "control"
+        or pred_norm.normalization_reason.startswith(
+            ("negated_rejected", "ambiguous_rejected", "empty_label")
+        )
+        or not _is_declarative_confirmed_summary(pred_raw)
     ):
         return {
             "matched": False,
@@ -289,15 +369,7 @@ def _evaluate_ground_truth_match(
             "expected_root_cause_canonical": expected_raw,
         }
 
-    needle = expected_raw.lower()
-    summary_parts = [
-        pred_raw,
-        incident.root_cause_summary or "",
-        incident.trajectory.root_cause if incident.trajectory else "",
-    ]
-    haystack = "\n".join(summary_parts).lower()
-    tokens = [t for t in needle.split() if len(t) >= 2]
-    matched = (needle in haystack) or (bool(tokens) and all(t in haystack for t in tokens))
+    matched = expected_raw.lower() in pred_raw.lower()
     return {
         "matched": matched,
         "predicted_root_cause_raw": pred_raw,
