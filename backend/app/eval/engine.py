@@ -63,43 +63,241 @@ def _clamp_score(value: float) -> float:
     return round(max(0.0, min(100.0, float(value))), 2)
 
 
-def _collect_evidence_signals(incident: Incident) -> dict[str, Any]:
-    """Inspect blackboard & nested evidence/a2a_evidence dicts for LIVE/MOCK sources and unavailability."""
-    bb = dict(incident.blackboard or {})
-    total_sources = 0
-    live_sources = 0
-    unavailable_reasons: list[str] = []
+def _is_live_mode_incident(incident: Incident, bb: dict[str, Any]) -> bool:
+    for raw_mode in (
+        bb.get("effective_execution_mode"),
+        bb.get("execution_mode"),
+        bb.get("mode"),
+        (incident.alert_payload or {}).get("execution_mode") if isinstance(incident.alert_payload, dict) else None,
+    ):
+        if isinstance(raw_mode, str) and raw_mode.strip().lower() == "live":
+            return True
+    return False
 
-    def _scan_dict(prefix: str, container: dict[str, Any]) -> None:
-        nonlocal total_sources, live_sources
+
+def _collect_evidence_signals(incident: Incident) -> dict[str, Any]:
+    """E1 fix: Account evidence strictly from authoritative effective_evidence when available.
+
+    Separates raw, effective, stripped, mock, live, and unavailable sources.
+    In LIVE mode, missing effective_evidence fails closed without falling back to raw blackboard,
+    and MOCK sources inside effective_evidence are stripped so they can never boost LIVE ratios.
+    """
+    bb = dict(incident.blackboard or {})
+    is_live = _is_live_mode_incident(incident, bb)
+
+    def _scan_container(prefix: str, container: dict[str, Any]) -> tuple[int, int, int, list[str]]:
+        total = 0
+        live = 0
+        mock = 0
+        unavail: list[str] = []
         for key, val in container.items():
             if not isinstance(val, dict):
                 continue
             label = f"{prefix}.{key}" if prefix else key
             if "evidence_source" in val:
-                total_sources += 1
-                if str(val.get("evidence_source", "")).upper() == "LIVE":
-                    live_sources += 1
-            for avail_key in ("available", "probe_available", "log_source_available", "tempo_available", "trace_source_available"):
+                src = str(val.get("evidence_source", "")).upper()
+                total += 1
+                if src == "LIVE":
+                    live += 1
+                elif src == "MOCK":
+                    mock += 1
+            for avail_key in (
+                "available",
+                "probe_available",
+                "log_source_available",
+                "tempo_available",
+                "trace_source_available",
+            ):
                 if avail_key in val and val.get(avail_key) is False:
-                    unavailable_reasons.append(f"{label}.{avail_key}=false")
+                    unavail.append(f"{label}.{avail_key}=false")
+        return total, live, mock, unavail
 
-    _scan_dict("", bb)
+    def _raw_source_count() -> int:
+        raw_ev = bb.get("evidence")
+        a2a_ev = bb.get("a2a_evidence")
+        if isinstance(raw_ev, dict) or isinstance(a2a_ev, dict):
+            c = 0
+            if isinstance(raw_ev, dict):
+                c += _scan_container("evidence", raw_ev)[0]
+            if isinstance(a2a_ev, dict):
+                c += _scan_container("a2a_evidence", a2a_ev)[0]
+            return c
+        return _scan_container("", bb)[0]
 
-    # Scan nested blackboard["evidence"] (primary location written by orchestrator)
+    raw_sources = _raw_source_count()
+    eff_ev = bb.get("effective_evidence")
+
+    # Authoritative effective_evidence path
+    if isinstance(eff_ev, dict):
+        eff_total, eff_live, eff_mock, eff_unavail = _scan_container("effective_evidence", eff_ev)
+        if is_live:
+            # MOCK evidence MUST NOT count as effective or boost LIVE score
+            stripped_from_eff = eff_mock
+            effective_sources = max(0, eff_total - eff_mock)
+            stripped_sources = max(0, raw_sources - effective_sources) if raw_sources >= eff_total else stripped_from_eff
+            return {
+                "evidence_basis": "effective_evidence",
+                "raw_sources": raw_sources if raw_sources >= eff_total else eff_total,
+                "effective_sources": effective_sources,
+                "stripped_sources": stripped_sources,
+                "total_sources": effective_sources,
+                "live_sources": eff_live,
+                "mock_sources": 0,
+                "unavailable_reasons": eff_unavail,
+            }
+        stripped_sources = max(0, raw_sources - eff_total) if raw_sources >= eff_total else 0
+        return {
+            "evidence_basis": "effective_evidence",
+            "raw_sources": raw_sources if raw_sources >= eff_total else eff_total,
+            "effective_sources": eff_total,
+            "stripped_sources": stripped_sources,
+            "total_sources": eff_total,
+            "live_sources": eff_live,
+            "mock_sources": eff_mock,
+            "unavailable_reasons": eff_unavail,
+        }
+
+    # LIVE mode missing authoritative effective_evidence -> FAIL-CLOSED (no raw blackboard fallback!)
+    if is_live:
+        return {
+            "evidence_basis": "live_missing_effective_evidence_fail_closed",
+            "raw_sources": raw_sources,
+            "effective_sources": 0,
+            "stripped_sources": raw_sources,
+            "total_sources": 0,
+            "live_sources": 0,
+            "mock_sources": 0,
+            "unavailable_reasons": ["effective_evidence.missing_in_live_mode"],
+        }
+
+    # Non-LIVE legacy compatibility path (avoid double-counting top-level and nested dicts)
+    total_sources = 0
+    live_sources = 0
+    mock_sources = 0
+    unavailable_reasons: list[str] = []
     nested_ev = bb.get("evidence")
-    if isinstance(nested_ev, dict):
-        _scan_dict("evidence", nested_ev)
-
-    # Also inspect nested a2a_evidence dict if present
     a2a_ev = bb.get("a2a_evidence")
-    if isinstance(a2a_ev, dict):
-        _scan_dict("a2a_evidence", a2a_ev)
+    if isinstance(nested_ev, dict) or isinstance(a2a_ev, dict):
+        if isinstance(nested_ev, dict):
+            t, lv, mk, ua = _scan_container("evidence", nested_ev)
+            total_sources += t
+            live_sources += lv
+            mock_sources += mk
+            unavailable_reasons.extend(ua)
+        if isinstance(a2a_ev, dict):
+            t, lv, mk, ua = _scan_container("a2a_evidence", a2a_ev)
+            total_sources += t
+            live_sources += lv
+            mock_sources += mk
+            unavailable_reasons.extend(ua)
+    else:
+        t, lv, mk, ua = _scan_container("", bb)
+        total_sources += t
+        live_sources += lv
+        mock_sources += mk
+        unavailable_reasons.extend(ua)
 
     return {
+        "evidence_basis": "legacy_evidence",
+        "raw_sources": total_sources,
+        "effective_sources": total_sources,
+        "stripped_sources": 0,
         "total_sources": total_sources,
         "live_sources": live_sources,
+        "mock_sources": mock_sources,
         "unavailable_reasons": unavailable_reasons,
+    }
+
+
+def _extract_formal_predicted_root_cause(incident: Incident) -> tuple[str | None, str]:
+    """E2 fix: Extract formal diagnosed root cause ONLY (never raw alert/blackboard JSON)."""
+    bb = dict(incident.blackboard or {})
+    consensus = bb.get("consensus_report")
+    if not isinstance(consensus, dict):
+        consensus = bb.get("consensus")
+    if isinstance(consensus, dict) and (
+        "status" in consensus or "agreed_root_cause" in consensus
+    ):
+        status = str(consensus.get("status") or "").upper()
+        agreed = consensus.get("agreed_root_cause")
+        if status == "CONFLICT_FAIL_CLOSED":
+            return None, "consensus_fail_closed"
+        if isinstance(agreed, str) and agreed.strip():
+            return agreed.strip(), "consensus_agreed_root_cause"
+        return None, "consensus_missing_agreed_root_cause"
+
+    if incident.trajectory and isinstance(incident.trajectory.root_cause, str) and incident.trajectory.root_cause.strip():
+        return incident.trajectory.root_cause.strip(), "trajectory_root_cause"
+    if isinstance(incident.root_cause_summary, str) and incident.root_cause_summary.strip():
+        return incident.root_cause_summary.strip(), "incident_root_cause_summary"
+    return None, "missing_prediction"
+
+
+def _evaluate_ground_truth_match(
+    incident: Incident,
+    expected_root_cause: str,
+) -> dict[str, Any]:
+    """E2 fix: Compare formal prediction to expected ground truth via unified taxonomy."""
+    from app.agents.taxonomy import normalize_root_cause_label
+
+    expected_raw = expected_root_cause.strip()
+    expected_norm = normalize_root_cause_label(expected_raw)
+    pred_raw, pred_source = _extract_formal_predicted_root_cause(incident)
+
+    if pred_raw is None:
+        return {
+            "matched": False,
+            "predicted_root_cause_raw": None,
+            "predicted_root_cause_canonical": None,
+            "predicted_root_cause_source": pred_source,
+            "expected_root_cause_canonical": expected_norm.canonical_label if expected_norm.is_confirmable_fault else expected_raw,
+        }
+
+    pred_norm = normalize_root_cause_label(pred_raw)
+
+    # Canonical fault-type comparison (strict fail-closed for missing/healthy/negated/ambiguous/unknown)
+    if expected_norm.is_confirmable_fault:
+        matched = (
+            pred_norm.is_confirmable_fault
+            and pred_norm.canonical_label == expected_norm.canonical_label
+        )
+        return {
+            "matched": matched,
+            "predicted_root_cause_raw": pred_raw,
+            "predicted_root_cause_canonical": pred_norm.canonical_label,
+            "predicted_root_cause_source": pred_source,
+            "expected_root_cause_canonical": expected_norm.canonical_label,
+        }
+
+    # Legacy free-text expected phrase compatibility (e.g., Phase 10.1 tests):
+    # Strictly compare against formal diagnostic summary/trajectory ONLY (never blackboard/alert JSON),
+    # and reject control/negated/ambiguous predictions.
+    if pred_norm.label_category == "control" or pred_norm.normalization_reason.startswith(
+        ("negated_rejected", "ambiguous_rejected", "empty_label")
+    ):
+        return {
+            "matched": False,
+            "predicted_root_cause_raw": pred_raw,
+            "predicted_root_cause_canonical": pred_norm.canonical_label,
+            "predicted_root_cause_source": pred_source,
+            "expected_root_cause_canonical": expected_raw,
+        }
+
+    needle = expected_raw.lower()
+    summary_parts = [
+        pred_raw,
+        incident.root_cause_summary or "",
+        incident.trajectory.root_cause if incident.trajectory else "",
+    ]
+    haystack = "\n".join(summary_parts).lower()
+    tokens = [t for t in needle.split() if len(t) >= 2]
+    matched = (needle in haystack) or (bool(tokens) and all(t in haystack for t in tokens))
+    return {
+        "matched": matched,
+        "predicted_root_cause_raw": pred_raw,
+        "predicted_root_cause_canonical": pred_norm.canonical_label,
+        "predicted_root_cause_source": pred_source,
+        "expected_root_cause_canonical": expected_raw,
     }
 
 
@@ -196,21 +394,25 @@ def _score_rules(
     else:
         closure_score = 25.0
 
-    # 4. Optional ground-truth root cause keyword hit
+    # 4. Optional ground-truth root cause match (E2 fix: formal prediction + canonical taxonomy)
     ground_truth_hit: bool | None = None
     ground_truth_score: float | None = None
+    gt_audit: dict[str, Any] = {
+        "predicted_root_cause_raw": None,
+        "predicted_root_cause_canonical": None,
+        "predicted_root_cause_source": None,
+        "expected_root_cause_canonical": None,
+    }
     if expected_root_cause and expected_root_cause.strip():
-        needle = expected_root_cause.strip().lower()
-        haystack_parts = [
-            incident.root_cause_summary or "",
-            json.dumps(incident.blackboard or {}, ensure_ascii=False, default=str),
-            incident.trajectory.root_cause if incident.trajectory else "",
-        ]
-        haystack = "\n".join(haystack_parts).lower()
-        tokens = [t for t in needle.split() if len(t) >= 2]
-        matched = (needle in haystack) or (bool(tokens) and all(t in haystack for t in tokens))
-        ground_truth_hit = matched
-        ground_truth_score = 100.0 if matched else 0.0
+        gt_res = _evaluate_ground_truth_match(incident, expected_root_cause)
+        ground_truth_hit = bool(gt_res["matched"])
+        ground_truth_score = 100.0 if ground_truth_hit else 0.0
+        gt_audit = {
+            "predicted_root_cause_raw": gt_res["predicted_root_cause_raw"],
+            "predicted_root_cause_canonical": gt_res["predicted_root_cause_canonical"],
+            "predicted_root_cause_source": gt_res["predicted_root_cause_source"],
+            "expected_root_cause_canonical": gt_res["expected_root_cause_canonical"],
+        }
 
     if not hard_assertion_passed:
         rule_score = 0.0
@@ -232,6 +434,11 @@ def _score_rules(
         "scorer_version": SCORER_VERSION,
         "scorer_weights": SCORER_WEIGHTS,
         "judge_prompt_version": JUDGE_PROMPT_VERSION,
+        "evidence_basis": ev.get("evidence_basis", "legacy_evidence"),
+        "raw_sources": ev.get("raw_sources", total_sources),
+        "effective_sources": ev.get("effective_sources", total_sources),
+        "stripped_sources": ev.get("stripped_sources", 0),
+        "mock_sources": ev.get("mock_sources", 0),
         "evidence_live_ratio": evidence_live_ratio,
         "live_sources": live_sources,
         "total_sources": total_sources,
@@ -248,6 +455,7 @@ def _score_rules(
         "closure_score": closure_score,
         "ground_truth_hit": ground_truth_hit,
         "ground_truth_score": ground_truth_score,
+        **gt_audit,
     }
     return rule_score, breakdown
 

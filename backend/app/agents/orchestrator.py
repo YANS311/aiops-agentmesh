@@ -1264,6 +1264,7 @@ class AIOpsOrchestrator:
 
         bb = dict(incident.blackboard or {})
         bb["effective_execution_mode"] = effective_mode
+        bb["effective_evidence"] = effective_evidence
         bb["consensus_report"] = consensus_report.to_json_dict()
         bb["shapley_attribution"] = shapley_report.to_json_dict()
 
