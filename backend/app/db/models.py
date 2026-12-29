@@ -287,15 +287,25 @@ class EvalRun(Base):
     __tablename__ = "eval_runs"
 
     id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    team_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     model_tag: Mapped[str] = mapped_column(String(128), nullable=False, default="mock")
+    provider: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
+    model_config_version: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
     prompt_version: Mapped[str] = mapped_column(String(64), nullable=False, default="v1.0")
+    scorer_version: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
+    taxonomy_version: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
+    gate_config_version: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
+    execution_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="UNKNOWN")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="PENDING", index=True)
     incident_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
     ground_truths: Mapped[dict[str, str]] = mapped_column(JSONB, nullable=False, default=dict)
     case_specs: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     execution_track: Mapped[str] = mapped_column(String(64), nullable=False, default="UNKNOWN")
     dataset_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    dataset_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    sampling_config: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    run_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     gate_status: Mapped[str] = mapped_column(String(32), nullable=False, default="UNKNOWN")
     harness_summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     summary_metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
@@ -312,6 +322,14 @@ class EvalRun(Base):
 
     __table_args__ = (
         Index("ix_eval_runs_created_id", "created_at", "id"),
+        Index("ix_eval_runs_team_created_id", "team_id", "created_at", "id"),
+        Index(
+            "uq_eval_runs_team_run_key",
+            "team_id",
+            "run_key",
+            unique=True,
+            postgresql_where=text("run_key IS NOT NULL"),
+        ),
         Index(
             "ix_eval_runs_pending_partial",
             "created_at",
@@ -332,7 +350,13 @@ class EvalCaseResult(Base):
     incident_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    team_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     case_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    raw_prediction: Mapped[str | None] = mapped_column(Text, nullable=True)
+    canonical_prediction: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    effective_evidence_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    trace_summary: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     rule_score: Mapped[float] = mapped_column(Float, nullable=False)
     judge_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     overall_score: Mapped[float] = mapped_column(Float, nullable=False)
@@ -357,6 +381,7 @@ class EvalCaseResult(Base):
 
     __table_args__ = (
         Index("ix_eval_case_results_run_created_id", "run_id", "created_at", "id"),
+        UniqueConstraint("run_id", "incident_id", name="uq_eval_case_results_run_incident"),
     )
 
 

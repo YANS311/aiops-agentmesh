@@ -31,6 +31,8 @@ from app.observability.metrics import EVAL_OVERALL_SCORE, EVAL_RUNS_TOTAL
 logger = logging.getLogger(__name__)
 
 SCORER_VERSION = "v2.0-hard-soft-gated"
+TAXONOMY_VERSION = "taxonomy-v1.0-stage21"
+GATE_CONFIG_VERSION = "gate-v1.0-stage22"
 SCORER_WEIGHTS = {"rule": 0.60, "judge": 0.40}
 JUDGE_PROMPT_VERSION = "rubric-v1.0"
 
@@ -753,9 +755,25 @@ async def evaluate_incident_case(
     )
     gate_status = str(l4_gate_report["gate_status"])
 
+    bb_snap = dict(getattr(incident, "blackboard", None) or {})
+    eff_snap = bb_snap.get("effective_evidence") if isinstance(bb_snap.get("effective_evidence"), dict) else {}
+    trace_sum = [
+        {
+            "event_type": str(getattr(tr, "event_type", "") or ""),
+            "agent_role": str(getattr(tr, "agent_role", "") or ""),
+            "summary": str(getattr(tr, "summary", "") or "")[:240],
+        }
+        for tr in list(getattr(incident, "traces", None) or [])
+    ]
+
     return {
         "incident_id": incident.id,
+        "team_id": getattr(incident, "team_id", None),
         "case_id": spec_obj.case_id,
+        "raw_prediction": rule_breakdown.get("predicted_root_cause_raw"),
+        "canonical_prediction": rule_breakdown.get("predicted_root_cause_canonical"),
+        "effective_evidence_snapshot": dict(eff_snap),
+        "trace_summary": trace_sum,
         "rule_score": rule_score,
         "judge_score": judge_score,
         "overall_score": overall_score,
@@ -886,7 +904,12 @@ async def _execute_eval_run(
                 row = EvalCaseResult(
                     run_id=eval_run.id,
                     incident_id=evaluated["incident_id"],
+                    team_id=evaluated.get("team_id") or eval_run.team_id,
                     case_id=evaluated.get("case_id"),
+                    raw_prediction=evaluated.get("raw_prediction"),
+                    canonical_prediction=evaluated.get("canonical_prediction"),
+                    effective_evidence_snapshot=evaluated.get("effective_evidence_snapshot") or {},
+                    trace_summary=evaluated.get("trace_summary") or [],
                     rule_score=evaluated["rule_score"],
                     judge_score=evaluated["judge_score"],
                     overall_score=evaluated["overall_score"],
@@ -928,6 +951,9 @@ async def _execute_eval_run(
                 case_records=case_records,
                 declared_execution_track=run_track,
             )
+            eval_run.scorer_version = SCORER_VERSION
+            eval_run.taxonomy_version = TAXONOMY_VERSION
+            eval_run.gate_config_version = GATE_CONFIG_VERSION
             eval_run.summary_metrics = summary
             eval_run.harness_summary = harness_summary
             eval_run.gate_status = str(harness_summary["gate_status"])
