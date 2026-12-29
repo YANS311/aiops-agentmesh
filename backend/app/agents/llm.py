@@ -548,7 +548,11 @@ class OpenAICompatibleLLMProvider:
             finally:
                 elapsed_s = max(0.0, time.perf_counter() - t0)
                 record["latency_ms"] = round(elapsed_s * 1000.0, 2)
+                record["provider"] = "openai_compatible"
                 self.call_history.append(record)
+                from app.agents.usage import record_llm_usage_event
+
+                record_llm_usage_event(record)
                 LLM_REQUESTS_TOTAL.labels(
                     model=record["model"], stage=low_card_stage, outcome=outcome_label
                 ).inc()
@@ -845,6 +849,23 @@ class MockLLMProvider:
         self, *, fault_type: str, service_name: str, alert_payload: dict[str, Any], skill: RunbookSkill
     ) -> CoordinatorPlan:
         fault_mode = alert_payload.get("_mock_fault_mode", "normal")
+        from app.agents.usage import record_llm_usage_event
+
+        record_llm_usage_event(
+            {
+                "stage": "plan_triage",
+                "model": "mock",
+                "provider": "mock",
+                "attempts": 1,
+                "retries": 0,
+                "latency_ms": 0.0,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_tokens": None,
+                "structured_ok": True,
+                "error_class": None,
+            }
+        )
         if fault_mode == "llm_malformed_output":
             raise MalformedLLMOutputError(
                 "MockLLM fault injection: malformed JSON returned during Coordinator triage."
@@ -863,6 +884,23 @@ class MockLLMProvider:
         self, *, agent_role: str, alert_payload: dict[str, Any], skill: RunbookSkill
     ) -> DiagnosticPlan:
         fault_mode = alert_payload.get("_mock_fault_mode", "normal")
+        from app.agents.usage import record_llm_usage_event
+
+        record_llm_usage_event(
+            {
+                "stage": f"plan_diagnostic_step:{agent_role}",
+                "model": "mock",
+                "provider": "mock",
+                "attempts": 1,
+                "retries": 0,
+                "latency_ms": 0.0,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_tokens": None,
+                "structured_ok": True,
+                "error_class": None,
+            }
+        )
         if fault_mode == "unauthorized_diag_write" and agent_role == "DB_DIAGNOSTICS":
             return DiagnosticPlan(
                 tool_name=skill.remediation.tool_name,
@@ -890,6 +928,23 @@ class MockLLMProvider:
         skill: RunbookSkill,
     ) -> DiagnosticHypothesis:
         fault_mode = alert_payload.get("_mock_fault_mode", "normal")
+        from app.agents.usage import record_llm_usage_event
+
+        record_llm_usage_event(
+            {
+                "stage": f"diagnose:{agent_id}",
+                "model": "mock",
+                "provider": "mock",
+                "attempts": 1,
+                "retries": 0,
+                "latency_ms": 0.0,
+                "prompt_tokens": None,
+                "completion_tokens": None,
+                "total_tokens": None,
+                "structured_ok": True,
+                "error_class": None,
+            }
+        )
         if fault_mode == "consensus_conflict":
             conflict_map = {
                 "DB_AGENT": (

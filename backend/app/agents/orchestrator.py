@@ -1243,6 +1243,8 @@ class AIOpsOrchestrator:
         effective_mode, effective_evidence = build_effective_evidence(
             raw_evidence, execution_mode=self.tool_registry.execution_mode
         )
+        from app.agents.usage import capture_llm_usage_scope
+
         with get_tracer("aiops.consensus").start_as_current_span(
             "agent.consensus.arbiter",
             attributes={
@@ -1251,7 +1253,7 @@ class AIOpsOrchestrator:
                 "incident.id": str(incident.id),
                 "fault.type": incident.fault_type,
             },
-        ):
+        ), capture_llm_usage_scope(run_label=str(incident.id)) as usage_scope:
             consensus_report, shapley_report = await run_parallel_diagnosis_and_attribution(
                 llm_provider=self.llm,
                 fault_type=incident.fault_type,
@@ -1265,6 +1267,7 @@ class AIOpsOrchestrator:
         bb = dict(incident.blackboard or {})
         bb["effective_execution_mode"] = effective_mode
         bb["effective_evidence"] = effective_evidence
+        bb["llm_telemetry"] = usage_scope.summary()
         bb["consensus_report"] = consensus_report.to_json_dict()
         bb["shapley_attribution"] = shapley_report.to_json_dict()
 

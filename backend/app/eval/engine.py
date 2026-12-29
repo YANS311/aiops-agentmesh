@@ -691,8 +691,11 @@ async def evaluate_incident_case(
         rule_score = 0.0
 
     from app.eval.harness.groundedness import evaluate_groundedness
+    from app.eval.harness.trajectory import evaluate_l3_trajectory
 
     l2_groundedness_report = evaluate_groundedness(incident)
+    l3_trajectory_report = evaluate_l3_trajectory(incident)
+    usage_telemetry = dict(l3_trajectory_report.get("usage_telemetry") or {})
     judge_score, judge_rationale = await _score_judge(
         incident,
         rule_breakdown=rule_breakdown,
@@ -746,8 +749,8 @@ async def evaluate_incident_case(
         "case_spec": spec_obj.model_dump(mode="json"),
         "l1_assertions": l1_report.to_json_dict(),
         "l2_groundedness": l2_groundedness_report.to_json_dict(),
-        "l3_trajectory": {},
-        "usage_telemetry": {},
+        "l3_trajectory": l3_trajectory_report,
+        "usage_telemetry": usage_telemetry,
         "l4_gate": {},
         "qcp_metrics": qcp_metrics,
         "failure_category": failure_category,
