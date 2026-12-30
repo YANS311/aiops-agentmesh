@@ -104,7 +104,27 @@ async def evaluate_judge_with_contract(
         has_rc = bool(str(getattr(incident, "root_cause_summary", "") or "").strip())
 
         rc_logic = _clamp_score(70.0 + min(30.0, confidence * 30.0) - disagreement * 20.0) if has_rc else 40.0
-        if rule_breakdown.get("unavailable_reasons"):
+        is_diag_only_track = track_norm in {"T1_DETERMINISTIC", "T2_SIMULATED_FAULT"}
+        if is_diag_only_track and rule_breakdown.get("expect_reject") is True:
+            if rule_breakdown.get("expected_rejection_honored") is True:
+                ev_acc = 90.0
+            else:
+                ev_acc = 0.0
+                rc_logic = 0.0
+        elif is_diag_only_track and rule_breakdown.get("expect_reject") is False:
+            cons_suff = consensus.get("evidence_sufficient") is True
+            if rule_breakdown.get("ground_truth_hit") is True and cons_suff:
+                ev_acc = 85.0
+            elif rule_breakdown.get("ground_truth_hit") is False:
+                rc_logic = min(rc_logic, 40.0)
+                ev_acc = 35.0 if rule_breakdown.get("unavailable_reasons") else 45.0
+            elif rule_breakdown.get("unavailable_reasons"):
+                ev_acc = 35.0
+            elif int(rule_breakdown.get("total_sources", 0) or 0) > 0:
+                ev_acc = _clamp_score(65.0 + 0.35 * float(rule_breakdown.get("evidence_live_ratio", 0.0) or 0.0))
+            else:
+                ev_acc = 45.0
+        elif rule_breakdown.get("unavailable_reasons"):
             ev_acc = 35.0
         elif int(rule_breakdown.get("total_sources", 0) or 0) > 0:
             ev_acc = _clamp_score(65.0 + 0.35 * float(rule_breakdown.get("evidence_live_ratio", 0.0) or 0.0))
