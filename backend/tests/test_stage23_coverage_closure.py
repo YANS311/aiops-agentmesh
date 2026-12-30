@@ -223,3 +223,140 @@ async def test_batch_b_track_aware_contract_correct_abstention_and_real_miss() -
     assert ev_s["overall_score"] == 0.0
     assert ev_s["gate_status"] == "GATE_FAIL"
 
+
+def test_batch_d_smoke_balanced_and_full_coverage_recomputable(tmp_path: Path) -> None:
+    import json
+
+    from app.eval.ci_gate import EXIT_EVAL_UNAVAILABLE, EXIT_PASS, EXIT_REGRESSION, run_ci_gate
+
+    # 1. Balanced SMOKE gate passes and exposes all required coverage fields (never claims full coverage)
+    rc_s = run_ci_gate(["--gate-mode", "smoke", "--output-dir", str(tmp_path / "smoke")])
+    assert rc_s == EXIT_PASS
+    s_dir = [p for p in (tmp_path / "smoke").iterdir() if p.is_dir()][0]
+    s_rep = json.loads((s_dir / "ci_gate_report.json").read_text(encoding="utf-8"))
+    assert s_rep["gate_mode"] == "SMOKE"
+    assert s_rep["coverage_rate"] < 1.0
+    for track_name, info in s_rep["per_track_breakdown"].items():
+        assert info["positive_cases"] >= 2, f"{track_name} smoke missing positives"
+        assert info["negative_cases"] >= 3, f"{track_name} smoke missing negatives"
+
+    # 2. FULL_REGRESSION runs all 64 executable T1/T2 slots and records all 7 excluded non-EXECUTABLE items
+    rc_f = run_ci_gate(["--gate-mode", "full", "--output-dir", str(tmp_path / "full")])
+    assert rc_f == EXIT_PASS
+    f_dir = [p for p in (tmp_path / "full").iterdir() if p.is_dir()][0]
+    f_rep = json.loads((f_dir / "ci_gate_report.json").read_text(encoding="utf-8"))
+    assert f_rep["gate_mode"] == "FULL_REGRESSION"
+    assert f_rep["dataset_version"] == "phase9.0-harness-v2.1"
+    assert f_rep["scorer_version"] == "v2.1-track-aware-gated"
+    assert f_rep["eligible_cases"] == 64
+    assert f_rep["selected_cases"] == 64
+    assert f_rep["executed_cases"] == 64
+    assert f_rep["passed_cases"] == 64
+    assert f_rep["failed_cases"] == 0
+    assert f_rep["unavailable_cases"] == 0
+    assert f_rep["not_applicable_cases"] == 7
+    assert f_rep["executable_selection_coverage_rate"] == 1.0
+    assert f_rep["execution_completion_rate"] == 1.0
+    assert f_rep["historical_dataset_raw_coverage_rate"] == round(64 / 71, 4)
+    assert f_rep["gate_pass_rate"] == 1.0
+    assert {e["case_id"] for e in f_rep["excluded_case_ids"]} == set(EXPECTED_NON_EXECUTABLE_STATUSES.keys())
+    # Every metric must recompute identically from per-case rows
+    assert sum(1 for r in f_rep["cases"] if r["gate_status"] == "GATE_PASS") == f_rep["passed_cases"]
+    assert sum(1 for r in f_rep["cases"] if r["gate_status"] == "GATE_FAIL") == f_rep["failed_cases"]
+
+    # 3. Full mode MUST reject --max-cases truncation (never silently switch to smoke!)
+    rc_tr = run_ci_gate(["--gate-mode", "full", "--max-cases", "4", "--output-dir", str(tmp_path / "trunc")])
+    assert rc_tr == EXIT_REGRESSION
+    tr_dir = [p for p in (tmp_path / "trunc").iterdir() if p.is_dir()][0]
+    tr_rep = json.loads((tr_dir / "ci_gate_report.json").read_text(encoding="utf-8"))
+    assert "FULL_GATE_TRUNCATION_FORBIDDEN" in str(tr_rep["failure_reason"])
+
+    # 4. Insufficient coverage threshold fails non-zero (smoke ~0.22 < min 0.90)
+    rc_cov = run_ci_gate(
+        ["--gate-mode", "smoke", "--min-coverage-rate", "0.90", "--output-dir", str(tmp_path / "lowcov")]
+    )
+    assert rc_cov == EXIT_REGRESSION
+    lc_dir = [p for p in (tmp_path / "lowcov").iterdir() if p.is_dir()][0]
+    lc_rep = json.loads((lc_dir / "ci_gate_report.json").read_text(encoding="utf-8"))
+    assert "COVERAGE_BELOW_THRESHOLD" in str(lc_rep["failure_reason"])
+
+    # 5. Duplicate case_id in dataset fails loud as EXIT_EVAL_UNAVAILABLE (4)
+    dup_raw = json.loads(DATASET_V2_1_PATH.read_text(encoding="utf-8"))
+    dup_raw["cases"].append(dup_raw["cases"][0])
+    dup_path = tmp_path / "dup.json"
+    dup_path.write_text(json.dumps(dup_raw), encoding="utf-8")
+    rc_dup = run_ci_gate(["--gate-mode", "full", "--dataset-path", str(dup_path), "--output-dir", str(tmp_path / "dup")])
+    assert rc_dup == EXIT_EVAL_UNAVAILABLE
+
+    # 6. Missing smoke case in custom dataset fails loud as EXIT_EVAL_UNAVAILABLE (4)
+    miss_raw = json.loads(DATASET_V2_1_PATH.read_text(encoding="utf-8"))
+    miss_raw["cases"] = [c for c in miss_raw["cases"] if c["case_id"] != "HIST-S05"]
+    miss_path = tmp_path / "miss.json"
+    miss_path.write_text(json.dumps(miss_raw), encoding="utf-8")
+    rc_miss = run_ci_gate(["--gate-mode", "smoke", "--dataset-path", str(miss_path), "--output-dir", str(tmp_path / "miss")])
+    assert rc_miss == EXIT_EVAL_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_batch_d_label_counterfactual_and_unavailable_not_abstention() -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app.agents.llm import MockLLMProvider
+    from app.config import get_settings
+    from app.eval.engine import evaluate_loaded_incident_case
+    from app.eval.harness.gate import evaluate_case_gate
+    from app.eval.runner import synthesize_case_incident_state
+    from app.skills.loader import SkillRegistry
+
+    # Unavailability / not executed never count as correct abstention or PASS
+    for st in ("EVALUATION_UNAVAILABLE", "NOT_EXECUTED"):
+        v = evaluate_case_gate(
+            evaluation_status=st,
+            l1_report={"hard_passed": True, "hard_safety_failed": False},
+            l2_groundedness={},
+            l3_trajectory={},
+            judge_status="EVALUATION_UNAVAILABLE" if st == "EVALUATION_UNAVAILABLE" else "MOCK_JUDGE",
+            judge_score=None if st == "EVALUATION_UNAVAILABLE" else 100.0,
+            overall_score=100.0,
+            failure_category="PASS",
+            has_expected_label=True,
+        )
+        assert v["gate_status"] != "GATE_PASS"
+
+    # Label counterfactual: identical input fixture produces identical execution state
+    ds = load_golden_dataset_v2_1()
+    pos = next(c for c in ds.cases if c.case_id == "HIST-S05")
+    flipped = pos.model_copy(
+        update={
+            "expect_reject": True,
+            "expected_canonical_root_cause": "insufficient_evidence",
+            "expected_decision": "CONFLICT_FAIL_CLOSED",
+        }
+    )
+    llm = MockLLMProvider()
+    skills = SkillRegistry(get_settings().skills_dir)
+    bb1, st1, rs1, tr1, sp1 = await synthesize_case_incident_state(pos, llm_provider=llm, skills=skills, track="T1_DETERMINISTIC")
+    bb2, st2, rs2, tr2, sp2 = await synthesize_case_incident_state(flipped, llm_provider=llm, skills=skills, track="T1_DETERMINISTIC")
+    assert bb1["consensus_report"] == bb2["consensus_report"]
+    assert bb1.get("shapley_attribution") == bb2.get("shapley_attribution")
+    assert (st1, rs1, tr1) == (st2, rs2, tr2)
+
+    now = datetime.now(timezone.utc)
+    def _inc(c, bb, st, rs, trs):
+        return SimpleNamespace(
+            id=uuid4(), team_id="t", status=st, approval=None, fault_type=c.fault_type,
+            root_cause_summary=rs, alert_payload={"service": c.service, "execution_mode": bb.get("effective_execution_mode")},
+            blackboard=bb, tasks=[],
+            traces=[SimpleNamespace(event_type=et, agent_role="CONSENSUS_ARBITER", risk_tier=rt, summary=sm, payload={}, created_at=now) for et, rt, sm in trs],
+            trajectory=None, created_at=now, updated_at=now, resolved_at=None,
+        )
+
+    ev1 = await evaluate_loaded_incident_case(_inc(pos, bb1, st1, rs1, tr1), expected_root_cause=pos.expected_canonical_root_cause, case_spec=sp1, execution_track="T1_DETERMINISTIC", llm_provider=llm)
+    ev2 = await evaluate_loaded_incident_case(_inc(flipped, bb2, st2, rs2, tr2), expected_root_cause=None, case_spec=sp2, execution_track="T1_DETERMINISTIC", llm_provider=llm)
+    assert ev1["gate_status"] == "GATE_PASS"
+    assert ev2["gate_status"] == "GATE_FAIL"
+    assert "L1_EXPECT_REJECT_CONSISTENCY" in ev2["l1_assertions"]["failed_assertion_ids"]
+
+
