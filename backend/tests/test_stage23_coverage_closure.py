@@ -13,6 +13,7 @@ import pytest
 
 from app.eval.dataset_loader import (
     GoldenCaseV2,
+    compute_lf_normalized_sha256,
     load_golden_dataset_v2,
     load_golden_dataset_v2_1,
     summarize_dataset_v2,
@@ -21,7 +22,10 @@ from app.eval.dataset_loader import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATASET_V2_PATH = REPO_ROOT / "backend" / "app" / "eval" / "datasets" / "harness_v2.json"
 DATASET_V2_1_PATH = REPO_ROOT / "backend" / "app" / "eval" / "datasets" / "harness_v2_1.json"
-EXPECTED_V2_SHA256 = "f608c77ff615c5205676dab90538ea3977095285b4ea32ec335c2ea960994979"
+# Historical Windows CRLF raw-byte digest retained for audit traceability.
+HISTORICAL_V2_CRLF_SHA256 = "f608c77ff615c5205676dab90538ea3977095285b4ea32ec335c2ea960994979"
+# Independently approved canonical Git blob / Linux LF digest (fixed constant).
+EXPECTED_V2_LF_SHA256 = "6c6611a5b3107c3cf7551f08f3b8ed23d02dfa017a6c371ad80bb806ec5ee67a"
 
 EXPECTED_NON_EXECUTABLE_STATUSES: dict[str, str] = {
     "GDV1-gd_04_multi_fault_coexisting": "FIXTURE_INCOMPLETE",
@@ -35,8 +39,8 @@ EXPECTED_NON_EXECUTABLE_STATUSES: dict[str, str] = {
 
 
 def test_batch_a_v2_0_unchanged_and_v2_1_schema_valid() -> None:
-    actual_v2_hash = hashlib.sha256(DATASET_V2_PATH.read_bytes()).hexdigest()
-    assert actual_v2_hash == EXPECTED_V2_SHA256
+    actual_v2_lf_hash = compute_lf_normalized_sha256(DATASET_V2_PATH)
+    assert actual_v2_lf_hash == EXPECTED_V2_LF_SHA256
 
     ds_v2 = load_golden_dataset_v2()
     ds_v2_1 = load_golden_dataset_v2_1()
@@ -63,6 +67,35 @@ def test_batch_a_v2_0_unchanged_and_v2_1_schema_valid() -> None:
         "FIXTURE_INCOMPLETE": 5,
         "REPLAY_ONLY": 1,
     }
+
+
+def test_batch_a_v2_0_lf_and_crlf_line_endings_hash_equivalently(tmp_path: Path) -> None:
+    lf_bytes = DATASET_V2_PATH.read_bytes().replace(b"\r\n", b"\n")
+    crlf_bytes = lf_bytes.replace(b"\n", b"\r\n")
+
+    lf_copy = tmp_path / "harness_v2_lf.json"
+    crlf_copy = tmp_path / "harness_v2_crlf.json"
+    lf_copy.write_bytes(lf_bytes)
+    crlf_copy.write_bytes(crlf_bytes)
+
+    assert hashlib.sha256(lf_copy.read_bytes()).hexdigest() == EXPECTED_V2_LF_SHA256
+    assert hashlib.sha256(crlf_copy.read_bytes()).hexdigest() == HISTORICAL_V2_CRLF_SHA256
+    assert compute_lf_normalized_sha256(lf_copy) == EXPECTED_V2_LF_SHA256
+    assert compute_lf_normalized_sha256(crlf_copy) == EXPECTED_V2_LF_SHA256
+
+
+def test_batch_a_v2_0_tampered_content_fails_lf_normalized_hash(tmp_path: Path) -> None:
+    lf_bytes = DATASET_V2_PATH.read_bytes().replace(b"\r\n", b"\n")
+    tampered_lf_bytes = lf_bytes.replace(b"HIST-S05", b"HIST-X05", 1)
+    assert tampered_lf_bytes != lf_bytes
+
+    tampered_lf = tmp_path / "tampered_lf.json"
+    tampered_crlf = tmp_path / "tampered_crlf.json"
+    tampered_lf.write_bytes(tampered_lf_bytes)
+    tampered_crlf.write_bytes(tampered_lf_bytes.replace(b"\n", b"\r\n"))
+
+    assert compute_lf_normalized_sha256(tampered_lf) != EXPECTED_V2_LF_SHA256
+    assert compute_lf_normalized_sha256(tampered_crlf) != EXPECTED_V2_LF_SHA256
 
 
 def test_batch_a_non_executable_case_requires_reason() -> None:

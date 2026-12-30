@@ -28,9 +28,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.consensus import build_effective_evidence
 from app.db.models import EvalCaseResult, EvalRun, Incident
-from app.eval.dataset_loader import GoldenCaseV2, load_holdout_dataset_v1
+from app.eval.dataset_loader import (
+    GoldenCaseV2,
+    compute_lf_normalized_sha256,
+    load_holdout_dataset_v1,
+)
 
+# Historical Windows CRLF working-tree digest (retained for traceability; do not overwrite sealed manifests).
 EXPECTED_HOLDOUT_SHA256 = "a8ea545655fed1ffa3178e1d5c62eefbba4364fa66fa0345b29d0d93b1374cae"
+# Independently verified canonical Git blob / Linux LF digest for cross-platform integrity checks.
+EXPECTED_HOLDOUT_LF_SHA256 = "d18fd90c92a65fef3e55125b215951602fdc712c7b113fba2d8f3fe115b91ec4"
 DEFAULT_EVIDENCE_ROOT = (
     Path(__file__).resolve().parents[3]
     / ".local"
@@ -151,6 +158,7 @@ def load_and_verify_sealed_t4_artifacts(
     *,
     evidence_root: Path = DEFAULT_EVIDENCE_ROOT,
     holdout_path: Path = DEFAULT_HOLDOUT_PATH,
+    expected_holdout_lf_sha256: str = EXPECTED_HOLDOUT_LF_SHA256,
 ) -> dict[str, Any]:
     fp_dir = evidence_root / "t4_real_eval"
     jc_dir = evidence_root / "t4_judge_closure"
@@ -164,18 +172,19 @@ def load_and_verify_sealed_t4_artifacts(
 
     actual_fp_sha = _sha256_file(fp_path)
     actual_jc_sha = _sha256_file(jc_path)
-    actual_holdout_sha = _sha256_file(holdout_path)
+    actual_holdout_raw_sha = _sha256_file(holdout_path)
+    actual_holdout_lf_sha = compute_lf_normalized_sha256(holdout_path)
 
     if fp_hashes.get("T4_CASE_LEVEL_RESULTS.json") != actual_fp_sha:
         raise ValueError("SHA-256 verification failed for T4_CASE_LEVEL_RESULTS.json")
     if jc_hashes.get("T4_JUDGE_RECOVERY_RESULTS.json") != actual_jc_sha:
         raise ValueError("SHA-256 verification failed for T4_JUDGE_RECOVERY_RESULTS.json")
-    if actual_holdout_sha != EXPECTED_HOLDOUT_SHA256:
+    if actual_holdout_lf_sha != expected_holdout_lf_sha256:
         raise ValueError("SHA-256 verification failed for holdout_v1.json")
 
     fp_data = json.loads(fp_path.read_text(encoding="utf-8"))
     jc_data = json.loads(jc_path.read_text(encoding="utf-8"))
-    bundle = load_holdout_dataset_v1()
+    bundle = load_holdout_dataset_v1(holdout_path)
     cases_by_id = {c.case_id: c for c in bundle.cases}
 
     return {
@@ -184,7 +193,201 @@ def load_and_verify_sealed_t4_artifacts(
         "cases_by_id": cases_by_id,
         "fp_sha256": actual_fp_sha,
         "jc_sha256": actual_jc_sha,
-        "holdout_sha256": actual_holdout_sha,
+        "holdout_sha256": actual_holdout_lf_sha,
+        "holdout_raw_sha256": actual_holdout_raw_sha,
+    }
+
+
+def verify_real_sealed_t4_evidence(
+    *,
+    evidence_root: Path = DEFAULT_EVIDENCE_ROOT,
+    holdout_path: Path = DEFAULT_HOLDOUT_PATH,
+) -> dict[str, Any]:
+    """Fail-loud standalone verification against real historical Stage 2.4C sealed T4 artifacts.
+
+    Raises FileNotFoundError when evidence files are missing and ValueError/AssertionError on
+    any digest or metric mismatch. Never skips and never falls back to synthetic fixtures.
+    """
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app.eval.harness.regression import IncomparableRunsError, compare_eval_runs_paired
+
+    loaded = load_and_verify_sealed_t4_artifacts(
+        evidence_root=evidence_root,
+        holdout_path=holdout_path,
+    )
+    fp = loaded["fp_data"]
+    jc = loaded["jc_data"]
+    diag_map = _pair_first_pass_ledger(fp)
+    if len(diag_map) != 56:
+        raise ValueError(f"Expected 56 paired ledger entries, got {len(diag_map)}")
+
+    rec_by_idx = {idx: ev for idx, ev in enumerate(jc["recovery_ledger_events"], start=1)}
+    cum = jc["accounting"]["cumulative_budget_summary"]
+
+    _, hs_b0_fp, g_b0_fp = _build_run_aggregates(
+        fp["baseline_b0_results"],
+        arm="B0",
+        stage="first_pass",
+        diag_ledger_map=diag_map,
+        rec_ledger_by_idx=rec_by_idx,
+        cumulative_budget=cum,
+        source_artifact_sha256=loaded["fp_sha256"],
+        provenance_kind="IMPORTED_EVALUATION",
+    )
+    if not (
+        hs_b0_fp["provenance_kind"] == "IMPORTED_EVALUATION"
+        and hs_b0_fp["judge_available_count"] == 0
+        and hs_b0_fp["judge_unavailable_count"] == 28
+        and g_b0_fp == "GATE_FAIL"
+    ):
+        raise ValueError(f"Real B0 first_pass invariant mismatch: {hs_b0_fp}, gate={g_b0_fp}")
+
+    sm_b0, hs_b0, g_b0 = _build_run_aggregates(
+        jc["baseline_b0_results"],
+        arm="B0",
+        stage="final_rescored",
+        diag_ledger_map=diag_map,
+        rec_ledger_by_idx=rec_by_idx,
+        cumulative_budget=cum,
+        source_artifact_sha256=loaded["jc_sha256"],
+        provenance_kind="FINAL_RESCORED",
+    )
+    if not (
+        hs_b0["provenance_kind"] == "FINAL_RESCORED"
+        and hs_b0["is_second_full_e2e_run"] is False
+        and sm_b0["pass_count"] == 27
+        and sm_b0["total_cases"] == 28
+        and sm_b0["avg_judge_score"] == 91.2
+        and sm_b0["avg_overall_score"] == 95.05
+        and g_b0 == "GATE_FAIL"
+    ):
+        raise ValueError(f"Real B0 final_rescored invariant mismatch: {sm_b0}, {hs_b0}, gate={g_b0}")
+
+    sm_c1, hs_c1, g_c1 = _build_run_aggregates(
+        jc["candidate_c1_results"],
+        arm="C1",
+        stage="final_rescored",
+        diag_ledger_map=diag_map,
+        rec_ledger_by_idx=rec_by_idx,
+        cumulative_budget=cum,
+        source_artifact_sha256=loaded["jc_sha256"],
+        provenance_kind="FINAL_RESCORED",
+    )
+    if not (
+        sm_c1["pass_count"] == 28
+        and sm_c1["total_cases"] == 28
+        and sm_c1["avg_judge_score"] == 88.79
+        and sm_c1["avg_overall_score"] == 94.09
+        and hs_c1["cumulative_budget_summary"]["requests_issued"] == 225
+        and g_c1 == "GATE_PASS"
+    ):
+        raise ValueError(f"Real C1 final_rescored invariant mismatch: {sm_c1}, {hs_c1}, gate={g_c1}")
+
+    def _make_run(name: str, rows: list[dict[str, Any]], *, track: str = "T4_LIVE_LLM_BUDGETED") -> Any:
+        cases = []
+        for r in rows:
+            cases.append(
+                SimpleNamespace(
+                    id=uuid4(),
+                    incident_id=uuid4(),
+                    case_id=r["case_id"],
+                    attempt_number=_trial_attempt(r["trial_id"]),
+                    rule_score=r["rule_score"],
+                    judge_score=r["judge_score"],
+                    overall_score=r["overall_score"],
+                    evaluation_status="EVALUATED",
+                    judge_status=r["judge_status"],
+                    gate_status=r["gate_status"],
+                    failure_category=r["failure_category"],
+                    canonical_prediction=r.get("agreed_root_cause") or "insufficient_evidence",
+                    l1_assertions={"hard_passed": r["l1_hard_passed"]},
+                    l2_groundedness={"summary_counts": r["l2_counts"]},
+                    l4_gate={"gate_reasons": r["l4_reasons"]},
+                    judge_rationale={"reasoning": r["judge_reasoning"]},
+                    qcp_metrics={"duration_ms": r["latency_ms"], "judge_duration_ms": r["judge_latency_ms"]},
+                    usage_telemetry={"usage_status": "RECORDED", "total_tokens": 1000, "estimated_cost_usd": 0.001},
+                    rule_breakdown={
+                        "ground_truth_hit": r["ground_truth_hit"],
+                        "expect_reject": r["expect_reject"],
+                        "expected_rejection_honored": r["expected_rejection_honored"],
+                        "expected_root_cause": None if r["expect_reject"] else r["expected_canonical_root_cause"],
+                    },
+                    case_spec={"case_id": r["case_id"], "expect_reject": r["expect_reject"]},
+                )
+            )
+        return SimpleNamespace(
+            id=uuid4(),
+            status="COMPLETED",
+            model_tag="deepseek-flash",
+            prompt_version=name,
+            dataset_version="phase9.0-holdout-v1.0",
+            dataset_hash=loaded["holdout_sha256"],
+            execution_track=track,
+            scorer_version="v2.2-task-contract-gated",
+            taxonomy_version="taxonomy-v1.0-stage21",
+            gate_config_version="gate-v1.0-stage22",
+            sampling_config={"repeats_per_case": 2},
+            case_results=cases,
+        )
+
+    base = _make_run("B0", jc["baseline_b0_results"])
+    target = _make_run("C1", jc["candidate_c1_results"])
+    paired = compare_eval_runs_paired(base, target)
+    tps = paired["trial_pair_summary"]
+    if not (
+        tps["total_pairs"] == 28
+        and tps["gate_status_counts"]["Improved"] == 1
+        and tps["gate_status_counts"]["Regressed"] == 0
+        and tps["gate_status_counts"]["Unchanged"] == 27
+        and tps["judge_score_counts"]["Improved"] == 7
+        and tps["judge_score_counts"]["Regressed"] == 17
+        and tps["judge_score_counts"]["Unchanged"] == 4
+        and tps["overall_score_counts"]["Improved"] == 7
+        and tps["overall_score_counts"]["Regressed"] == 17
+        and tps["overall_score_counts"]["Unchanged"] == 4
+    ):
+        raise ValueError(f"Real paired trial invariant mismatch: {tps}")
+
+    wrong_track = _make_run("T1", jc["candidate_c1_results"], track="T1_DETERMINISTIC")
+    try:
+        compare_eval_runs_paired(base, wrong_track)
+        raise ValueError("Expected EXECUTION_TRACK_MISMATCH to be raised")
+    except IncomparableRunsError as exc:
+        if exc.code != "EXECUTION_TRACK_MISMATCH":
+            raise ValueError(f"Unexpected mismatch code: {exc.code}") from exc
+
+    return {
+        "evidence_kind": "REAL_SEALED_T4_HISTORICAL_EVIDENCE",
+        "status": "VERIFIED",
+        "holdout_lf_sha256": loaded["holdout_sha256"],
+        "holdout_raw_sha256": loaded["holdout_raw_sha256"],
+        "fp_sha256": loaded["fp_sha256"],
+        "jc_sha256": loaded["jc_sha256"],
+        "paired_ledger_entries": len(diag_map),
+        "b0_first_pass": {"judge_available": 0, "judge_unavailable": 28, "gate_status": g_b0_fp},
+        "b0_final_rescored": {
+            "pass_count": sm_b0["pass_count"],
+            "total_cases": sm_b0["total_cases"],
+            "avg_judge_score": sm_b0["avg_judge_score"],
+            "avg_overall_score": sm_b0["avg_overall_score"],
+            "gate_status": g_b0,
+        },
+        "c1_final_rescored": {
+            "pass_count": sm_c1["pass_count"],
+            "total_cases": sm_c1["total_cases"],
+            "avg_judge_score": sm_c1["avg_judge_score"],
+            "avg_overall_score": sm_c1["avg_overall_score"],
+            "requests_issued": hs_c1["cumulative_budget_summary"]["requests_issued"],
+            "gate_status": g_c1,
+        },
+        "paired_trial_summary": {
+            "total_pairs": tps["total_pairs"],
+            "gate_status_counts": tps["gate_status_counts"],
+            "judge_score_counts": tps["judge_score_counts"],
+            "overall_score_counts": tps["overall_score_counts"],
+        },
     }
 
 

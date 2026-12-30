@@ -11,6 +11,7 @@ Closes DR-C1 and DR-C2:
 from __future__ import annotations
 
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Literal
@@ -177,6 +178,12 @@ class GoldenDatasetV2(BaseModel):
                     f"Case {case.case_id}: dataset_version {case.dataset_version!r} != {self.dataset_version!r}"
                 )
         return self
+
+
+def compute_lf_normalized_sha256(path: Path) -> str:
+    """Compute cross-platform SHA-256 over file bytes with CRLF normalized to LF."""
+    normalized = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(normalized).hexdigest()
 
 
 def load_golden_dataset_v2(path: Path | None = None) -> GoldenDatasetV2:

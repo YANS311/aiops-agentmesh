@@ -14,6 +14,7 @@ jobs:
   backend-ci:
     name: Backend (PG16 + Redis 7 + Alembic + Pytest)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
@@ -106,6 +107,7 @@ jobs:
   frontend-ci:
     name: Frontend Build & Prod Compose Validation
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -158,6 +160,7 @@ jobs:
   security-ci:
     name: Security & Supply-Chain Gate (Gitleaks + pip-audit + npm audit + Trivy)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository (full history)
@@ -198,11 +201,13 @@ jobs:
           npm audit --audit-level=high --json > ../npm-audit-report.json
 
       - name: Build Docker images for Trivy vulnerability scan
+        timeout-minutes: 10
         run: |
-          docker build -t aiops-agentmesh-backend:ci ./backend
+          docker build --build-arg PIP_INDEX_URL=https://pypi.org/simple -t aiops-agentmesh-backend:ci ./backend
           docker build -t aiops-agentmesh-frontend:ci ./frontend
 
       - name: Run Trivy scan on backend Docker image
+        timeout-minutes: 5
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           version: "v0.77.0"
@@ -214,6 +219,7 @@ jobs:
           exit-code: "1"
 
       - name: Run Trivy scan on frontend Docker image
+        timeout-minutes: 5
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           version: "v0.77.0"
@@ -240,6 +246,7 @@ jobs:
   agent-harness-t1-t2-gate:
     name: Agent Harness Deterministic T1/T2 Quality Gate (No Paid LLM)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       LLM_PROVIDER: mock
       ENABLE_LIVE_REMEDIATION: "false"
