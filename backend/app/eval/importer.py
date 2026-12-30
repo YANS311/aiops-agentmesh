@@ -500,6 +500,8 @@ async def import_sealed_t4_eval(
                                 "agreed_root_cause": r.get("agreed_root_cause"),
                                 "consensus_confidence": r.get("confidence"),
                                 "evidence_sufficient": r.get("evidence_sufficient"),
+                                "reason": str(r.get("summary") or ""),
+                                "hypotheses": [],
                             },
                         },
                         root_cause_summary=str(r.get("summary") or "")[:400],
