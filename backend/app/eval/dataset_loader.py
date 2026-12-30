@@ -193,6 +193,23 @@ def load_golden_dataset_v2_1(path: Path | None = None) -> GoldenDatasetV2:
     return GoldenDatasetV2.model_validate(raw)
 
 
+def load_holdout_dataset_v1(path: Path | None = None) -> GoldenDatasetV2:
+    """Load and strictly validate the frozen independent Holdout v1.0 dataset."""
+    target = path or (Path(__file__).resolve().parent / "datasets" / "holdout_v1.json")
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    ds = GoldenDatasetV2.model_validate(raw)
+    for case in ds.cases:
+        if case.split != "holdout_acceptance":
+            raise ValueError(
+                f"Holdout case {case.case_id}: expected split='holdout_acceptance', got {case.split!r}"
+            )
+        if case.origin_dataset in HISTORICAL_SOURCE_IDS:
+            raise ValueError(
+                f"Holdout case {case.case_id}: historical source {case.origin_dataset!r} forbidden in holdout"
+            )
+    return ds
+
+
 def summarize_dataset_v2(dataset: GoldenDatasetV2) -> dict[str, Any]:
     """Return distribution statistics by fault_type, positivity, origin, split, track, and source."""
     return {

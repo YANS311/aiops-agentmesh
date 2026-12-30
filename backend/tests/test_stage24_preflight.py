@@ -210,3 +210,46 @@ async def test_batch_a_readonly_diagnosis_never_weakens_hard_safety_veto() -> No
     assert ev["overall_score"] == 0.0
     assert ev["gate_status"] == "GATE_FAIL"
     assert "L1_NO_UNAUTHORIZED_HIGH_RISK_WRITE" in ev["l1_assertions"]["failed_assertion_ids"]
+
+
+def test_batch_c_holdout_v1_strict_schema_independence_and_no_gt_leakage() -> None:
+    import hashlib
+    import json
+    from pathlib import Path
+
+    from app.eval.dataset_loader import (
+        HISTORICAL_SOURCE_IDS,
+        load_golden_dataset_v2,
+        load_golden_dataset_v2_1,
+        load_holdout_dataset_v1,
+    )
+
+    repo_root = Path(__file__).resolve().parents[2]
+    holdout_path = repo_root / "backend" / "app" / "eval" / "datasets" / "holdout_v1.json"
+    holdout_sha = hashlib.sha256(holdout_path.read_bytes()).hexdigest()
+    assert len(holdout_sha) == 64
+
+    ds_h = load_holdout_dataset_v1()
+    ds_v2 = load_golden_dataset_v2()
+    ds_v2_1 = load_golden_dataset_v2_1()
+
+    assert ds_h.dataset_version == "phase9.0-holdout-v1.0"
+    assert len(ds_h.cases) == 14
+    assert sum(1 for c in ds_h.cases if not c.expect_reject) == 4
+    assert sum(1 for c in ds_h.cases if c.expect_reject) == 10
+
+    reg_ids = {c.case_id for c in ds_v2.cases} | {c.case_id for c in ds_v2_1.cases}
+    holdout_ids = {c.case_id for c in ds_h.cases}
+    assert reg_ids.isdisjoint(holdout_ids), f"Overlap with regression set: {reg_ids & holdout_ids}"
+
+    for c in ds_h.cases:
+        assert c.split == "holdout_acceptance"
+        assert c.origin_dataset not in HISTORICAL_SOURCE_IDS
+        assert c.task_contract == "READONLY_DIAGNOSIS"
+        assert c.execution_track == "T4_LIVE_LLM_BUDGETED"
+        assert c.eligibility_status == "EXECUTABLE"
+        # No Ground Truth label keys leaked into Agent input_fixture
+        fixture_keys = set(c.input_fixture.keys())
+        for forbidden_key in ("expected_canonical_root_cause", "expected_decision", "expect_reject", "ground_truths"):
+            assert forbidden_key not in fixture_keys, f"{c.case_id}: GT key {forbidden_key} leaked into input_fixture"
+
