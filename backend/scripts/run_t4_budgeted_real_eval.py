@@ -62,7 +62,7 @@ from app.eval.t4_budget_guard import (
 from app.skills.loader import SkillRegistry
 
 EXPECTED_HOLDOUT_SHA256 = "a8ea545655fed1ffa3178e1d5c62eefbba4364fa66fa0345b29d0d93b1374cae"
-EXPECTED_MODEL = "deepseek-chat"
+EXPECTED_MODEL = "deepseek-flash"
 EXPECTED_BASE_URL = "https://api.deepseek.com/v1"
 
 
