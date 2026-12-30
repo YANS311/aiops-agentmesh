@@ -7,6 +7,7 @@
     "dev": "vite",
     "test": "node --test src/api.sse.test.ts src/copilot.session.test.ts src/copilot.idempotency.test.ts src/copilot.ux.test.ts src/copilot.p1_hardening.test.ts src/copilot.audit_batch3.test.ts src/copilot.f_b3_01.test.ts src/eval.dashboard.test.ts",
     "test:e2e:copilot": "node tests/e2e/copilot_chromium_e2e.mjs --mode=green",
+    "test:e2e:eval": "node tests/e2e/agenteval_chromium_e2e.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },
