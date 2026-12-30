@@ -48,6 +48,13 @@ EvidenceSourceTag = Literal["LIVE", "MOCK", "MIXED", "UNAVAILABLE"]
 
 ExpectedDecision = Literal["CONSENSUS_REACHED", "CONFLICT_FAIL_CLOSED"]
 
+EligibilityStatus = Literal[
+    "EXECUTABLE",
+    "FIXTURE_INCOMPLETE",
+    "COMPONENT_UNIT_ONLY",
+    "REPLAY_ONLY",
+]
+
 
 class DatasetSourceProvenance(BaseModel):
     """Audit record documenting each historical source folded into Golden Dataset v2."""
@@ -86,6 +93,8 @@ class GoldenCaseV2(BaseModel):
     grounding_facts: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
     deprecated: bool = False
+    eligibility_status: EligibilityStatus = "EXECUTABLE"
+    eligibility_reason: str | None = None
 
     @model_validator(mode="after")
     def _validate_governance_rules(self) -> "GoldenCaseV2":
@@ -136,6 +145,12 @@ class GoldenCaseV2(BaseModel):
                     raise ValueError(
                         f"Case {self.case_id}: LIVE positive contains legacy Mock magic number {magic!r}"
                     )
+        if self.eligibility_status != "EXECUTABLE" and not (
+            isinstance(self.eligibility_reason, str) and self.eligibility_reason.strip()
+        ):
+            raise ValueError(
+                f"Case {self.case_id}: eligibility_status={self.eligibility_status!r} requires non-empty eligibility_reason"
+            )
         return self
 
 
@@ -162,8 +177,15 @@ class GoldenDatasetV2(BaseModel):
 
 
 def load_golden_dataset_v2(path: Path | None = None) -> GoldenDatasetV2:
-    """Load and strictly validate Golden Dataset v2 JSON."""
+    """Load and strictly validate Golden Dataset v2 JSON (v2.0 default kept untouched)."""
     target = path or (Path(__file__).resolve().parent / "datasets" / "harness_v2.json")
+    raw = json.loads(target.read_text(encoding="utf-8"))
+    return GoldenDatasetV2.model_validate(raw)
+
+
+def load_golden_dataset_v2_1(path: Path | None = None) -> GoldenDatasetV2:
+    """Load and strictly validate Golden Dataset v2.1 JSON with explicit eligibility metadata."""
+    target = path or (Path(__file__).resolve().parent / "datasets" / "harness_v2_1.json")
     raw = json.loads(target.read_text(encoding="utf-8"))
     return GoldenDatasetV2.model_validate(raw)
 
@@ -185,5 +207,8 @@ def summarize_dataset_v2(dataset: GoldenDatasetV2) -> dict[str, Any]:
         "by_evidence_source": dict(sorted(Counter(c.evidence_source for c in dataset.cases).items())),
         "by_execution_mode": dict(sorted(Counter(c.execution_mode for c in dataset.cases).items())),
         "by_family": dict(sorted(Counter(c.family for c in dataset.cases).items())),
+        "by_eligibility_status": dict(
+            sorted(Counter(c.eligibility_status for c in dataset.cases).items())
+        ),
         "source_inventory": [s.model_dump() for s in dataset.source_inventory],
     }
