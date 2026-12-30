@@ -92,8 +92,8 @@ async def test_batch_b_track_aware_contract_correct_abstention_and_real_miss() -
     from app.eval.runner import synthesize_case_incident_state
     from app.skills.loader import SkillRegistry
 
-    assert SCORER_VERSION == "v2.1-track-aware-gated"
-    assert EVALUATION_CONTRACT_VERSION == "v2.1-track-aware"
+    assert SCORER_VERSION == "v2.2-task-contract-gated"
+    assert EVALUATION_CONTRACT_VERSION == "v2.2-task-contract"
 
     ds = load_golden_dataset_v2_1()
     llm = MockLLMProvider()
@@ -247,7 +247,7 @@ def test_batch_d_smoke_balanced_and_full_coverage_recomputable(tmp_path: Path) -
     f_rep = json.loads((f_dir / "ci_gate_report.json").read_text(encoding="utf-8"))
     assert f_rep["gate_mode"] == "FULL_REGRESSION"
     assert f_rep["dataset_version"] == "phase9.0-harness-v2.1"
-    assert f_rep["scorer_version"] == "v2.1-track-aware-gated"
+    assert f_rep["scorer_version"] == "v2.2-task-contract-gated"
     assert f_rep["eligible_cases"] == 64
     assert f_rep["selected_cases"] == 64
     assert f_rep["executed_cases"] == 64

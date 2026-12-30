@@ -76,12 +76,14 @@ def test_ci_gate_normal_t1_t2_pass_creates_unique_reports(tmp_path: Path) -> Non
 
 
 def test_ci_gate_fails_on_candidate_regression(tmp_path: Path) -> None:
+    from app.eval.engine import SCORER_VERSION
+
     baseline_path = tmp_path / "baseline.json"
     baseline_path.write_text(
         json.dumps(
             {
                 "dataset_version": "phase9.0-harness-v2.1",
-                "scorer_version": "v2.1-track-aware-gated",
+                "scorer_version": SCORER_VERSION,
                 "min_pass_rate": 1.0,
                 "min_avg_score": 99.9,
             }

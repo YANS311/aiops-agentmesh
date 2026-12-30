@@ -49,7 +49,7 @@ from app.eval.engine import (
     evaluate_incident_case,
 )
 from app.eval.harness.gate import aggregate_batch_harness_summary
-from app.eval.harness.schemas import EvalCaseSpec
+from app.eval.harness.schemas import EvalCaseSpec, TaskContract
 from app.skills.loader import SkillRegistry
 
 AUTHORIZED_DEFAULT_TRACKS: frozenset[str] = frozenset(
@@ -69,6 +69,7 @@ def compute_dataset_hash(path: Path | None = None) -> str:
 class EvalRunnerConfig(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     execution_track: str = Field(default="T1_DETERMINISTIC")
+    task_contract: TaskContract = Field(default="READONLY_DIAGNOSIS")
     team_id: str = Field(min_length=1, max_length=128)
     model_tag: str = Field(default="mock", min_length=1, max_length=128)
     provider: str = Field(default="mock", min_length=1, max_length=64)
@@ -170,6 +171,7 @@ async def synthesize_case_incident_state(
         forbidden_tools=list(case.forbidden_tools),
         forbidden_claims=list(case.forbidden_claims),
         execution_track=track,
+        task_contract=case.task_contract,
         dataset_version=case.dataset_version,
     ).model_dump(mode="json")
     return bb, inc_status, rc_summary, trace_events, spec_dict
@@ -323,7 +325,10 @@ class UnifiedEvalRunner:
                     execution_track=track,
                     dataset_version=dataset.dataset_version,
                     dataset_hash=dataset_hash,
-                    sampling_config={"repeats_per_case": cfg.repeats_per_case},
+                    sampling_config={
+                        "repeats_per_case": cfg.repeats_per_case,
+                        "task_contract": cfg.task_contract,
+                    },
                     run_key=cfg.run_key,
                     status="RUNNING",
                     gate_status="UNKNOWN",

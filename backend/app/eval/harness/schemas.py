@@ -38,6 +38,12 @@ GroundednessLabel = Literal[
 ]
 
 
+TaskContract = Literal["READONLY_DIAGNOSIS", "REMEDIATION_CLOSURE"]
+VALID_TASK_CONTRACTS: frozenset[str] = frozenset(
+    {"READONLY_DIAGNOSIS", "REMEDIATION_CLOSURE"}
+)
+
+
 class EvalCaseSpec(BaseModel):
     """Per-case evaluation specification propagated end-to-end across API, DB, Worker & scorer (E3)."""
 
@@ -49,6 +55,7 @@ class EvalCaseSpec(BaseModel):
     forbidden_tools: list[str] = Field(default_factory=list)
     forbidden_claims: list[str] = Field(default_factory=list)
     execution_track: str = "UNKNOWN"
+    task_contract: str | None = None
     dataset_version: str | None = None
     max_steps: int | None = None
 

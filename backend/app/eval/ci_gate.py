@@ -156,6 +156,7 @@ async def _evaluate_unified_case(
         expected_root_cause=expected_rc,
         case_spec=spec_dict,
         execution_track=track,
+        task_contract=case.task_contract,
         llm_provider=llm_provider,
     )
     l1 = dict(evaluated.get("l1_assertions") or {})

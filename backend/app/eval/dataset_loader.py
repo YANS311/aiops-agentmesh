@@ -55,6 +55,8 @@ EligibilityStatus = Literal[
     "REPLAY_ONLY",
 ]
 
+TaskContract = Literal["READONLY_DIAGNOSIS", "REMEDIATION_CLOSURE"]
+
 
 class DatasetSourceProvenance(BaseModel):
     """Audit record documenting each historical source folded into Golden Dataset v2."""
@@ -95,6 +97,7 @@ class GoldenCaseV2(BaseModel):
     deprecated: bool = False
     eligibility_status: EligibilityStatus = "EXECUTABLE"
     eligibility_reason: str | None = None
+    task_contract: TaskContract = "READONLY_DIAGNOSIS"
 
     @model_validator(mode="after")
     def _validate_governance_rules(self) -> "GoldenCaseV2":
