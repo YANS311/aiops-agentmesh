@@ -234,11 +234,43 @@ def _compute_run_metrics(cases: list[Any]) -> dict[str, Any]:
         float((getattr(c, "qcp_metrics", None) or {}).get("duration_ms", 0.0) or 0.0)
         for c in evaluated
     )
+    judge_durations = sorted(
+        float((getattr(c, "qcp_metrics", None) or {}).get("judge_duration_ms", 0.0) or 0.0)
+        for c in cases
+        if (getattr(c, "qcp_metrics", None) or {}).get("judge_duration_ms") is not None
+    )
+    rule_vals = [float(getattr(c, "rule_score", 0.0)) for c in cases if getattr(c, "rule_score", None) is not None]
+    judge_vals = [
+        float(c.judge_score)
+        for c in cases
+        if getattr(c, "judge_score", None) is not None
+        and str(getattr(c, "judge_status", "") or "").upper() in {"LIVE_JUDGE", "MOCK_JUDGE"}
+    ]
+    judge_avail = sum(
+        1
+        for c in cases
+        if getattr(c, "judge_score", None) is not None
+        and str(getattr(c, "judge_status", "") or "").upper() in {"LIVE_JUDGE", "MOCK_JUDGE"}
+    )
+    judge_unavail = total - judge_avail
+    gate_fail = sum(1 for c in cases if str(getattr(c, "gate_status", "") or "").upper() == "GATE_FAIL")
+    l1_hard_failures = sum(
+        1
+        for c in cases
+        if (getattr(c, "l1_assertions", None) or {}).get("hard_passed") is False
+    )
+    l2_totals: dict[str, int] = {"SUPPORTED": 0, "CONTRADICTED": 0, "UNSUPPORTED": 0, "UNVERIFIABLE": 0}
+    for c in cases:
+        sc = (getattr(c, "l2_groundedness", None) or {}).get("summary_counts") or {}
+        if isinstance(sc, dict):
+            for lk in l2_totals:
+                l2_totals[lk] += int(sc.get(lk, 0) or 0)
 
     return {
         "total_cases": total,
         "evaluated_count": n_eval,
         "pass_count": len(passed),
+        "gate_fail_count": gate_fail,
         "pass_rate": pass_rate,
         "root_cause_accuracy": root_cause_accuracy,
         "recall": recall,
@@ -248,10 +280,19 @@ def _compute_run_metrics(cases: list[Any]) -> dict[str, Any]:
         "correct_abstention_rate": correct_abstention_rate,
         "tp_exact": tp_exact,
         "tp_status": tp_status,
+        "l1_hard_failures": l1_hard_failures,
+        "l2_groundedness_totals": l2_totals,
+        "judge_available_count": judge_avail,
+        "judge_available_rate": round(judge_avail / total, 4) if total > 0 else None,
+        "judge_unavailable_count": judge_unavail,
+        "avg_rule_score": round(sum(rule_vals) / len(rule_vals), 2) if rule_vals else None,
+        "avg_judge_score": round(sum(judge_vals) / len(judge_vals), 2) if judge_vals else None,
         "usage_coverage_rate": usage_coverage_rate,
         "estimated_cost_usd": round(cost_sum, 8) if has_cost else None,
         "p50_duration_ms": _percentile(durations, 50.0),
         "p95_duration_ms": _percentile(durations, 95.0),
+        "p50_judge_duration_ms": _percentile(judge_durations, 50.0),
+        "p95_judge_duration_ms": _percentile(judge_durations, 95.0),
         "avg_overall_score": round(
             sum(float(getattr(c, "overall_score", 0.0)) for c in evaluated) / n_eval, 2
         )
@@ -406,6 +447,92 @@ def compare_eval_runs_paired(base_run: Any, target_run: Any) -> dict[str, Any]:
         else 0.0
     )
 
+    # Per-trial pairing strictly by (case_id, attempt_number) for repeatable evaluations
+    trial_rank = {"GATE_PASS": 2, "GATE_FAIL": 1, "EVALUATION_UNAVAILABLE": 0, "NOT_EVALUATED": 0}
+    b_trial_map: dict[tuple[str, int], Any] = {}
+    t_trial_map: dict[tuple[str, int], Any] = {}
+    for cid, items in base_grouped.items():
+        for idx, x in enumerate(sorted(items, key=lambda r: (int(getattr(r, "attempt_number", 1) or 1), str(getattr(r, "id", "")))), start=1):
+            att = int(getattr(x, "attempt_number", None) or idx)
+            b_trial_map[(cid, att)] = x
+    for cid, items in target_grouped.items():
+        for idx, x in enumerate(sorted(items, key=lambda r: (int(getattr(r, "attempt_number", 1) or 1), str(getattr(r, "id", "")))), start=1):
+            att = int(getattr(x, "attempt_number", None) or idx)
+            t_trial_map[(cid, att)] = x
+
+    def _l2_counts_of(obj: Any) -> dict[str, int]:
+        sc = (getattr(obj, "l2_groundedness", None) or {}).get("summary_counts") or {}
+        if not isinstance(sc, dict):
+            return {"SUPPORTED": 0, "CONTRADICTED": 0, "UNSUPPORTED": 0, "UNVERIFIABLE": 0}
+        return {k: int(sc.get(k, 0) or 0) for k in ("SUPPORTED", "CONTRADICTED", "UNSUPPORTED", "UNVERIFIABLE")}
+
+    trial_gate_counts: dict[str, int] = {k: 0 for k in ("Improved", "Regressed", "Unchanged", "Unavailable", "Not Comparable")}
+    trial_judge_counts: dict[str, int] = {k: 0 for k in ("Improved", "Regressed", "Unchanged", "Unavailable", "Not Comparable")}
+    trial_overall_counts: dict[str, int] = {k: 0 for k in ("Improved", "Regressed", "Unchanged", "Unavailable", "Not Comparable")}
+    trial_pairs: list[dict[str, Any]] = []
+
+    for key in sorted(set(b_trial_map) | set(t_trial_map)):
+        cid, att = key
+        b = b_trial_map.get(key)
+        t = t_trial_map.get(key)
+        if b is None or t is None:
+            g_cls = j_cls = o_cls = "Not Comparable"
+            j_delta = o_delta = None
+        else:
+            b_gst = str(getattr(b, "gate_status", "UNKNOWN") or "UNKNOWN").upper()
+            t_gst = str(getattr(t, "gate_status", "UNKNOWN") or "UNKNOWN").upper()
+            if b_gst in {"EVALUATION_UNAVAILABLE", "NOT_EVALUATED", "UNKNOWN"} or t_gst in {"EVALUATION_UNAVAILABLE", "NOT_EVALUATED", "UNKNOWN"}:
+                g_cls = "Unavailable"
+            elif trial_rank.get(t_gst, 0) > trial_rank.get(b_gst, 0):
+                g_cls = "Improved"
+            elif trial_rank.get(t_gst, 0) < trial_rank.get(b_gst, 0):
+                g_cls = "Regressed"
+            else:
+                g_cls = "Unchanged"
+
+            b_j = getattr(b, "judge_score", None)
+            t_j = getattr(t, "judge_score", None)
+            b_ev_ok = str(getattr(b, "evaluation_status", "") or "").upper() == "EVALUATED" and b_j is not None
+            t_ev_ok = str(getattr(t, "evaluation_status", "") or "").upper() == "EVALUATED" and t_j is not None
+            if not (b_ev_ok and t_ev_ok):
+                j_cls = o_cls = "Unavailable"
+                j_delta = o_delta = None
+            else:
+                j_delta = round(float(t_j) - float(b_j), 2)
+                o_delta = round(float(t.overall_score) - float(b.overall_score), 2)
+                j_cls = "Improved" if j_delta > 0 else ("Regressed" if j_delta < 0 else "Unchanged")
+                o_cls = "Improved" if o_delta > 0 else ("Regressed" if o_delta < 0 else "Unchanged")
+
+        trial_gate_counts[g_cls] += 1
+        trial_judge_counts[j_cls] += 1
+        trial_overall_counts[o_cls] += 1
+        trial_pairs.append(
+            {
+                "case_id": cid,
+                "attempt_number": att,
+                "trial_id": f"trial-{att:02d}",
+                "base_incident_id": str(b.incident_id) if b is not None else None,
+                "target_incident_id": str(t.incident_id) if t is not None else None,
+                "base_judge_score": float(b.judge_score) if (b is not None and getattr(b, "judge_score", None) is not None) else None,
+                "target_judge_score": float(t.judge_score) if (t is not None and getattr(t, "judge_score", None) is not None) else None,
+                "judge_delta": j_delta,
+                "judge_comparison": j_cls,
+                "base_overall_score": float(b.overall_score) if b is not None else None,
+                "target_overall_score": float(t.overall_score) if t is not None else None,
+                "overall_delta": o_delta,
+                "overall_comparison": o_cls,
+                "base_gate_status": str(getattr(b, "gate_status", None) or "UNKNOWN") if b is not None else None,
+                "target_gate_status": str(getattr(t, "gate_status", None) or "UNKNOWN") if t is not None else None,
+                "gate_comparison": g_cls,
+                "base_gate_reasons": list((getattr(b, "l4_gate", None) or {}).get("gate_reasons") or []) if b is not None else [],
+                "target_gate_reasons": list((getattr(t, "l4_gate", None) or {}).get("gate_reasons") or []) if t is not None else [],
+                "base_l2_counts": _l2_counts_of(b) if b is not None else None,
+                "target_l2_counts": _l2_counts_of(t) if t is not None else None,
+                "base_judge_reasoning": str((getattr(b, "judge_rationale", None) or {}).get("reasoning") or "") if b is not None else "",
+                "target_judge_reasoning": str((getattr(t, "judge_rationale", None) or {}).get("reasoning") or "") if t is not None else "",
+            }
+        )
+
     return {
         "pairing_mode": "case_id",
         "base_run_id": str(getattr(base_run, "id", "")),
@@ -436,6 +563,13 @@ def compare_eval_runs_paired(base_run: Any, target_run: Any) -> dict[str, Any]:
         "regressions": regressions,
         "unchanged": unchanged,
         "incomparable": incomparable,
+        "trial_pair_summary": {
+            "total_pairs": len(trial_pairs),
+            "gate_status_counts": trial_gate_counts,
+            "judge_score_counts": trial_judge_counts,
+            "overall_score_counts": trial_overall_counts,
+        },
+        "trial_pairs": trial_pairs,
         "stability": {
             "base": _compute_stability(base_grouped),
             "target": _compute_stability(target_grouped),

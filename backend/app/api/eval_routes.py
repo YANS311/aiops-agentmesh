@@ -38,6 +38,11 @@ class EvalCaseResultOut(BaseModel):
     run_id: UUID
     incident_id: UUID
     case_id: str | None = None
+    attempt_number: int = 1
+    raw_prediction: str | None = None
+    canonical_prediction: str | None = None
+    effective_evidence_snapshot: dict[str, Any] = Field(default_factory=dict)
+    trace_summary: list[dict[str, Any]] = Field(default_factory=list)
     rule_score: float
     judge_score: float | None = None
     overall_score: float
@@ -62,6 +67,9 @@ class EvalRunSummaryOut(BaseModel):
     team_id: str | None = None
     name: str
     model_tag: str
+    provider: str = "UNKNOWN"
+    model_config_version: str = "UNKNOWN"
+    execution_mode: str = "UNKNOWN"
     prompt_version: str
     execution_track: str = "UNKNOWN"
     dataset_version: str | None = None
@@ -69,6 +77,8 @@ class EvalRunSummaryOut(BaseModel):
     scorer_version: str = "UNKNOWN"
     taxonomy_version: str = "UNKNOWN"
     gate_config_version: str = "UNKNOWN"
+    sampling_config: dict[str, Any] = Field(default_factory=dict)
+    run_key: str | None = None
     gate_status: str = "UNKNOWN"
     harness_summary: dict[str, Any] = Field(default_factory=dict)
     status: str
@@ -114,6 +124,11 @@ def _serialize_case(row: EvalCaseResult) -> EvalCaseResultOut:
         run_id=row.run_id,
         incident_id=row.incident_id,
         case_id=row.case_id,
+        attempt_number=int(row.attempt_number or 1),
+        raw_prediction=row.raw_prediction,
+        canonical_prediction=row.canonical_prediction,
+        effective_evidence_snapshot=dict(row.effective_evidence_snapshot or {}),
+        trace_summary=list(row.trace_summary or []),
         rule_score=row.rule_score,
         judge_score=row.judge_score,
         overall_score=row.overall_score,
@@ -140,6 +155,9 @@ def _serialize_run_summary(run: EvalRun) -> EvalRunSummaryOut:
         team_id=run.team_id,
         name=run.name,
         model_tag=run.model_tag,
+        provider=run.provider or "UNKNOWN",
+        model_config_version=run.model_config_version or "UNKNOWN",
+        execution_mode=run.execution_mode or "UNKNOWN",
         prompt_version=run.prompt_version,
         execution_track=run.execution_track or "UNKNOWN",
         dataset_version=run.dataset_version,
@@ -147,6 +165,8 @@ def _serialize_run_summary(run: EvalRun) -> EvalRunSummaryOut:
         scorer_version=run.scorer_version or "UNKNOWN",
         taxonomy_version=run.taxonomy_version or "UNKNOWN",
         gate_config_version=run.gate_config_version or "UNKNOWN",
+        sampling_config=dict(run.sampling_config or {}),
+        run_key=run.run_key,
         gate_status=run.gate_status or "UNKNOWN",
         harness_summary=dict(run.harness_summary or {}),
         status=run.status,
@@ -287,6 +307,8 @@ async def list_eval_runs_paged(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=10, ge=1, le=100),
     status_filter: str | None = Query(default=None, alias="status"),
+    execution_track: str | None = Query(default=None),
+    gate_status: str | None = Query(default=None),
     q: str | None = Query(default=None, max_length=128),
     sort_by: Literal["created_at", "completed_at", "name"] = Query(default="created_at"),
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
@@ -296,6 +318,10 @@ async def list_eval_runs_paged(
     stmt = select(EvalRun).where(EvalRun.team_id == actor_team)
     if status_filter and status_filter.strip():
         stmt = stmt.where(EvalRun.status == status_filter.strip())
+    if execution_track and execution_track.strip():
+        stmt = stmt.where(EvalRun.execution_track == execution_track.strip())
+    if gate_status and gate_status.strip():
+        stmt = stmt.where(EvalRun.gate_status == gate_status.strip())
     if q and q.strip():
         pattern = f"%{q.strip()}%"
         stmt = stmt.where(
@@ -332,6 +358,7 @@ async def list_eval_run_cases_paged(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     failure_category: str | None = Query(default=None),
+    gate_status: str | None = Query(default=None),
     sort_by: Literal["created_at", "overall_score", "rule_score", "judge_score"] = Query(
         default="created_at"
     ),
@@ -354,6 +381,8 @@ async def list_eval_run_cases_paged(
         stmt = select(EvalCaseResult).where(EvalCaseResult.run_id == run_id)
         if failure_category and failure_category.strip():
             stmt = stmt.where(EvalCaseResult.failure_category == failure_category.strip())
+        if gate_status and gate_status.strip():
+            stmt = stmt.where(EvalCaseResult.gate_status == gate_status.strip())
 
         sort_col = _EVAL_CASE_SORT_COLUMNS[sort_by]
         if sort_order == "asc":
@@ -399,16 +428,35 @@ async def export_eval_run(
             case_results=[_serialize_case(c) for c in run.case_results],
         )
     if export_format == "markdown":
+        hs = detail.harness_summary or {}
+        sm = detail.summary_metrics or {}
         lines = [
             f"# EvalRun Report: {detail.name}",
             "",
             f"- **ID**: `{detail.id}`",
             f"- **Team**: `{detail.team_id}`",
+            f"- **Provenance**: `{hs.get('provenance_kind') or detail.execution_mode}`",
+            f"- **Model / Provider**: `{detail.model_tag}` / `{detail.provider}`",
             f"- **Track**: `{detail.execution_track}`",
-            f"- **Gate Status**: `{detail.gate_status}`",
+            f"- **Task Contract**: `{hs.get('task_contract') or 'UNKNOWN'}`",
+            f"- **Dataset**: `{detail.dataset_version or 'UNKNOWN'}` (`{detail.dataset_hash or 'UNKNOWN'}`)",
+            f"- **Versions**: scorer=`{detail.scorer_version}`, taxonomy=`{detail.taxonomy_version}`, gate=`{detail.gate_config_version}`",
+            f"- **Status / Gate Status**: `{detail.status}` / `{detail.gate_status}`",
             f"- **Cases**: `{len(detail.case_results)}`",
+            f"- **Pass Rate / Gate Pass**: `{sm.get('pass_rate')}` ({sm.get('pass_count', 0)}/{sm.get('total_cases', len(detail.case_results))})",
+            f"- **Avg Rule / Judge / Overall**: `{sm.get('avg_rule_score')}` / `{sm.get('avg_judge_score')}` / `{sm.get('avg_overall_score')}`",
             "",
+            "| Case ID | Trial | Rule | Judge | Judge Status | Overall | Gate | Category |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
         ]
+        for c in detail.case_results:
+            js = f"{c.judge_score:.2f}" if c.judge_score is not None else c.judge_status
+            lines.append(
+                f"| `{c.case_id or str(c.incident_id)[:8]}` | `trial-{c.attempt_number:02d}` | "
+                f"{c.rule_score:.2f} | {js} | `{c.judge_status}` | {c.overall_score:.2f} | "
+                f"`{c.gate_status}` | `{c.failure_category}` |"
+            )
+        lines.append("")
         return PlainTextResponse("\n".join(lines), media_type="text/markdown")
     return detail
 

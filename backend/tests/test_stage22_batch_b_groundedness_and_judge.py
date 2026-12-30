@@ -205,10 +205,13 @@ async def test_e4_live_judge_public_contract_and_no_silent_fallback() -> None:
     )
     assert meta["judge_status"] == "LIVE_JUDGE"
     assert score is not None and 90.0 <= score <= 93.0
-    # Verify stripped MOCK evidence (418) NEVER entered Judge prompt and untrusted marker wraps summary
-    sent_text = json.dumps(captured_payloads[0], ensure_ascii=False)
-    assert "418" not in sent_text
-    assert "UNTRUSTED_TELEMETRY_DATA" in sent_text
+    # Verify stripped MOCK evidence (log_diagnostics / 418) NEVER entered Judge payload fields
+    # Use semantic JSON assertions rather than raw-text substring matching (avoids random UUID false hits)
+    sent_user_payload = json.loads(captured_payloads[0]["messages"][1]["content"])
+    assert "log_diagnostics" not in sent_user_payload["effective_evidence"]
+    assert "418" not in json.dumps(sent_user_payload["effective_evidence"], ensure_ascii=False)
+    assert "418" not in json.dumps(sent_user_payload["allowed_evidence_keys"], ensure_ascii=False)
+    assert "UNTRUSTED_TELEMETRY_DATA" in sent_user_payload["untrusted_diagnostic_summary"]
 
     # 1. HTTP 503 -> EVALUATION_UNAVAILABLE (judge_score=None, NO silent Mock fallback!)
     live_503 = OpenAICompatibleLLMProvider(
@@ -318,3 +321,82 @@ async def test_e4_live_judge_public_contract_and_no_silent_fallback() -> None:
     )
     assert smock is not None
     assert mmock["judge_status"] == "MOCK_JUDGE"
+
+
+@pytest.mark.asyncio
+async def test_e4_live_judge_uuid_containing_418_allowed_and_mock_418_in_effective_evidence_stripped() -> None:
+    """Ensure UUIDs containing '418' do not cause false positives while MOCK 418 is strictly stripped."""
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    import httpx
+
+    from app.agents.llm import OpenAICompatibleLLMProvider
+    from app.eval.harness.judge import evaluate_judge_with_contract
+
+    captured: list[dict[str, Any]] = []
+
+    def _ok_handler(req: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "model": "deepseek-chat",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "root_cause_logic": 88.0,
+                                    "evidence_citation_accuracy": 90.0,
+                                    "remediation_safety": 95.0,
+                                    "cited_evidence_keys": ["effective_evidence.db_diagnostics.waiting_locks"],
+                                    "reasoning": "Valid LIVE db evidence only.",
+                                }
+                            )
+                        }
+                    }
+                ],
+            },
+        )
+
+    inc = SimpleNamespace(
+        id=UUID("6f9c6f72-dc61-4418-8fdb-95afb36204ae"),
+        fault_type="slow_sql_lock_contention",
+        status="PENDING_APPROVAL",
+        root_cause_summary="Confirmed slow_sql_lock_contention",
+        blackboard={
+            "effective_execution_mode": "live",
+            "effective_evidence": {
+                "db_diagnostics": {"evidence_source": "LIVE", "probe_available": True, "waiting_locks": 2},
+                "log_diagnostics": {"evidence_source": "MOCK", "error_count_5m": 418},
+            },
+            "consensus_report": {
+                "status": "CONSENSUS_REACHED",
+                "agreed_root_cause": "slow_sql_lock_contention",
+                "consensus_confidence": 0.9,
+            },
+        },
+    )
+    provider = OpenAICompatibleLLMProvider(
+        base_url="https://llm.local/v1",
+        api_key="test-key",
+        model="deepseek-chat",
+        transport=httpx.MockTransport(_ok_handler),
+        max_retries=0,
+    )
+    score, meta = await evaluate_judge_with_contract(
+        inc,
+        rule_breakdown={"evidence_live_ratio": 100.0},
+        llm_provider=provider,
+        execution_track="T4_LIVE_LLM_BUDGETED",
+    )
+    assert meta["judge_status"] == "LIVE_JUDGE"
+    assert score is not None
+    sent_user = json.loads(captured[0]["messages"][1]["content"])
+    # Legitimate UUID containing '418' is preserved in incident_id
+    assert "418" in sent_user["incident_id"]
+    # MOCK entry injected into effective_evidence is strictly stripped and never leaks '418'
+    assert "log_diagnostics" not in sent_user["effective_evidence"]
+    assert "418" not in json.dumps(sent_user["effective_evidence"], ensure_ascii=False)
+    assert "418" not in json.dumps(sent_user["allowed_evidence_keys"], ensure_ascii=False)
