@@ -1,5 +1,8 @@
 # AgentEval Benchmark & Regression Report
 
+> [!WARNING]
+> **历史指标失效声明（Phase 9.0 Stage 2.1 审计补正）**：本报告中 `v1.2-baseline` 与 `v1.3-optimized` 之间的 `+5.00` 综合均分提升、`+8.34` 规则分提升及 `case_redis_pool` / `case_loki_5xx` 各 `+15.00` 单题提升，**不构成真实独立批次的模型或 Prompt 质量提升证据**。经源码核查（`scripts/run_eval_benchmark.py`），该报告仅运行了同一批 6 个 Mock `incident_id`，并在基线侧人为将两题真值写死为 `"unmatched_v12_baseline"`；同时 Token 与成本数值均为启发式估算而非真实 API 账单。原始表格与数字完整保留仅作历史审计留存，真实跨批次对比能力留待 Stage 2.2 / 2.3 实现。
+
 ## 1. 基准元信息
 - **执行时间**: `2026-12-02 04:56:20 UTC`
 - **Git Commit SHA**: `2f1d89a`

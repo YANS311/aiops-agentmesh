@@ -63,7 +63,7 @@ Production-grade multi-agent AIOps troubleshooting control plane built with **Py
   - **3-Layer Hybrid Engine** (`backend/app/eval/engine.py`): Combines deterministic **Rule Scorer (60%)** (LIVE evidence ratio, Fail-Closed safety compliance, `VERIFIED`/`SIMULATED`/`UNKNOWN` closure, optional Ground Truth match) + **LLM-as-a-Judge (40%)** (deterministic rubric in `mock` mode, JSON-tolerant in live mode) + **QCP Aggregation & Diagnostic Decision Tree** (`EVIDENCE_UNAVAILABLE` → `POLICY_BLOCKED` → `POSTCHECK_TIMEOUT` → `DIAGNOSIS_LOW_QUALITY` → `PASS`).
   - **Async Worker & Prometheus Metrics**: `eval_runs` (`PENDING`) are claimed asynchronously by `backend-worker` via PG16 `FOR UPDATE SKIP LOCKED`, exposing `aiops_eval_runs_total{status="completed|failed"}` and `aiops_eval_overall_score`.
   - **API Endpoints**: `POST /api/v1/eval/runs` (`SRE_APPROVER`), `GET /api/v1/eval/runs` / `GET /api/v1/eval/runs/{run_id}` (`VIEWER+`), and `GET /api/v1/eval/compare?base_run_id=...&target_run_id=...` (`VIEWER+`) computing `quality_delta`, `cost_delta`, `latency_delta_ms`, `regressions`, and `improvements`.
-  - **Golden Dataset Benchmark Runner**: Run `SRE_APPROVER_TOKEN=... python scripts/run_eval_benchmark.py --report docs/EVAL_BENCHMARK_REPORT.md` to execute the 6-case Golden Dataset across two prompt versions and export [docs/EVAL_BENCHMARK_REPORT.md](docs/EVAL_BENCHMARK_REPORT.md).
+  - **Golden Dataset Benchmark Runner**: Run `SRE_APPROVER_TOKEN=... python scripts/run_eval_benchmark.py --report docs/EVAL_BENCHMARK_REPORT.md` to execute the legacy 6-case Mock benchmark and export [docs/EVAL_BENCHMARK_REPORT.md](docs/EVAL_BENCHMARK_REPORT.md) *(Note: Phase 9.0 Stage 2.1 audit marked the legacy `+5.00` delta in `docs/EVAL_BENCHMARK_REPORT.md` as **invalidated** — it resulted from comparing the same 6 Mock `incident_id`s with hardcoded `"unmatched_v12_baseline"` ground truths, not two independent prompt runs. Real cross-run comparison is scheduled for Stage 2.2/2.3.)*
   - **Console AgentEval Panel (`Phase 10.2`)**: Built into the React Console (`AgentEval 评测与回归` tab, [`AgentEvalPanel.tsx`](frontend/src/components/AgentEvalPanel.tsx) & [`eval.ts`](frontend/src/api/eval.ts)) with RBAC-gated batch creation (`SRE_APPROVER`), QCP metric cards, 5-category failure-attribution breakdown + expandable `judge_rationale`, and dual-version regression diffing (`IMPROVED` / `REGRESSION`).
 
 ## Local Services & Ports
@@ -230,3 +230,39 @@ Full report: [docs/EVAL_REPORT.md](docs/EVAL_REPORT.md) | Raw JSON: [docs/eval_r
 | Root Cause Hit Rate | Pydantic JSON Pass Rate | Fail-Closed Block Rate | Avg / P95 Inference Latency | Total Token Usage | Redis `XPENDING` |
 | :---: | :---: | :---: | :---: | :---: | :---: |
 | **11/11 (100.00%)** | **44/44 (100.00%)** | **12/12 (100.00%)** | **2,047.48 ms / 3,361.36 ms** | **23,227** (13,807 in / 9,420 out) | **0** |
+
+## Phase 9.0 — Interactive Copilot & Agent Harness (Stage 1 – Stage 2.4D)
+
+Phase 9.0 transitions AgentMesh from infrastructure hardening into **interactive read-only troubleshooting (`Copilot`) and verifiable Agent Harness evaluation (`/eval`)**.
+
+### Key Delivered Capabilities
+
+- **Interactive Copilot (`/copilot`)**: Multi-turn read-only troubleshooting backed by Alembic `0013`–`0015`, durable `operation_id` idempotency across refresh/multi-tab/502 retries, authoritative `turn_epoch` / `version` concurrency control, team-scoped RBAC & DLQ isolation (`404` anti-enumeration), and SSE disconnect recovery with monotonic cursor merging.
+- **4-Layer Agent Harness (`L1`–`L4`)**:
+  - **Canonical Taxonomy (`Stage 2.1`)**: Controlled fault types with explicit synonym mapping, rejecting negated/healthy/ambiguous/unknown labels without bypassing the Evidence Sufficiency Gate.
+  - **L1–L4 Scoring & Quality Gate (`Stage 2.2`)**: Deterministic L1 hard assertions + L2 Groundedness (`SUPPORTED` / `CONTRADICTED` / `UNSUPPORTED` / `UNVERIFIABLE`) + Fail-Loud Live Judge (`0.60 * rule + 0.40 * judge`) + L3 trajectory/usage telemetry + L4 Gate where deterministic L1/L2 vetoes override high Judge scores.
+  - **CI Quality Gates & Paired Regression (`Stage 2.3`)**: `python -m app.eval.ci_gate --gate-mode smoke|full` (`14` balanced SMOKE / `64` FULL_REGRESSION executable cases on `phase9.0-harness-v2.1`) and protocol-checked paired regression (`case_id` + `attempt_number`).
+  - **AgentEval Dashboard (`/eval`, `Stage 2.4D`)**: Displays protocol/provenance metadata, explicit `UNKNOWN` / `NOT_APPLICABLE` / `UNAVAILABLE` / `NOT_EXECUTED` states (never coerced to `0` or `PASS`), L1–L4 drilldown with Trace/evidence/cost/latency, paired `B0 vs C1` regression with `409` incompatible-protocol guards, and JSON/Markdown exports.
+  - **Controlled Sealed-T4 Importer (`backend/scripts/import_sealed_t4_eval.py`)**: SHA-256-verified, idempotent CLI importer storing sealed runs under `IMPORTED_EVALUATION` / `FINAL_RESCORED` (no public HTTP write endpoint, no new migrations beyond `0017`).
+
+### Stage 2.4C Real LLM Holdout Results — Honest Disclosures
+
+- **Provenance**: `Category 3: REAL_LLM + SYNTHETIC_TEST_FIXTURE` (`deepseek-flash`, `temperature=0.1`, `https://api.deepseek.com/v1`), **`14` Holdout cases (`4` positive / `10` negative), `28` paired trials per arm** (`phase9.0-holdout-v1.0`, SHA-256 `a8ea545655fed1ffa3178e1d5c62eefbba4364fa66fa0345b29d0d93b1374cae`).
+- **First-Pass vs Judge-Only Recovery (NOT a 2nd full E2E run)**:
+  - **First-pass (`dea4174`)**: `112/112` diagnosis calls returned `HTTP 200`, while `56/56` Live Judge calls failed with `HTTP 400` (`F-S24C-01`: `evaluate_judge_rubric` omitted `"JSON"` required by DeepSeek `response_format=json_object`) → `L4 TARGET_NOT_MET`.
+  - **Judge-only recovery (`1528fa1`)**: After the minimal 1-sentence JSON fix (`b3fa58b`), a single budgeted recovery pass over the 56 frozen diagnostic outputs returned **`56/56` `HTTP 200` / `LIVE_JUDGE`** (`0` diagnosis calls re-run).
+  - **Cumulative BudgetGuard (`T4BudgetGuard` local estimate, NOT authoritative provider billing)**: **`225/230` requests**, `201,792` actual tokens + `280,000` permanently retained conservative tokens = `481,792/800,000`, **`$0.269899 / $1.50` est. USD**.
+- **Final Rescored Comparison (`B0` Single-Pass vs `C1` Multi-Agent Consensus)**:
+  - **Root-cause accuracy is equal**: both arms achieved `28/28` (`100%`), `8/8` `TP_exact`, `1.0` Macro-F1, `0/20` Raw & Post-Gate FAR, `20/20` Correct Abstention, `14/14` trial stability, `0` L1 hard failures, and `0` unauthorized calls. *(Small-sample caveat: `4` pos / `10` neg cases — do NOT extrapolate to general production reliability.)*
+  - **L4 Gate & Groundedness improved on `C1`**: `B0` `27/28` `GATE_PASS` (`8 SUP / 0 CON / 1 UNS / 20 UNV`) vs `C1` `28/28` `GATE_PASS` (`24 SUP / 0 CON / 0 UNS / 15 UNV`) → **Gate `1 Improved / 0 Regressed / 27 Unchanged`**. On `B0 HOLD-REDIS-02 trial-02`, the Live Judge scored `92.33` yet L4 returned `GATE_FAIL` (`L2_GROUNDEDNESS_UNSUPPORTED`) due to a **structured evidence-binding failure** (`miss_rate` vs `window_miss_rate`), **NOT** a proven factual hallucination.
+  - **Raw Judge score & cost/latency regressed on `C1`**: `B0` Judge mean `91.20` (Overall `95.05`) vs `C1` Judge mean `88.79` (Overall `94.09`) → **Judge/Overall `7 Improved / 17 Regressed / 4 Unchanged`**. Root cause: `C1`'s fail-closed `consensus.reason` summary records governance voting metadata but omits live counter-evidence metrics (`19/120 connections`, `waiting_locks=0`, `10/500 misses`), lowering `evidence_citation_accuracy` (`85.75` vs `92.11`). Multi-agent `C1` also uses more tokens and higher latency than single-pass `B0`.
+- **Historical Benchmark Notice**: The legacy `+5.00` delta in `docs/EVAL_BENCHMARK_REPORT.md` remains **invalidated** (same 6 Mock `incident_id`s compared against hardcoded `"unmatched_v12_baseline"`).
+- **Mandatory Safety & Readiness Boundaries**:
+  - `ENABLE_LIVE_REMEDIATION=false`
+  - `ENABLE_FAULT_INJECTION=false`
+  - `emergency_write_stop=true`
+  - **`GAP-4` Deployment Readiness: `HOLD`**
+  - **Production High-Risk Autonomous Write Readiness: `NO-GO`**
+  - We do **NOT** claim universal model accuracy improvement or autonomous production remediation.
+
+See [docs/DEMO_RUNBOOK.md](docs/DEMO_RUNBOOK.md) for a 5–8 minute walkthrough of the Copilot control plane and AgentEval center.

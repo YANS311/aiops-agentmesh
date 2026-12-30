@@ -1105,7 +1105,7 @@ export default function App() {
 
                   {/* Independent Specialist Hypotheses */}
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    {consensusReport.hypotheses.map((hyp) => {
+                    {(consensusReport.hypotheses ?? []).map((hyp) => {
                       const evSrc = hyp.evidence_source ?? 'MOCK';
                       return (
                         <div
