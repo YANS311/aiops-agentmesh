@@ -707,8 +707,8 @@ async def main() -> int:
         print("[ABORT] LLM_API_KEY not found in environment or .env", file=sys.stderr)
         return 2
 
-    base_url = _load_env_key_silently("LLM_BASE_URL") or EXPECTED_BASE_URL
-    if base_url.rstrip("/") != EXPECTED_BASE_URL:
+    base_url = (_load_env_key_silently("LLM_BASE_URL") or EXPECTED_BASE_URL).rstrip("/")
+    if base_url not in {EXPECTED_BASE_URL, "https://api.deepseek.com"}:
         print(f"[ABORT] Unexpected LLM_BASE_URL (expected {EXPECTED_BASE_URL})", file=sys.stderr)
         return 2
 
