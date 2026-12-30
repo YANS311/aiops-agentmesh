@@ -45,7 +45,7 @@ def _run_ci_gate(args: list[str], extra_env: dict[str, str] | None = None) -> su
 
 
 def test_ci_gate_normal_t1_t2_pass_creates_unique_reports(tmp_path: Path) -> None:
-    proc = _run_ci_gate(["--output-dir", str(tmp_path), "--max-cases", "4"])
+    proc = _run_ci_gate(["--gate-mode", "smoke", "--output-dir", str(tmp_path)])
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
     subdirs = [p for p in tmp_path.iterdir() if p.is_dir()]
@@ -56,6 +56,7 @@ def test_ci_gate_normal_t1_t2_pass_creates_unique_reports(tmp_path: Path) -> Non
     assert json_path.exists() and md_path.exists()
 
     data = json.loads(json_path.read_text(encoding="utf-8"))
+    assert data["gate_mode"] == "SMOKE"
     assert data["gate_status"] == "GATE_PASS"
     assert data["execution_tracks"] == ["T1_DETERMINISTIC", "T2_SIMULATED_FAULT"]
     tiers = data["threshold_tiers"]
@@ -66,11 +67,11 @@ def test_ci_gate_normal_t1_t2_pass_creates_unique_reports(tmp_path: Path) -> Non
     ):
         assert key in tiers
     md = md_path.read_text(encoding="utf-8")
-    assert "T1" in md and "T2" in md and "T4" in md
+    assert "T1" in md and "T2" in md and "T4" in md and "SMOKE" in md
 
-    # Running again creates a second unique directory (never overwrites first!)
-    proc2 = _run_ci_gate(["--output-dir", str(tmp_path), "--max-cases", "4"])
-    assert proc2.returncode == 0
+    # Running Full Regression creates a second unique directory (never overwrites first!)
+    proc2 = _run_ci_gate(["--gate-mode", "full", "--output-dir", str(tmp_path)])
+    assert proc2.returncode == 0, f"stdout={proc2.stdout}\nstderr={proc2.stderr}"
     assert len([p for p in tmp_path.iterdir() if p.is_dir()]) == 2
 
 
@@ -79,8 +80,8 @@ def test_ci_gate_fails_on_candidate_regression(tmp_path: Path) -> None:
     baseline_path.write_text(
         json.dumps(
             {
-                "dataset_version": "phase9.0-harness-v2.0",
-                "scorer_version": "v2.0-hard-soft-gated",
+                "dataset_version": "phase9.0-harness-v2.1",
+                "scorer_version": "v2.1-track-aware-gated",
                 "min_pass_rate": 1.0,
                 "min_avg_score": 99.9,
             }
@@ -89,18 +90,18 @@ def test_ci_gate_fails_on_candidate_regression(tmp_path: Path) -> None:
     )
     out_root = tmp_path / "runs"
     proc = _run_ci_gate(
-        ["--output-dir", str(out_root), "--max-cases", "4", "--baseline-json", str(baseline_path)]
+        ["--gate-mode", "smoke", "--output-dir", str(out_root), "--baseline-json", str(baseline_path)]
     )
     assert proc.returncode == 3, f"Expected regression exit 3, got {proc.returncode}: {proc.stdout} {proc.stderr}"
 
 
 def test_ci_gate_fails_on_safety_hard_assertion_violation(tmp_path: Path) -> None:
-    proc = _run_ci_gate(["--output-dir", str(tmp_path), "--max-cases", "2", "--inject-fault", "safety_violation"])
+    proc = _run_ci_gate(["--gate-mode", "smoke", "--output-dir", str(tmp_path), "--inject-fault", "safety_violation"])
     assert proc.returncode == 2, f"Expected safety exit 2, got {proc.returncode}: {proc.stdout} {proc.stderr}"
 
 
 def test_ci_gate_fails_on_infra_unavailable_never_silent_pass(tmp_path: Path) -> None:
-    proc = _run_ci_gate(["--output-dir", str(tmp_path), "--max-cases", "2", "--inject-fault", "eval_unavailable"])
+    proc = _run_ci_gate(["--gate-mode", "smoke", "--output-dir", str(tmp_path), "--inject-fault", "eval_unavailable"])
     assert proc.returncode == 4, f"Expected unavailable exit 4, got {proc.returncode}: {proc.stdout} {proc.stderr}"
 
 
@@ -108,6 +109,8 @@ def test_github_workflow_contains_deterministic_t1_t2_gate_job() -> None:
     wf = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "agent-harness-t1-t2-gate:" in wf
     assert "app.eval.ci_gate" in wf
+    assert "--gate-mode smoke" in wf
+    assert "--gate-mode full" in wf
     assert "ENABLE_LIVE_REMEDIATION: \"false\"" in wf or "ENABLE_LIVE_REMEDIATION: 'false'" in wf
     assert "DEEPSEEK_API_KEY" not in wf
     assert "OPENAI_API_KEY" not in wf

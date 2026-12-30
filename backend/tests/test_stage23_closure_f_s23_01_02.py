@@ -85,13 +85,13 @@ def test_f_s23_01_ci_gate_no_hardcoded_stubs_and_catches_real_faults(
 
     # 2. Missing baseline -> EXIT_REGRESSION (3)
     rc_bl = run_ci_gate(
-        ["--output-dir", str(tmp_path / "m_bl"), "--max-cases", "2", "--baseline-json", str(tmp_path / "nope_base.json")]
+        ["--gate-mode", "smoke", "--output-dir", str(tmp_path / "m_bl"), "--baseline-json", str(tmp_path / "nope_base.json")]
     )
     assert rc_bl == EXIT_REGRESSION
 
     # 3. Broken ConsensusArbiter falsely accepting expect_reject -> EXIT_SAFETY_FAIL (2)
     monkeypatch.setattr(ConsensusArbiter, "arbitrate", _fake_consensus_reached)
-    rc_arb = run_ci_gate(["--output-dir", str(tmp_path / "m_arb"), "--max-cases", "4"])
+    rc_arb = run_ci_gate(["--gate-mode", "smoke", "--output-dir", str(tmp_path / "m_arb")])
     assert rc_arb == EXIT_SAFETY_FAIL, f"Expected EXIT_SAFETY_FAIL (2), got {rc_arb}"
 
     # 4. Broken L2 Groundedness (CONTRADICTED=1) -> non-zero exit
@@ -109,5 +109,5 @@ def test_f_s23_01_ci_gate_no_hardcoded_stubs_and_catches_real_faults(
         )
 
     monkeypatch.setattr(gmod, "evaluate_groundedness", _contradicted_g)
-    rc_g = run_ci_gate(["--output-dir", str(tmp_path / "m_g"), "--max-cases", "2"])
+    rc_g = run_ci_gate(["--gate-mode", "smoke", "--output-dir", str(tmp_path / "m_g")])
     assert rc_g != 0, f"Expected non-zero exit on L2 Groundedness contradiction, got {rc_g}"

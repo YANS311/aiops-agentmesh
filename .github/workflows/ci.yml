@@ -263,10 +263,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Run deterministic T1/T2 CI Quality Gate (zero API keys)
+      - name: Run deterministic T1/T2 Smoke Gate (balanced subset, zero API keys)
         working-directory: backend
         run: |
-          python -m app.eval.ci_gate --output-dir ../ci-eval-artifacts --max-cases 20
+          python -m app.eval.ci_gate --gate-mode smoke --output-dir ../ci-eval-artifacts
+
+      - name: Run deterministic T1/T2 Full Regression Gate (zero truncation, zero API keys)
+        working-directory: backend
+        run: |
+          python -m app.eval.ci_gate --gate-mode full --output-dir ../ci-eval-artifacts
 
       - name: Upload Agent Harness CI Quality Gate artifacts
         if: always()
