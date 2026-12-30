@@ -483,8 +483,8 @@ async def import_sealed_t4_eval(
                         fault_type=case.fault_type,
                         status="RESOLVED" if r.get("consensus_status") == "CONSENSUS_REACHED" else "NEEDS_HUMAN_REVIEW",
                         severity="MEDIUM",
-                        risk_tier="READ_ONLY",
                         alert_payload={
+                            "risk_tier": "READ_ONLY",
                             "imported_evaluation": True,
                             "provenance_kind": provenance_kind,
                             "source_stage": stage,

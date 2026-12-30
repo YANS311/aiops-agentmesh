@@ -17,13 +17,13 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.config import get_settings
-from app.db.session import build_engine_and_sessionmaker
+from app.db.base import create_engine_and_sessionmaker
 from app.eval.importer import import_sealed_t4_eval
 
 
 async def _run(team_id: str, database_url: str | None) -> int:
     settings = get_settings()
-    engine, session_factory = build_engine_and_sessionmaker(database_url or settings.database_url)
+    engine, session_factory = create_engine_and_sessionmaker(database_url or settings.database_url)
     try:
         res = await import_sealed_t4_eval(session_factory, team_id=team_id)
         print(json.dumps(res, indent=2, ensure_ascii=False))
